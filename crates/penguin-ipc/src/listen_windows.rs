@@ -13,7 +13,10 @@
 //!
 //! This file is not compiled or verified on Linux CI — `#[cfg(windows)]` on
 //! its `pub mod` declaration in `lib.rs` excludes it entirely from a Linux
-//! build. It is verified by the Windows job introduced in M7.
+//! build. It is compiled and checked by the `windows-verify` CI job
+//! (`.github/workflows/ci.yml`), which runs on every PR on a real
+//! `windows-latest` runner — the only thing that actually proves this file
+//! builds, since Linux CI cannot cross-compile it (no MSVC toolchain).
 
 use std::ffi::{OsStr, c_void};
 use std::io;

@@ -72,3 +72,59 @@ jobs:
         run: |
           cargo install cargo-audit --locked
           cargo audit
+
+  windows-verify:
+    # Compiles and checks the Windows-only IPC trust boundary
+    # (penguin-ipc/src/{listen,dial}_windows.rs) on every PR. The `rust` job
+    # above never touches this code: its `#[cfg(windows)]` gate in
+    # penguin-ipc/src/lib.rs excludes it entirely from the Linux build, so
+    # until this job existed it was compiled nowhere except at release time
+    # (release-windows-msi.yml, on a version tag) — a privileged daemon's
+    # peer-authentication boundary shipping having never been verified on
+    # every PR. The named pipe's DACL (see listen_windows.rs's module doc)
+    # is Windows's entire authorization boundary, standing in for the Unix
+    # side's SO_PEERCRED check.
+    runs-on: windows-latest
+    env:
+      # Same protoc pin/rationale/SHA256 as release-windows-msi.yml — keep
+      # these two in sync if the pin is ever bumped.
+      PROTOC_VERSION: '35.1'
+      PROTOC_ZIP: protoc-35.1-win64.zip
+      PROTOC_SHA256: 5d3ff218d7d91eea95f7569bcb5a98f3030f8996d44151279d9772edcff76082
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust (matches rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
+        with:
+          toolchain: '1.97.0'
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+
+      - name: Install protoc ${{ env.PROTOC_VERSION }}
+        # tonic-prost-build (penguin-proto's build.rs) shells out to protoc;
+        # penguind/pdcli depend on penguin-proto transitively so it is
+        # needed even for a bare `cargo check`.
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -sSL -o protoc.zip "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/${PROTOC_ZIP}"
+          echo "${PROTOC_SHA256}  protoc.zip" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/protoc"
+          unzip -q protoc.zip -d "$RUNNER_TEMP/protoc"
+          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+
+      - name: cargo check (penguind, pdcli)
+        shell: bash
+        run: cargo check --target x86_64-pc-windows-msvc -p penguind -p pdcli --locked
+
+      - name: cargo clippy (penguin-ipc, warnings = errors)
+        shell: bash
+        run: cargo clippy --target x86_64-pc-windows-msvc -p penguin-ipc --all-targets --locked -- -D warnings
+
+      - name: cargo test (penguin-ipc)
+        # Native x86_64-pc-windows-msvc host, so no --target needed to run
+        # the suite — this is what actually executes listen_windows.rs /
+        # dial_windows.rs rather than just type-checking them.
+        shell: bash
+        run: cargo test -p penguin-ipc --locked
