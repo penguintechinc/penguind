@@ -48,6 +48,28 @@ the Linux archives), `finalize` (SBOMs, checksums, minisign, cosign, and the
 actual `gh release upload`). Signing is centralized in `finalize` on a single
 `ubuntu-latest` runner rather than duplicated per matrix leg.
 
+## Open gap: the self-updater has no verification key baked in yet
+
+`finalize` signs every release archive with `MINISIGN_SECRET_KEY` (above),
+but `build` never bakes that key's *public* counterpart into the `penguind`
+binaries it produces — so a shipped `penguind` cannot actually verify those
+signatures, and `ApplyUpdate` fails closed with "no release verification
+key configured" (`penguin_update::UpdateError::NoVerificationKey`) on every
+release, even a correctly-signed one. This is deliberate, not an oversight:
+see `bins/penguind/src/daemon_main.rs`'s `RELEASE_PUBLIC_KEY` doc comment
+for why a placeholder key would be worse than none.
+
+The mechanism is wired — `RELEASE_PUBLIC_KEY` is
+`option_env!("PENGUIND_RELEASE_PUBLIC_KEY")`, so setting that env var on
+`build`'s "Build penguind + pdcli" step from a real secret/variable is all
+a follow-up PR needs to do (see that step's `TODO` comment in
+`.github/workflows/release.yml`) — picking the actual secret/variable name
+is a maintainer decision not made here. Until then, `CheckUpdate` still
+works (reports whether a newer release exists, read-only); only
+`ApplyUpdate` is disabled, and `penguind` logs a `WARN` naming
+`PENGUIND_RELEASE_PUBLIC_KEY` at startup so this is visible without having
+to attempt an update first.
+
 ## Deviations from the Go reference and from the milestone brief — read before changing the matrix
 
 1. **No `cross` for `linux/arm64`, despite the brief suggesting it.**

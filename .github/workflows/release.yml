@@ -140,6 +140,21 @@ jobs:
 
       - name: Build penguind + pdcli
         shell: bash
+        # TODO(maintainer): once the real PenguinTech minisign release
+        # public key exists as a GitHub secret or repo variable, wire it
+        # in here as:
+        #   env:
+        #     PENGUIND_RELEASE_PUBLIC_KEY: ${{ secrets.<exact-name> }}
+        # Left unwired rather than guessed, since the exact secret/variable
+        # name is a maintainer decision this PR doesn't make (the public
+        # key is the counterpart of the MINISIGN_SECRET_KEY secret used
+        # below in the `finalize` job, but has no secret of its own yet).
+        # Until set, this build reads no PENGUIND_RELEASE_PUBLIC_KEY env
+        # var, so `option_env!` bakes in `None` and every release build
+        # ships with self-update's ApplyUpdate path disabled (CheckUpdate
+        # still works) — see
+        # bins/penguind/src/daemon_main.rs::RELEASE_PUBLIC_KEY and
+        # penguin_update::UpdateError::NoVerificationKey.
         run: cargo build --release --locked --target ${{ matrix.target }} -p penguind -p pdcli
 
       - name: Compute asset filename
