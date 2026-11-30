@@ -1,6 +1,6 @@
 //! Guest side of the `penguin.call_tool` wasm ABI.
 //!
-//! A product module compiled to `wasm32-wasip1` depends on this crate, writes a
+//! A product module compiled to `wasm32-unknown-unknown` depends on this crate, writes a
 //! `fn(&HostTools) -> Result<(), AbiError>` and exports it with [`export_run!`].
 //! The host half lives in `penguin-wasm-host`, which re-exports [`codes`] so
 //! both sides share one definition of the error values.
@@ -28,6 +28,9 @@ pub mod codes {
     /// Largest result body the host will write into guest memory; the guest
     /// allocates an output buffer of exactly this size per call.
     pub const MAX_OUTPUT_BYTES: usize = 64 * 1024;
+    /// Largest serialized argument payload the host accepts; the guest rejects
+    /// anything larger before crossing the ABI.
+    pub const MAX_ARGS_BYTES: usize = 64 * 1024;
 }
 
 use codes::*;
@@ -133,6 +136,21 @@ pub mod raw {
     }
 }
 
+/// Turns the host's return code and filled buffer into the call result:
+/// negative codes map to [`AbiError`], a length beyond the buffer is
+/// `BufferTooSmall`, and `0` is a valid empty result.
+pub fn finish_call(rc: i32, mut out: Vec<u8>) -> Result<Vec<u8>, AbiError> {
+    if rc < 0 {
+        return Err(AbiError::from(rc));
+    }
+    let len = rc as usize;
+    if len > out.len() {
+        return Err(AbiError::BufferTooSmall);
+    }
+    out.truncate(len);
+    Ok(out)
+}
+
 /// The host's tool surface, backed by the `penguin.call_tool` import.
 /// Only exists on wasm32: using it elsewhere is a compile error, not a stub.
 #[cfg(target_arch = "wasm32")]
@@ -144,6 +162,9 @@ impl ToolCaller for HostTools {
     /// Marshals the call across the ABI into a `MAX_OUTPUT_BYTES` buffer and
     /// returns exactly the bytes the host wrote, or the mapped [`AbiError`].
     fn call(&self, tool_id: &str, req: &[u8]) -> Result<Vec<u8>, AbiError> {
+        if req.len() > MAX_ARGS_BYTES {
+            return Err(AbiError::InvalidArgs);
+        }
         let (Ok(nl), Ok(al)) = (i32::try_from(tool_id.len()), i32::try_from(req.len())) else {
             return Err(AbiError::InvalidArgs);
         };
@@ -158,11 +179,7 @@ impl ToolCaller for HostTools {
             out.as_mut_ptr() as i32,
             cap,
         );
-        if rc < 0 {
-            return Err(AbiError::from(rc));
-        }
-        out.truncate(rc as usize);
-        Ok(out)
+        finish_call(rc, out)
     }
 }
 
@@ -198,5 +215,32 @@ mod tests {
         }
         assert_eq!(AbiError::from(-42), AbiError::Unknown(-42));
         assert_eq!(AbiError::Unknown(-42).code(), -42);
+    }
+
+    /// A zero-length host result is a valid empty body, not an error.
+    #[test]
+    fn empty_result_is_ok_empty() {
+        assert_eq!(finish_call(0, vec![7; 8]), Ok(Vec::new()));
+    }
+
+    /// The result is exactly the bytes the host wrote.
+    #[test]
+    fn result_is_truncated_to_written_length() {
+        assert_eq!(finish_call(2, vec![1, 2, 3, 4]), Ok(vec![1, 2]));
+    }
+
+    /// Negative codes (incl. buffer-too-small) surface as `AbiError`; a
+    /// length beyond the buffer is never trusted.
+    #[test]
+    fn errors_and_overlong_lengths_are_rejected() {
+        assert_eq!(
+            finish_call(E_BUFFER_TOO_SMALL, vec![0; 4]),
+            Err(AbiError::BufferTooSmall)
+        );
+        assert_eq!(
+            finish_call(E_FORBIDDEN, vec![0; 4]),
+            Err(AbiError::Forbidden)
+        );
+        assert_eq!(finish_call(5, vec![0; 4]), Err(AbiError::BufferTooSmall));
     }
 }

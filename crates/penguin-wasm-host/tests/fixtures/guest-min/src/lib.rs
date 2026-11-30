@@ -3,7 +3,7 @@
 use penguin_wasm_guest::{AbiError, HostTools, ToolCaller, export_run};
 
 /// Logs one record through the `logger` tool.
-#[cfg(not(feature = "oob"))]
+#[cfg(not(any(feature = "oob", feature = "bigres", feature = "bigargs")))]
 fn guest_main(tools: &HostTools) -> Result<(), AbiError> {
     tools.call(
         "logger",
@@ -22,6 +22,19 @@ fn guest_main(_tools: &HostTools) -> Result<(), AbiError> {
     } else {
         Ok(())
     }
+}
+
+/// Calls `big`, whose host result is larger than the guest's output buffer.
+#[cfg(feature = "bigres")]
+fn guest_main(tools: &HostTools) -> Result<(), AbiError> {
+    tools.call("big", b"{}").map(|_| ())
+}
+
+/// Sends more argument bytes than the ABI allows; must fail without a host call.
+#[cfg(feature = "bigargs")]
+fn guest_main(tools: &HostTools) -> Result<(), AbiError> {
+    let req = vec![b' '; penguin_wasm_guest::codes::MAX_ARGS_BYTES + 1];
+    tools.call("logger", &req).map(|_| ())
 }
 
 export_run!(guest_main);

@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Guest side of the penguind wasm tool-call ABI (no dependencies, wasm32-wasip1 ready)."
+description = "Guest side of the penguind wasm tool-call ABI (no dependencies, wasm32-unknown-unknown ready)."
 publish = false
 
 [lints]

@@ -7,9 +7,13 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use penguin_sdk::LogLevel;
+use penguin_wasm_host::ToolRegistry;
 use penguin_wasm_host::WasmRuntime;
+use penguin_wasm_host::executors::ToolExecutor;
 use penguin_wasm_host::runtime::abi;
+use serde_json::{Value, json};
 use support::{Flags, RecordingLogger, open_limits, registry};
 
 static BUILD_LOCK: Mutex<()> = Mutex::new(());
@@ -68,4 +72,44 @@ async fn guest_oob_ptr_returns_error() {
     assert_eq!(out.exit_code, abi::E_BAD_POINTER);
     assert_eq!(out.calls[0].code, abi::E_BAD_POINTER);
     assert!(logger.0.lock().expect("lock").is_empty());
+}
+
+/// Test tool whose result is larger than the guest's output buffer.
+struct Big;
+
+#[async_trait]
+impl ToolExecutor for Big {
+    fn id(&self) -> &str {
+        "big"
+    }
+    async fn execute(&self, _args: Value) -> Result<Value, String> {
+        Ok(Value::String("x".repeat(abi::MAX_OUTPUT_BYTES)))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn guest_result_over_buffer_is_buffer_too_small() {
+    let wasm = build_fixture(Some("bigres"));
+    let defs = json!({"tools":[{"id":"big","description":"big result",
+        "parameters":{"type":"object"},"return_type":"string"}]});
+    let mut reg = ToolRegistry::from_json(&defs.to_string()).expect("defs");
+    reg.register(Arc::new(Big)).expect("big");
+    let rt = WasmRuntime::new(Arc::new(reg), Flags::on()).expect("runtime");
+    let out = rt
+        .run(&wasm, open_limits().allowing(["big"]))
+        .await
+        .expect("run");
+    assert_eq!(out.exit_code, abi::E_BUFFER_TOO_SMALL);
+    assert_eq!(out.calls[0].tool, "big");
+    assert_eq!(out.calls[0].code, abi::E_BUFFER_TOO_SMALL);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn guest_oversize_args_rejected_before_host_call() {
+    let wasm = build_fixture(Some("bigargs"));
+    let logger = Arc::new(RecordingLogger::default());
+    let rt = WasmRuntime::new(Arc::new(registry(logger.clone())), Flags::on()).expect("runtime");
+    let out = rt.run(&wasm, open_limits()).await.expect("run");
+    assert_eq!(out.exit_code, abi::E_INVALID_ARGS);
+    assert!(out.calls.is_empty(), "guest must not cross the ABI");
 }
