@@ -176,6 +176,44 @@
         { "id": "license", "name": "license", "wasm": true, "host_tools": ["config_read", "license_verify"] },
         { "id": "time", "name": "time", "wasm": false, "host_tools": [] }
       ]
+    },
+    "gazer": {
+      "description": "Every gazer command makes an authenticated Waddles hub call with a secret token the guest cannot hold; all are native-only and fail loudly (Unsupported) on wasm.",
+      "commands": [
+        { "id": "status", "name": "status", "wasm": false, "host_tools": [] },
+        { "id": "config.show", "name": "show", "wasm": false, "host_tools": [] },
+        { "id": "config.create", "name": "create", "wasm": false, "host_tools": [] },
+        { "id": "config.update", "name": "update", "wasm": false, "host_tools": [] },
+        { "id": "config.delete", "name": "delete", "wasm": false, "host_tools": [] },
+        { "id": "config.rotate-key", "name": "rotate-key", "wasm": false, "host_tools": [] },
+        { "id": "destination.list", "name": "list", "wasm": false, "host_tools": [] },
+        { "id": "destination.add", "name": "add", "wasm": false, "host_tools": [] },
+        { "id": "destination.update", "name": "update", "wasm": false, "host_tools": [] },
+        { "id": "destination.remove", "name": "remove", "wasm": false, "host_tools": [] },
+        { "id": "destination.force-cut", "name": "force-cut", "wasm": false, "host_tools": [] },
+        { "id": "stream.status", "name": "status", "wasm": false, "host_tools": [] },
+        { "id": "stream.start", "name": "start", "wasm": false, "host_tools": [] },
+        { "id": "stream.stop", "name": "stop", "wasm": false, "host_tools": [] },
+        { "id": "stream.live", "name": "live", "wasm": false, "host_tools": [] },
+        { "id": "room.list", "name": "list", "wasm": false, "host_tools": [] },
+        { "id": "room.show", "name": "show", "wasm": false, "host_tools": [] },
+        { "id": "room.create", "name": "create", "wasm": false, "host_tools": [] },
+        { "id": "room.update", "name": "update", "wasm": false, "host_tools": [] },
+        { "id": "room.delete", "name": "delete", "wasm": false, "host_tools": [] },
+        { "id": "room.lock", "name": "lock", "wasm": false, "host_tools": [] },
+        { "id": "room.unlock", "name": "unlock", "wasm": false, "host_tools": [] },
+        { "id": "room.participants", "name": "participants", "wasm": false, "host_tools": [] },
+        { "id": "room.kick", "name": "kick", "wasm": false, "host_tools": [] },
+        { "id": "room.mute", "name": "mute", "wasm": false, "host_tools": [] },
+        { "id": "room.unmute", "name": "unmute", "wasm": false, "host_tools": [] },
+        { "id": "room.mute-all", "name": "mute-all", "wasm": false, "host_tools": [] },
+        { "id": "hand.list", "name": "list", "wasm": false, "host_tools": [] },
+        { "id": "hand.ack", "name": "ack", "wasm": false, "host_tools": [] },
+        { "id": "hand.lower", "name": "lower", "wasm": false, "host_tools": [] },
+        { "id": "hand.reset", "name": "reset", "wasm": false, "host_tools": [] },
+        { "id": "town-hall.show", "name": "show", "wasm": false, "host_tools": [] },
+        { "id": "town-hall.ensure", "name": "ensure", "wasm": false, "host_tools": [] }
+      ]
     }
   }
 }

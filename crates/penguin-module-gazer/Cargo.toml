@@ -7,20 +7,49 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[lib]
+# rlib for the native daemon/registry; cdylib is the wasm guest artifact
+# (`--features wasm --target wasm32-unknown-unknown`).
+crate-type = ["rlib", "cdylib"]
+
+[features]
+# Compiles the wasm guest entry point (`run`); meaningful on wasm32 only.
+wasm = []
+
 [lints]
 workspace = true
 
 [dependencies]
+# Target-neutral: everything `core` (the wasm-capable half) needs.
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+# Guest ABI: `ToolCaller`, `AbiError`, and (wasm32) `export_run!`. Dependency-free.
+penguin-wasm-guest = { path = "../penguin-wasm-guest" }
+
+# Native-only: the daemon-hosted `Module`, the HTTP hub client, tokio, and the
+# (tonic/rustls-based) SDK. None of it builds for wasm32. Every gazer command
+# needs an authenticated hub call with a secret token, so all stay native-only.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 penguin-sdk.workspace = true
 gazer-client.workspace = true
 async-trait.workspace = true
 prometheus.workspace = true
-serde.workspace = true
 serde-norway.workspace = true
-serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
 jsonschema.workspace = true
 tempfile = "3"
 wiremock.workspace = true
+# `tests/ipc_roundtrip.rs` drives the real daemon stack over a real unix
+# control socket: service + supervisor + host factory + secrets + IPC.
+penguin-daemon.workspace = true
+penguin-ipc.workspace = true
+penguin-proto.workspace = true
+penguin-telemetry.workspace = true
+penguin-secrets.workspace = true
+tonic.workspace = true
+tokio-stream.workspace = true
+nix.workspace = true
