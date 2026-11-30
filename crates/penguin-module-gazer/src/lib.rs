@@ -28,4 +28,4 @@ mod testutil;
 mod wasm;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use module::{GazerModule, factory};
+pub use module::{GAZER_FLAG, GazerModule, factory};

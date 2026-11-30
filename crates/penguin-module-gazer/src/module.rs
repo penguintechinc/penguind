@@ -17,6 +17,16 @@ use crate::commands;
 use crate::config::ModuleConfig;
 use crate::metrics::GazerMetrics;
 
+/// PostHog flag gating the whole gazer module; default OFF (unseen = off).
+pub const GAZER_FLAG: &str = "penguind.gazer";
+
+/// Fail-loud refusal used when [`GAZER_FLAG`] is off.
+fn flag_off_error() -> ModuleError {
+    ModuleError::new(format!(
+        "gazer is disabled: feature flag '{GAZER_FLAG}' is off"
+    ))
+}
+
 const AUTH_CACHE_TTL: Duration = Duration::from_secs(5);
 const AUTH_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -234,6 +244,13 @@ impl Module for GazerModule {
         if self.inner.client.get().is_some() {
             return Err(ModuleError::new("gazer module already initialised"));
         }
+        if !host.license().feature_enabled(GAZER_FLAG) {
+            host.logger().warn(
+                "gazer refused to initialise: feature flag is off",
+                &[("flag", GAZER_FLAG)],
+            );
+            return Err(flag_off_error());
+        }
         let raw = host.config();
         let cfg: ModuleConfig = if raw.is_empty() {
             ModuleConfig::default()
@@ -356,6 +373,11 @@ impl Module for GazerModule {
         flags: &HashMap<String, String>,
         args: &[String],
     ) -> Result<CommandResult, ModuleError> {
+        if let Some(host) = self.inner.host.get()
+            && !host.license().feature_enabled(GAZER_FLAG)
+        {
+            return Err(flag_off_error());
+        }
         commands::dispatch(self, path, flags, args).await
     }
 
@@ -427,6 +449,36 @@ mod tests {
             .await
             .expect_err("second init must fail");
         assert!(err.to_string().contains("already initialised"));
+    }
+
+    #[tokio::test]
+    async fn init_refused_with_clear_error_when_flag_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = FakeHost::new(dir.path().to_path_buf()).with_flags(false);
+        let module = GazerModule::new();
+        let err = module
+            .init(Arc::new(host))
+            .await
+            .expect_err("flag off must refuse init");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("penguind.gazer") && msg.contains("off"),
+            "{msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_refused_when_flag_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let module = GazerModule::new();
+        let off = Arc::new(FakeHost::new(dir.path().to_path_buf()).with_flags(false));
+        // Host installed directly: init itself would refuse with the flag off.
+        let _ = module.inner.host.set(off);
+        let err = module
+            .dispatch(&["status".to_string()], &HashMap::new(), &[])
+            .await
+            .expect_err("flag off must refuse dispatch");
+        assert!(err.to_string().contains("penguind.gazer"));
     }
 
     #[tokio::test]

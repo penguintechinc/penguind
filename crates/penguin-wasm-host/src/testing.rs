@@ -22,6 +22,7 @@ pub fn load_module_wasm(name: &str) -> Vec<u8> {
         .args(["build", "-p", &package])
         .args(["--target", "wasm32-unknown-unknown", "--features", "wasm"])
         .arg("--release")
+        .arg("--locked")
         .output()
         .expect("failed to spawn cargo");
     assert!(

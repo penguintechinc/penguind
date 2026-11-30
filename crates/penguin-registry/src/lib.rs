@@ -129,7 +129,7 @@ mod tests {
         assert_eq!(info.version, "1.0.0");
         assert!(
             info.license_feature.is_empty(),
-            "gazer loads with no license gate; plan-gated endpoints surface HTTP 402 from hub-api"
+            "gazer is gated by the penguind.gazer PostHog flag inside init, not via license_feature; plan-gated endpoints surface HTTP 402 from hub-api"
         );
     }
 }
