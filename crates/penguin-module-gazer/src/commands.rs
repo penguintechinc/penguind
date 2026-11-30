@@ -21,6 +21,7 @@ use gazer_client::models::{
 };
 use penguin_sdk::{CommandResult, CommandSpec, FlagSpec, FlagType, ModuleError};
 
+use crate::core::{flag_bool, flag_non_empty, wants_json};
 use crate::mask::mask_secret;
 use crate::module::GazerModule;
 
@@ -514,25 +515,6 @@ pub async fn dispatch(
     }
 }
 
-/// Parses an optional boolean flag, returning `None` when absent or unparsable.
-/// Lets handlers distinguish unset from explicitly false.
-fn flag_bool(flags: &HashMap<String, String>, name: &str) -> Option<bool> {
-    flags.get(name).and_then(|v| match v.as_str() {
-        "true" | "1" | "yes" => Some(true),
-        "false" | "0" | "no" => Some(false),
-        _ => None,
-    })
-}
-
-/// Returns a flag's value only when it is present and non-empty.
-/// Treats an empty string the same as an omitted flag.
-fn flag_non_empty(flags: &HashMap<String, String>, name: &str) -> Option<String> {
-    flags
-        .get(name)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
 /// Parses an optional integer flag, erroring on malformed input.
 /// Absent flags yield `Ok(None)` so callers can skip the field.
 fn flag_i64(flags: &HashMap<String, String>, name: &str) -> Result<Option<i64>, ModuleError> {
@@ -543,12 +525,6 @@ fn flag_i64(flags: &HashMap<String, String>, name: &str) -> Result<Option<i64>, 
             .map_err(|err| ModuleError::new(format!("invalid --{name} integer '{raw}': {err}"))),
         None => Ok(None),
     }
-}
-
-/// Reports whether the caller asked for JSON output via `--json`.
-/// Selects between structured and human-readable rendering.
-fn wants_json(flags: &HashMap<String, String>) -> bool {
-    flag_bool(flags, "json").unwrap_or(false)
 }
 
 /// Returns the positional argument at `index` or a descriptive usage error.
