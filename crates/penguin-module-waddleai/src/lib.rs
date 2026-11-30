@@ -39,7 +39,6 @@
 //! starts writing an allow/deny rule beyond an exact-match cache lookup
 //! against the server's own last-synced denylist, that decision belongs
 //! server-side instead — see [`module::WaddleAiModule::evaluate_hook_event`].
-
 //!
 //! # Build targets
 //!

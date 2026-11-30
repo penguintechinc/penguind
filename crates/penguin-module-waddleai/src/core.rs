@@ -180,7 +180,7 @@ impl ConfigView {
                 vscode: Some(false),
             }),
         };
-        flatten_keys(&serde_json::to_value(full).unwrap_or(Value::Null))
+        flatten_keys(&serde_json::to_value(full).expect("ConfigView serializes"))
     }
 }
 
@@ -216,7 +216,8 @@ fn collect_keys(value: &Value, prefix: &str, out: &mut BTreeSet<String>) {
 #[doc(hidden)]
 pub fn native_config_keys() -> BTreeSet<String> {
     flatten_keys(
-        &serde_json::to_value(crate::config::ModuleConfig::default()).unwrap_or(Value::Null),
+        &serde_json::to_value(crate::config::ModuleConfig::default())
+            .expect("ModuleConfig serializes"),
     )
 }
 
