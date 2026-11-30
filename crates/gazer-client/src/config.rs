@@ -31,6 +31,7 @@ pub struct GazerClientConfig {
 }
 
 impl Default for GazerClientConfig {
+    /// Returns the default value for this type.
     fn default() -> Self {
         Self {
             hub_url: DEFAULT_HUB_URL.to_string(),
@@ -43,6 +44,8 @@ impl Default for GazerClientConfig {
 }
 
 impl fmt::Debug for GazerClientConfig {
+    /// Formats this value with secrets redacted.
+    /// Safe to log.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GazerClientConfig")
             .field("hub_url", &self.hub_url)

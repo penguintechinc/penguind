@@ -30,6 +30,8 @@ pub struct GazerClient {
 }
 
 impl fmt::Debug for GazerClient {
+    /// Formats this value with secrets redacted.
+    /// Safe to log.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GazerClient")
             .field("hub_origin", &self.hub_origin)
@@ -46,6 +48,8 @@ impl fmt::Debug for GazerClient {
     }
 }
 
+/// Normalises a hub URL to a bare origin without trailing slashes or paths.
+/// Ensures request URLs are built consistently.
 fn normalize_hub_origin(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
     trimmed
@@ -55,9 +59,42 @@ fn normalize_hub_origin(raw: &str) -> String {
         .to_string()
 }
 
+/// Validates a value interpolated into a URL path segment.
+/// Only `[A-Za-z0-9_-]{1,128}` is accepted, so `..`, `/`, `?`, `#` and `%`
+/// can never alter the request path.
+fn validate_segment(field: &'static str, value: &str) -> Result<(), GazerError> {
+    let ok = (1..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if ok {
+        Ok(())
+    } else {
+        Err(GazerError::InvalidPathSegment { field })
+    }
+}
+
+/// Builds `/calls/rooms/<room_name><tail>` after validating `room_name`.
+/// `tail` is a trusted static suffix such as `/lock`.
+fn room_path(room_name: &str, tail: &str) -> Result<String, GazerError> {
+    validate_segment("room_name", room_name)?;
+    Ok(format!("/calls/rooms/{room_name}{tail}"))
+}
+
+/// Builds `/streams/destinations/<id><tail>` after validating the id.
+/// `tail` is a trusted static suffix such as `/force-cut`.
+fn dest_path(destination_id: &str, tail: &str) -> Result<String, GazerError> {
+    validate_segment("destination_id", destination_id)?;
+    Ok(format!("/streams/destinations/{destination_id}{tail}"))
+}
+
 impl GazerClient {
     /// Builds a [`GazerClient`] from `config`. Never touches the network.
     pub fn new(config: GazerClientConfig) -> Result<Self, GazerError> {
+        // Empty means "not configured yet"; anything else lands in URL paths.
+        if !config.community_id.is_empty() {
+            validate_segment("community_id", &config.community_id)?;
+        }
         let tls_config = crate::tls::build_tls_config(config.ca_cert_path.as_deref())?;
         let http = reqwest::Client::builder()
             .use_preconfigured_tls(tls_config)
@@ -78,6 +115,8 @@ impl GazerClient {
         &self.community_id
     }
 
+    /// Builds an admin-API URL for the given path suffix.
+    /// Combines the hub origin with the admin prefix.
     fn admin_url(&self, suffix: &str) -> String {
         format!(
             "{}/api/v1/admin/{}{suffix}",
@@ -85,6 +124,8 @@ impl GazerClient {
         )
     }
 
+    /// Builds a community-scoped API URL for the given path suffix.
+    /// Includes the configured community id.
     fn communities_url(&self, suffix: &str) -> String {
         format!(
             "{}/api/v1/communities/{}{suffix}",
@@ -92,6 +133,8 @@ impl GazerClient {
         )
     }
 
+    /// Sends a prepared request and decodes the JSON response into `T`.
+    /// Maps non-success statuses onto typed `GazerError` variants.
     async fn execute<T: DeserializeOwned>(
         &self,
         builder: reqwest::RequestBuilder,
@@ -139,14 +182,20 @@ impl GazerClient {
         })
     }
 
+    /// Issues a GET to `url` and decodes the JSON body.
+    /// Thin wrapper over `execute`.
     async fn get<T: DeserializeOwned>(&self, url: String) -> Result<T, GazerError> {
         self.execute(self.http.get(url)).await
     }
 
+    /// Issues a POST with no body and decodes the JSON response.
+    /// Thin wrapper over `execute`.
     async fn post_empty<T: DeserializeOwned>(&self, url: String) -> Result<T, GazerError> {
         self.execute(self.http.post(url).json(&json!({}))).await
     }
 
+    /// Issues a POST with a JSON body and decodes the JSON response.
+    /// Thin wrapper over `execute`.
     async fn post_json<B: Serialize, T: DeserializeOwned>(
         &self,
         url: String,
@@ -155,6 +204,8 @@ impl GazerClient {
         self.execute(self.http.post(url).json(body)).await
     }
 
+    /// Issues a PATCH with a JSON body and decodes the JSON response.
+    /// Thin wrapper over `execute`.
     async fn patch_json<B: Serialize, T: DeserializeOwned>(
         &self,
         url: String,
@@ -163,6 +214,8 @@ impl GazerClient {
         self.execute(self.http.patch(url).json(body)).await
     }
 
+    /// Issues a PUT with a JSON body and decodes the JSON response.
+    /// Thin wrapper over `execute`.
     async fn put_json<B: Serialize, T: DeserializeOwned>(
         &self,
         url: String,
@@ -171,6 +224,8 @@ impl GazerClient {
         self.execute(self.http.put(url).json(body)).await
     }
 
+    /// Issues a DELETE to `url` and decodes the JSON response.
+    /// Thin wrapper over `execute`.
     async fn delete<T: DeserializeOwned>(&self, url: String) -> Result<T, GazerError> {
         self.execute(self.http.delete(url)).await
     }
@@ -236,7 +291,7 @@ impl GazerClient {
         destination_id: &str,
         req: &UpdateDestinationRequest,
     ) -> Result<StreamDestination, GazerError> {
-        let path = format!("/streams/destinations/{destination_id}");
+        let path = dest_path(destination_id, "")?;
         let resp: DestinationResponse = self.put_json(self.admin_url(&path), req).await?;
         Ok(resp.destination)
     }
@@ -246,7 +301,7 @@ impl GazerClient {
         &self,
         destination_id: &str,
     ) -> Result<MessageResponse, GazerError> {
-        let path = format!("/streams/destinations/{destination_id}");
+        let path = dest_path(destination_id, "")?;
         self.delete(self.admin_url(&path)).await
     }
 
@@ -256,7 +311,7 @@ impl GazerClient {
         destination_id: &str,
         force_cut: Option<bool>,
     ) -> Result<StreamDestination, GazerError> {
-        let path = format!("/streams/destinations/{destination_id}/force-cut");
+        let path = dest_path(destination_id, "/force-cut")?;
         let body = ToggleForceCutRequest { force_cut };
         let resp: DestinationResponse = self.put_json(self.admin_url(&path), &body).await?;
         Ok(resp.destination)
@@ -305,7 +360,7 @@ impl GazerClient {
 
     /// `GET /api/v1/admin/{community_id}/calls/rooms/{room_name}`
     pub async fn get_room(&self, room_name: &str) -> Result<RoomInfo, GazerError> {
-        let path = format!("/calls/rooms/{room_name}");
+        let path = room_path(room_name, "")?;
         self.get(self.admin_url(&path)).await
     }
 
@@ -320,25 +375,25 @@ impl GazerClient {
         room_name: &str,
         req: &UpdateRoomRequest,
     ) -> Result<RoomInfo, GazerError> {
-        let path = format!("/calls/rooms/{room_name}");
+        let path = room_path(room_name, "")?;
         self.patch_json(self.admin_url(&path), req).await
     }
 
     /// `DELETE /api/v1/admin/{community_id}/calls/rooms/{room_name}`
     pub async fn delete_room(&self, room_name: &str) -> Result<MessageResponse, GazerError> {
-        let path = format!("/calls/rooms/{room_name}");
+        let path = room_path(room_name, "")?;
         self.delete(self.admin_url(&path)).await
     }
 
     /// `POST /api/v1/admin/{community_id}/calls/rooms/{room_name}/lock`
     pub async fn lock_room(&self, room_name: &str) -> Result<MessageResponse, GazerError> {
-        let path = format!("/calls/rooms/{room_name}/lock");
+        let path = room_path(room_name, "/lock")?;
         self.post_empty(self.admin_url(&path)).await
     }
 
     /// `POST /api/v1/admin/{community_id}/calls/rooms/{room_name}/unlock`
     pub async fn unlock_room(&self, room_name: &str) -> Result<MessageResponse, GazerError> {
-        let path = format!("/calls/rooms/{room_name}/unlock");
+        let path = room_path(room_name, "/unlock")?;
         self.post_empty(self.admin_url(&path)).await
     }
 
@@ -347,7 +402,7 @@ impl GazerClient {
         &self,
         room_name: &str,
     ) -> Result<ParticipantsResponse, GazerError> {
-        let path = format!("/calls/rooms/{room_name}/participants");
+        let path = room_path(room_name, "/participants")?;
         self.get(self.admin_url(&path)).await
     }
 
@@ -357,7 +412,7 @@ impl GazerClient {
         room_name: &str,
         identity: &str,
     ) -> Result<MessageResponse, GazerError> {
-        let path = format!("/calls/rooms/{room_name}/kick");
+        let path = room_path(room_name, "/kick")?;
         let body = ParticipantTargetRequest {
             identity: identity.to_string(),
         };
@@ -370,7 +425,7 @@ impl GazerClient {
         room_name: &str,
         identity: &str,
     ) -> Result<ParticipantMuteResponse, GazerError> {
-        let path = format!("/calls/rooms/{room_name}/mute");
+        let path = room_path(room_name, "/mute")?;
         let body = ParticipantTargetRequest {
             identity: identity.to_string(),
         };
@@ -383,7 +438,7 @@ impl GazerClient {
         room_name: &str,
         identity: &str,
     ) -> Result<ParticipantMuteResponse, GazerError> {
-        let path = format!("/calls/rooms/{room_name}/unmute");
+        let path = room_path(room_name, "/unmute")?;
         let body = ParticipantTargetRequest {
             identity: identity.to_string(),
         };
@@ -392,13 +447,13 @@ impl GazerClient {
 
     /// `POST /api/v1/admin/{community_id}/calls/rooms/{room_name}/mute-all`
     pub async fn mute_all(&self, room_name: &str) -> Result<MuteAllResponse, GazerError> {
-        let path = format!("/calls/rooms/{room_name}/mute-all");
+        let path = room_path(room_name, "/mute-all")?;
         self.post_empty(self.admin_url(&path)).await
     }
 
     /// `GET /api/v1/admin/{community_id}/calls/rooms/{room_name}/raised-hands`
     pub async fn list_hands(&self, room_name: &str) -> Result<RaisedHandsResponse, GazerError> {
-        let path = format!("/calls/rooms/{room_name}/raised-hands");
+        let path = room_path(room_name, "/raised-hands")?;
         self.get(self.admin_url(&path)).await
     }
 
@@ -408,7 +463,7 @@ impl GazerClient {
         room_name: &str,
         user_id: &str,
     ) -> Result<Hand, GazerError> {
-        let path = format!("/calls/rooms/{room_name}/acknowledge-hand");
+        let path = room_path(room_name, "/acknowledge-hand")?;
         let body = AcknowledgeHandRequest {
             user_id: user_id.to_string(),
         };
@@ -422,7 +477,7 @@ impl GazerClient {
         room_name: &str,
         participant_id: &str,
     ) -> Result<LowerHandResponse, GazerError> {
-        let path = format!("/calls/rooms/{room_name}/lower-hand");
+        let path = room_path(room_name, "/lower-hand")?;
         let body = LowerHandRequest {
             participant_id: participant_id.to_string(),
         };
@@ -431,7 +486,7 @@ impl GazerClient {
 
     /// `POST /api/v1/admin/{community_id}/calls/rooms/{room_name}/reset-hands`
     pub async fn reset_hands(&self, room_name: &str) -> Result<ResetHandsResponse, GazerError> {
-        let path = format!("/calls/rooms/{room_name}/reset-hands");
+        let path = room_path(room_name, "/reset-hands")?;
         self.post_empty(self.admin_url(&path)).await
     }
 
@@ -448,6 +503,60 @@ impl GazerClient {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn path_segments_reject_traversal_and_delimiters() {
+        for bad in ["../x", "a/b", "a?b", "%2e", "..", ".", "", "a#b", "a b"] {
+            assert!(room_path(bad, "").is_err(), "room {bad:?}");
+            assert!(dest_path(bad, "/force-cut").is_err(), "dest {bad:?}");
+            assert!(
+                validate_segment("community_id", bad).is_err(),
+                "comm {bad:?}"
+            );
+        }
+        assert!(room_path(&"a".repeat(129), "").is_err());
+        assert_eq!(
+            room_path("Main_room-1", "/lock").unwrap(),
+            "/calls/rooms/Main_room-1/lock"
+        );
+    }
+
+    #[tokio::test]
+    async fn client_calls_with_hostile_ids_fail_before_any_request() {
+        let client = GazerClient::new(GazerClientConfig {
+            hub_url: "http://127.0.0.1:1".into(),
+            community_id: "c1".into(),
+            token: "t".into(),
+            ca_cert_path: None,
+            timeout: std::time::Duration::from_secs(1),
+        })
+        .unwrap();
+        let err = client.get_room("../x").await.unwrap_err();
+        assert!(matches!(
+            err,
+            GazerError::InvalidPathSegment { field: "room_name" }
+        ));
+        let err = client.remove_destination("a/b").await.unwrap_err();
+        assert!(matches!(
+            err,
+            GazerError::InvalidPathSegment {
+                field: "destination_id"
+            }
+        ));
+        let bad = GazerClient::new(GazerClientConfig {
+            hub_url: "http://x".into(),
+            community_id: "../x".into(),
+            token: String::new(),
+            ca_cert_path: None,
+            timeout: std::time::Duration::from_secs(1),
+        });
+        assert!(matches!(
+            bad,
+            Err(GazerError::InvalidPathSegment {
+                field: "community_id"
+            })
+        ));
+    }
+
     use super::*;
     use wiremock::matchers::{bearer_token, body_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};

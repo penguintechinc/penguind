@@ -20,6 +20,7 @@ pub struct ModuleConfig {
 }
 
 impl Default for ModuleConfig {
+    /// Returns the default value for this type.
     fn default() -> Self {
         Self {
             hub_url: gazer_client::DEFAULT_HUB_URL.to_string(),

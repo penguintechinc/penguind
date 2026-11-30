@@ -9,8 +9,8 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use gazer_client::{GazerClient, GazerClientConfig, GazerError};
 use penguin_sdk::{
-    CommandResult, CommandSpec, HealthLevel, HealthReport, HostServices, Module, ModuleError,
-    ModuleInfo, ModuleState, SecretStore, Status,
+    CommandResult, CommandSpec, HealthLevel, HealthReport, HostServices, Logger, Module,
+    ModuleError, ModuleInfo, ModuleState, SecretError, SecretStore, Status,
 };
 
 use crate::commands;
@@ -23,6 +23,8 @@ const AUTH_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Secret keys checked in order during `init` (never read from config or CLI args).
 const SECRET_KEYS: [&str; 2] = ["cat", "token"];
 
+/// Outcome of the most recent hub authentication probe.
+/// Drives the module's health report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AuthState {
     Ok,
@@ -32,6 +34,8 @@ pub(crate) enum AuthState {
 }
 
 impl AuthState {
+    /// Returns the stable lowercase label for this auth state.
+    /// Used in status output and metrics.
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Ok => "ok",
@@ -42,12 +46,16 @@ impl AuthState {
     }
 }
 
+/// A probe result plus the time it was taken.
+/// Cached so health checks do not hammer the hub.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AuthProbe {
     pub(crate) state: AuthState,
     pub(crate) checked_at: SystemTime,
 }
 
+/// Shared interior state of a `GazerModule`.
+/// Set once at `init` and read by commands and health checks.
 struct Inner {
     host: OnceLock<Arc<dyn HostServices>>,
     config: OnceLock<ModuleConfig>,
@@ -61,6 +69,8 @@ struct Inner {
 impl Inner {
     const UNINITIALISED: &'static str = "gazer module used before init";
 
+    /// Builds an un-initialised module.
+    /// All state is populated later by `init`.
     fn new() -> Self {
         Self {
             host: OnceLock::new(),
@@ -81,6 +91,7 @@ pub struct GazerModule {
 }
 
 impl Default for GazerModule {
+    /// Returns the default value for this type.
     fn default() -> Self {
         Self::new()
     }
@@ -94,22 +105,32 @@ impl GazerModule {
         }
     }
 
+    /// Returns the host services handle.
+    /// Panics if called before `init`.
     pub(crate) fn host(&self) -> &Arc<dyn HostServices> {
         self.inner.host.get().expect(Inner::UNINITIALISED)
     }
 
+    /// Returns the parsed module config.
+    /// Panics if called before `init`.
     pub(crate) fn config(&self) -> &ModuleConfig {
         self.inner.config.get().expect(Inner::UNINITIALISED)
     }
 
+    /// Returns the shared hub client.
+    /// Panics if called before `init`.
     pub(crate) fn client(&self) -> &Arc<GazerClient> {
         self.inner.client.get().expect(Inner::UNINITIALISED)
     }
 
+    /// Returns the registered metric handles.
+    /// Panics if called before `init`.
     pub(crate) fn metrics(&self) -> &GazerMetrics {
         self.inner.metrics.get().expect(Inner::UNINITIALISED)
     }
 
+    /// Reports whether a hub token was found at init.
+    /// Used by status and health without exposing the token.
     pub(crate) fn token_present(&self) -> bool {
         self.inner.token_present.load(Ordering::SeqCst)
     }
@@ -164,20 +185,39 @@ pub fn factory() -> Box<dyn Module> {
     Box::new(GazerModule::new())
 }
 
-async fn load_token_from_secrets(secrets: &dyn SecretStore) -> String {
+/// Reads the hub token from the host secret store, trying each known key.
+/// `NotFound` means "not configured" (empty token); any other store error is
+/// logged and returned so it is never mistaken for a missing token.
+async fn load_token_from_secrets(
+    secrets: &dyn SecretStore,
+    logger: &dyn Logger,
+) -> Result<String, ModuleError> {
     for key in SECRET_KEYS {
-        if let Ok(bytes) = secrets.get(key).await {
-            let value = String::from_utf8_lossy(&bytes).trim().to_string();
-            if !value.is_empty() {
-                return value;
+        match secrets.get(key).await {
+            Ok(bytes) => {
+                let value = String::from_utf8_lossy(&bytes).trim().to_string();
+                if !value.is_empty() {
+                    return Ok(value);
+                }
+            }
+            Err(SecretError::NotFound) => {}
+            Err(err) => {
+                logger.error(
+                    "gazer secret store read failed",
+                    &[("key", key), ("error", &err.to_string())],
+                );
+                return Err(ModuleError::new(format!(
+                    "read gazer secret '{key}': {err}"
+                )));
             }
         }
     }
-    String::new()
+    Ok(String::new())
 }
 
 #[async_trait]
 impl Module for GazerModule {
+    /// Returns static module identity metadata.
     fn info(&self) -> ModuleInfo {
         ModuleInfo {
             name: "gazer".to_string(),
@@ -188,7 +228,12 @@ impl Module for GazerModule {
         }
     }
 
+    /// Parses config, loads the token, builds the client and metrics.
+    /// Fails if the module was already initialised.
     async fn init(&self, host: Arc<dyn HostServices>) -> Result<(), ModuleError> {
+        if self.inner.client.get().is_some() {
+            return Err(ModuleError::new("gazer module already initialised"));
+        }
         let raw = host.config();
         let cfg: ModuleConfig = if raw.is_empty() {
             ModuleConfig::default()
@@ -197,7 +242,8 @@ impl Module for GazerModule {
                 .map_err(|err| ModuleError::new(format!("parse gazer config: {err}")))?
         };
 
-        let token = load_token_from_secrets(host.secrets().as_ref()).await;
+        let token =
+            load_token_from_secrets(host.secrets().as_ref(), host.logger().as_ref()).await?;
         let token_present = !token.is_empty();
 
         let client_cfg = GazerClientConfig {
@@ -233,6 +279,7 @@ impl Module for GazerModule {
         Ok(())
     }
 
+    /// Marks the module running; idempotent.
     async fn start(&self) -> Result<(), ModuleError> {
         if self.inner.running.swap(true, Ordering::SeqCst) {
             return Ok(());
@@ -242,6 +289,7 @@ impl Module for GazerModule {
         Ok(())
     }
 
+    /// Marks the module stopped; idempotent.
     async fn stop(&self) -> Result<(), ModuleError> {
         if !self.inner.running.swap(false, Ordering::SeqCst) {
             return Ok(());
@@ -251,6 +299,7 @@ impl Module for GazerModule {
         Ok(())
     }
 
+    /// Reports run state and non-secret detail fields.
     async fn status(&self) -> Result<Status, ModuleError> {
         let running = self.inner.running.load(Ordering::SeqCst);
         let state = if running {
@@ -273,6 +322,7 @@ impl Module for GazerModule {
         Ok(Status { state, detail })
     }
 
+    /// Reports health from a cached hub authentication probe.
     async fn health(&self) -> HealthReport {
         let probe = self.probe_auth().await;
         let (level, message) = match probe.state {
@@ -294,10 +344,12 @@ impl Module for GazerModule {
         }
     }
 
+    /// Returns the gazer command tree.
     fn commands(&self) -> Vec<CommandSpec> {
         commands::command_tree()
     }
 
+    /// Routes a command invocation to its handler.
     async fn dispatch(
         &self,
         path: &[String],
@@ -307,6 +359,7 @@ impl Module for GazerModule {
         commands::dispatch(self, path, flags, args).await
     }
 
+    /// Returns the JSON schema for the module config.
     fn config_schema(&self) -> Option<Vec<u8>> {
         Some(crate::config::CONFIG_SCHEMA.as_bytes().to_vec())
     }
@@ -321,6 +374,60 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const COMM_ID: &str = "550e8400-e29b-41d4-a716-446655440000";
+
+    /// Secret store whose every read fails with a non-NotFound error.
+    struct BrokenStore;
+
+    #[async_trait]
+    impl SecretStore for BrokenStore {
+        /// Always fails, simulating an unavailable backend.
+        async fn get(&self, _key: &str) -> Result<Vec<u8>, SecretError> {
+            Err(SecretError::Other("backend down".to_string()))
+        }
+        /// Unused in these tests.
+        async fn set(&self, _key: &str, _value: &[u8]) -> Result<(), SecretError> {
+            Ok(())
+        }
+        /// Unused in these tests.
+        async fn delete(&self, _key: &str) -> Result<(), SecretError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn secret_store_errors_are_not_treated_as_missing_token() {
+        let logger = crate::testutil::RecordingLogger::default();
+        let err = load_token_from_secrets(&BrokenStore, &logger)
+            .await
+            .expect_err("store error must propagate");
+        assert!(err.to_string().contains("backend down"));
+        assert!(
+            logger
+                .lines()
+                .join("\n")
+                .contains("secret store read failed")
+        );
+
+        // NotFound is the benign "no token configured" case.
+        let empty = crate::testutil::InMemorySecretStore::default();
+        let token = load_token_from_secrets(&empty, &logger).await.unwrap();
+        assert!(token.is_empty());
+    }
+
+    #[tokio::test]
+    async fn second_init_fails_loudly_and_keeps_first_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let module = GazerModule::new();
+        module
+            .init(Arc::new(FakeHost::new(dir.path().to_path_buf())))
+            .await
+            .expect("first init");
+        let err = module
+            .init(Arc::new(FakeHost::new(dir.path().to_path_buf())))
+            .await
+            .expect_err("second init must fail");
+        assert!(err.to_string().contains("already initialised"));
+    }
 
     #[tokio::test]
     async fn init_loads_token_from_cat_or_token_secret_and_never_logs_it() {

@@ -18,6 +18,7 @@ pub struct InMemorySecretStore {
 
 #[async_trait]
 impl SecretStore for InMemorySecretStore {
+    /// Test double: fetches an in-memory secret.
     async fn get(&self, key: &str) -> Result<Vec<u8>, SecretError> {
         self.values
             .lock()
@@ -27,6 +28,7 @@ impl SecretStore for InMemorySecretStore {
             .ok_or(SecretError::NotFound)
     }
 
+    /// Test double: stores an in-memory secret.
     async fn set(&self, key: &str, value: &[u8]) -> Result<(), SecretError> {
         self.values
             .lock()
@@ -35,6 +37,7 @@ impl SecretStore for InMemorySecretStore {
         Ok(())
     }
 
+    /// Test double: removes an in-memory secret.
     async fn delete(&self, key: &str) -> Result<(), SecretError> {
         let mut values = self.values.lock().unwrap();
         values.remove(key).map(|_| ()).ok_or(SecretError::NotFound)
@@ -48,6 +51,7 @@ pub struct RecordingLogger {
 }
 
 impl Logger for RecordingLogger {
+    /// Test double: records a log line.
     fn log(&self, level: LogLevel, message: &str, fields: &[(&str, &str)]) {
         let mut rendered = format!("{} {message}", level.as_str());
         for (key, value) in fields {
@@ -58,6 +62,7 @@ impl Logger for RecordingLogger {
 }
 
 impl RecordingLogger {
+    /// Returns the recorded log lines.
     pub fn lines(&self) -> Vec<String> {
         self.lines.lock().unwrap().clone()
     }
@@ -67,10 +72,12 @@ impl RecordingLogger {
 pub struct FakeLicenseChecker;
 
 impl LicenseChecker for FakeLicenseChecker {
+    /// Test double: all features disabled.
     fn feature_enabled(&self, _key: &str) -> bool {
         true
     }
 
+    /// Test double: fixed tier.
     fn tier(&self) -> String {
         "professional".to_string()
     }
@@ -83,6 +90,7 @@ pub struct FakeEventSink {
 }
 
 impl EventSink for FakeEventSink {
+    /// Test double: discards events.
     fn publish(&self, event: Event) {
         self.events.lock().unwrap().push(event);
     }
@@ -94,6 +102,7 @@ pub struct RecordingMetrics {
 }
 
 impl Default for RecordingMetrics {
+    /// Returns the default value for this type.
     fn default() -> Self {
         Self {
             registry: prometheus::Registry::new(),
@@ -102,6 +111,7 @@ impl Default for RecordingMetrics {
 }
 
 impl Metrics for RecordingMetrics {
+    /// Test double: registers metrics in a local registry.
     fn register(
         &self,
         collector: Box<dyn prometheus::core::Collector>,
@@ -124,6 +134,7 @@ pub struct FakeHost {
 }
 
 impl FakeHost {
+    /// Builds a test host rooted at `data_dir`.
     pub fn new(data_dir: PathBuf) -> Self {
         Self {
             config: Vec::new(),
@@ -138,30 +149,37 @@ impl FakeHost {
 }
 
 impl HostServices for FakeHost {
+    /// Returns the logger.
     fn logger(&self) -> Arc<dyn Logger> {
         self.logger.clone()
     }
 
+    /// Returns the secret store.
     fn secrets(&self) -> Arc<dyn SecretStore> {
         self.secrets.clone()
     }
 
+    /// Returns the license checker.
     fn license(&self) -> Arc<dyn LicenseChecker> {
         self.license.clone()
     }
 
+    /// Returns the metrics registry.
     fn metrics(&self) -> Arc<dyn Metrics> {
         self.metrics.clone()
     }
 
+    /// Returns the canned config bytes.
     fn config(&self) -> Vec<u8> {
         self.config.clone()
     }
 
+    /// Returns the data directory.
     fn data_dir(&self) -> PathBuf {
         self.data_dir.clone()
     }
 
+    /// Returns the event sink.
     fn events(&self) -> Arc<dyn EventSink> {
         self.events.clone()
     }

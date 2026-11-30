@@ -6,10 +6,10 @@
 //!   passed explicitly to print the plaintext key.
 //! - Destination stream keys are NEVER accepted as a plaintext `--stream-key`
 //!   CLI flag. `destination add` and `destination update` read the key only
-//!   from `--stream-key-env <VAR>` or `--stream-key-stdin`.
+//!   from `--stream-key-env <VAR>` or `--stream-key-stdin`, both resolved by
+//!   the CLI client into `stream-key-value`; the daemon never reads env/stdin.
 
 use std::collections::HashMap;
-use std::io::{self, BufRead};
 
 use serde::Serialize;
 use serde_json::json;
@@ -24,6 +24,8 @@ use penguin_sdk::{CommandResult, CommandSpec, FlagSpec, FlagType, ModuleError};
 use crate::mask::mask_secret;
 use crate::module::GazerModule;
 
+/// Builds the shared `--json` output flag spec.
+/// Every command that can print machine-readable output reuses it.
 fn json_flag() -> FlagSpec {
     FlagSpec {
         name: "json".to_string(),
@@ -34,6 +36,8 @@ fn json_flag() -> FlagSpec {
     }
 }
 
+/// Builds a string-valued flag spec with the given name and usage text.
+/// Keeps flag declarations in the command table terse.
 fn string_flag(name: &str, usage: &str) -> FlagSpec {
     FlagSpec {
         name: name.to_string(),
@@ -44,6 +48,8 @@ fn string_flag(name: &str, usage: &str) -> FlagSpec {
     }
 }
 
+/// Builds a boolean flag spec with the given name and usage text.
+/// Keeps flag declarations in the command table terse.
 fn bool_flag(name: &str, usage: &str) -> FlagSpec {
     FlagSpec {
         name: name.to_string(),
@@ -54,6 +60,8 @@ fn bool_flag(name: &str, usage: &str) -> FlagSpec {
     }
 }
 
+/// Builds an integer-valued flag spec with the given name and usage text.
+/// Values are parsed later by `flag_i64`.
 fn int_flag(name: &str, usage: &str) -> FlagSpec {
     FlagSpec {
         name: name.to_string(),
@@ -64,6 +72,8 @@ fn int_flag(name: &str, usage: &str) -> FlagSpec {
     }
 }
 
+/// Builds a leaf command spec with no positional-argument requirement.
+/// Used to declare each gazer subcommand in the command tree.
 fn leaf(name: &str, use_line: &str, short: &str, flags: Vec<FlagSpec>) -> CommandSpec {
     CommandSpec {
         name: name.to_string(),
@@ -74,6 +84,8 @@ fn leaf(name: &str, use_line: &str, short: &str, flags: Vec<FlagSpec>) -> Comman
     }
 }
 
+/// Builds a leaf command spec that also declares its positional arguments.
+/// Used for subcommands that take ids or names.
 fn leaf_args(
     name: &str,
     use_line: &str,
@@ -445,36 +457,14 @@ pub fn command_tree() -> Vec<CommandSpec> {
     ]
 }
 
-/// Dispatches a `pdcli gazer` command using real env/stdin for destination keys.
+/// Dispatches a `pdcli gazer` command. The daemon never reads its own env or
+/// stdin: stream keys arrive pre-resolved in the `stream-key-value` flag.
 pub async fn dispatch(
     module: &GazerModule,
     path: &[String],
     flags: &HashMap<String, String>,
     args: &[String],
 ) -> Result<CommandResult, ModuleError> {
-    dispatch_with_io(
-        module,
-        path,
-        flags,
-        args,
-        |var| std::env::var(var).map_err(|_| ()),
-        read_stdin_secret,
-    )
-    .await
-}
-
-async fn dispatch_with_io<E, F>(
-    module: &GazerModule,
-    path: &[String],
-    flags: &HashMap<String, String>,
-    args: &[String],
-    env_reader: E,
-    stdin_reader: F,
-) -> Result<CommandResult, ModuleError>
-where
-    E: FnOnce(&str) -> Result<String, ()>,
-    F: FnOnce() -> Result<String, ModuleError>,
-{
     let parts: Vec<&str> = path.iter().map(String::as_str).collect();
     match parts.as_slice() {
         ["status"] => cmd_status(module, flags).await,
@@ -486,10 +476,8 @@ where
         ["config", "rotate-key"] => cmd_config_rotate_key(module, flags).await,
 
         ["destination", "list"] => cmd_dest_list(module, flags).await,
-        ["destination", "add"] => cmd_dest_add(module, flags, env_reader, stdin_reader).await,
-        ["destination", "update"] => {
-            cmd_dest_update(module, flags, args, env_reader, stdin_reader).await
-        }
+        ["destination", "add"] => cmd_dest_add(module, flags).await,
+        ["destination", "update"] => cmd_dest_update(module, flags, args).await,
         ["destination", "remove"] => cmd_dest_remove(module, flags, args).await,
         ["destination", "force-cut"] => cmd_dest_force_cut(module, flags, args).await,
 
@@ -526,8 +514,8 @@ where
     }
 }
 
-// ── Helpers ──────────────────────────────────────────────────────────────────
-
+/// Parses an optional boolean flag, returning `None` when absent or unparsable.
+/// Lets handlers distinguish unset from explicitly false.
 fn flag_bool(flags: &HashMap<String, String>, name: &str) -> Option<bool> {
     flags.get(name).and_then(|v| match v.as_str() {
         "true" | "1" | "yes" => Some(true),
@@ -536,6 +524,8 @@ fn flag_bool(flags: &HashMap<String, String>, name: &str) -> Option<bool> {
     })
 }
 
+/// Returns a flag's value only when it is present and non-empty.
+/// Treats an empty string the same as an omitted flag.
 fn flag_non_empty(flags: &HashMap<String, String>, name: &str) -> Option<String> {
     flags
         .get(name)
@@ -543,6 +533,8 @@ fn flag_non_empty(flags: &HashMap<String, String>, name: &str) -> Option<String>
         .filter(|s| !s.is_empty())
 }
 
+/// Parses an optional integer flag, erroring on malformed input.
+/// Absent flags yield `Ok(None)` so callers can skip the field.
 fn flag_i64(flags: &HashMap<String, String>, name: &str) -> Result<Option<i64>, ModuleError> {
     match flag_non_empty(flags, name) {
         Some(raw) => raw
@@ -553,10 +545,14 @@ fn flag_i64(flags: &HashMap<String, String>, name: &str) -> Result<Option<i64>, 
     }
 }
 
+/// Reports whether the caller asked for JSON output via `--json`.
+/// Selects between structured and human-readable rendering.
 fn wants_json(flags: &HashMap<String, String>) -> bool {
     flag_bool(flags, "json").unwrap_or(false)
 }
 
+/// Returns the positional argument at `index` or a descriptive usage error.
+/// Guards handlers against missing ids or names.
 fn require_arg<'a>(args: &'a [String], index: usize, name: &str) -> Result<&'a str, ModuleError> {
     args.get(index)
         .map(String::as_str)
@@ -564,65 +560,30 @@ fn require_arg<'a>(args: &'a [String], index: usize, name: &str) -> Result<&'a s
         .ok_or_else(|| ModuleError::new(format!("missing required argument <{name}>")))
 }
 
-fn read_stdin_secret() -> Result<String, ModuleError> {
-    let stdin = io::stdin();
-    let mut line = String::new();
-    stdin
-        .lock()
-        .read_line(&mut line)
-        .map_err(|err| ModuleError::new(format!("read stream key from stdin: {err}")))?;
-    let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
-    if trimmed.is_empty() {
-        return Err(ModuleError::new("stdin stream key was empty"));
-    }
-    Ok(trimmed)
-}
-
-fn resolve_stream_key<E, F>(
+/// Returns the stream key resolved client-side into `stream-key-value`.
+/// Rejects raw `--stream-key-env`/`--stream-key-stdin` flags (the CLI must
+/// resolve those), and never logs or echoes the value.
+fn resolve_stream_key(
     flags: &HashMap<String, String>,
     required: bool,
-    env_reader: E,
-    stdin_reader: F,
-) -> Result<Option<String>, ModuleError>
-where
-    E: FnOnce(&str) -> Result<String, ()>,
-    F: FnOnce() -> Result<String, ModuleError>,
-{
-    let env_name = flag_non_empty(flags, "stream-key-env");
-    let use_stdin = flag_bool(flags, "stream-key-stdin").unwrap_or(false);
-
-    if env_name.is_some() && use_stdin {
+) -> Result<Option<String>, ModuleError> {
+    if flags.contains_key("stream-key-env") || flags.contains_key("stream-key-stdin") {
         return Err(ModuleError::new(
-            "specify only one of --stream-key-env or --stream-key-stdin",
+            "stream-key-env/stream-key-stdin must be resolved by the CLI client; \
+             the daemon does not read its own environment or stdin",
         ));
     }
-
-    if let Some(var) = env_name {
-        let val = env_reader(&var).map_err(|()| {
-            ModuleError::new(format!(
-                "environment variable '{var}' referenced by --stream-key-env is not set"
-            ))
-        })?;
-        if val.is_empty() {
-            return Err(ModuleError::new(format!(
-                "environment variable '{var}' is empty"
-            )));
-        }
-        return Ok(Some(val));
-    }
-
-    if use_stdin {
-        return Ok(Some(stdin_reader()?));
-    }
-
-    if required {
-        return Err(ModuleError::new(
+    match flag_non_empty(flags, "stream-key-value") {
+        Some(value) => Ok(Some(value)),
+        None if required => Err(ModuleError::new(
             "destination stream key required: pass --stream-key-env <VAR> or --stream-key-stdin",
-        ));
+        )),
+        None => Ok(None),
     }
-    Ok(None)
 }
 
+/// Renders a response as pretty JSON or via the supplied text formatter.
+/// Centralises the `--json` switch for all handlers.
 fn render<T: Serialize>(
     flags: &HashMap<String, String>,
     value: &T,
@@ -643,6 +604,8 @@ fn render<T: Serialize>(
     })
 }
 
+/// Maps a `GazerError` onto an actionable `ModuleError` message.
+/// Surfaces HTTP status context such as 402/429/503 to the operator.
 fn map_api_error(err: GazerError) -> ModuleError {
     match err {
         GazerError::PaymentRequired { body } => {
@@ -671,8 +634,8 @@ fn map_api_error(err: GazerError) -> ModuleError {
     }
 }
 
-// ── Command Handlers ─────────────────────────────────────────────────────────
-
+/// Handles the `status` subcommand.
+/// Calls the matching hub-api endpoint and renders the result (JSON with `--json`).
 async fn cmd_status(
     module: &GazerModule,
     flags: &HashMap<String, String>,
@@ -706,6 +669,8 @@ async fn cmd_status(
     render(flags, &payload, human)
 }
 
+/// Handles the `config show` subcommand.
+/// Calls the matching hub-api endpoint and renders the result (JSON with `--json`).
 async fn cmd_config_show(
     module: &GazerModule,
     flags: &HashMap<String, String>,
@@ -729,6 +694,8 @@ async fn cmd_config_show(
     render(flags, &json!({ "config": cfg }), human)
 }
 
+/// Formats the one-time stream-key reveal output.
+/// The key is shown only on create/rotate and is never logged.
 fn render_key_reveal(
     flags: &HashMap<String, String>,
     resp: KeyRevealResponse,
@@ -753,6 +720,8 @@ fn render_key_reveal(
     render(flags, &payload, human)
 }
 
+/// Handles the `config create` subcommand.
+/// Calls the matching hub-api endpoint and renders the result (JSON with `--json`).
 async fn cmd_config_create(
     module: &GazerModule,
     flags: &HashMap<String, String>,
@@ -769,6 +738,8 @@ async fn cmd_config_create(
     render_key_reveal(flags, resp)
 }
 
+/// Handles the `config update` subcommand.
+/// Calls the matching hub-api endpoint and renders the result (JSON with `--json`).
 async fn cmd_config_update(
     module: &GazerModule,
     flags: &HashMap<String, String>,
@@ -792,6 +763,8 @@ async fn cmd_config_update(
     render(flags, &json!({ "config": cfg }), human)
 }
 
+/// Handles the `config delete` subcommand.
+/// Calls the matching hub-api endpoint and renders the result (JSON with `--json`).
 async fn cmd_config_delete(
     module: &GazerModule,
     flags: &HashMap<String, String>,
@@ -803,6 +776,8 @@ async fn cmd_config_delete(
     render(flags, &resp, resp.message.clone())
 }
 
+/// Handles the `config rotate key` subcommand.
+/// Calls the matching hub-api endpoint and renders the result (JSON with `--json`).
 async fn cmd_config_rotate_key(
     module: &GazerModule,
     flags: &HashMap<String, String>,
@@ -814,6 +789,8 @@ async fn cmd_config_rotate_key(
     render_key_reveal(flags, resp)
 }
 
+/// Handles the `dest list` subcommand.
+/// Calls the matching hub-api endpoint and renders the result (JSON with `--json`).
 async fn cmd_dest_list(
     module: &GazerModule,
     flags: &HashMap<String, String>,
@@ -839,21 +816,17 @@ async fn cmd_dest_list(
     render(flags, &json!({ "destinations": destinations }), human)
 }
 
-async fn cmd_dest_add<E, F>(
+/// Handles the `dest add` subcommand.
+/// Calls the matching hub-api endpoint and renders the result (JSON with `--json`).
+async fn cmd_dest_add(
     module: &GazerModule,
     flags: &HashMap<String, String>,
-    env_reader: E,
-    stdin_reader: F,
-) -> Result<CommandResult, ModuleError>
-where
-    E: FnOnce(&str) -> Result<String, ()>,
-    F: FnOnce() -> Result<String, ModuleError>,
-{
+) -> Result<CommandResult, ModuleError> {
     let platform = flag_non_empty(flags, "platform")
         .ok_or_else(|| ModuleError::new("missing required flag --platform"))?;
     let rtmp_url = flag_non_empty(flags, "rtmp-url")
         .ok_or_else(|| ModuleError::new("missing required flag --rtmp-url"))?;
-    let stream_key = resolve_stream_key(flags, true, env_reader, stdin_reader)?
+    let stream_key = resolve_stream_key(flags, true)?
         .ok_or_else(|| ModuleError::new("destination stream key is required"))?;
 
     let req = AddDestinationRequest {
@@ -877,19 +850,15 @@ where
     render(flags, &json!({ "destination": dest }), human)
 }
 
-async fn cmd_dest_update<E, F>(
+/// Handles the `dest update` subcommand.
+/// Calls the matching hub-api endpoint and renders the result (JSON with `--json`).
+async fn cmd_dest_update(
     module: &GazerModule,
     flags: &HashMap<String, String>,
     args: &[String],
-    env_reader: E,
-    stdin_reader: F,
-) -> Result<CommandResult, ModuleError>
-where
-    E: FnOnce(&str) -> Result<String, ()>,
-    F: FnOnce() -> Result<String, ModuleError>,
-{
+) -> Result<CommandResult, ModuleError> {
     let id = require_arg(args, 0, "destination-id")?;
-    let stream_key = resolve_stream_key(flags, false, env_reader, stdin_reader)?;
+    let stream_key = resolve_stream_key(flags, false)?;
     let req = UpdateDestinationRequest {
         platform: flag_non_empty(flags, "platform"),
         rtmp_url: flag_non_empty(flags, "rtmp-url"),
@@ -911,6 +880,8 @@ where
     render(flags, &json!({ "destination": dest }), human)
 }
 
+/// Handles the `dest remove` subcommand.
+/// Calls the matching hub-api endpoint and renders the result (JSON with `--json`).
 async fn cmd_dest_remove(
     module: &GazerModule,
     flags: &HashMap<String, String>,
@@ -924,6 +895,8 @@ async fn cmd_dest_remove(
     render(flags, &resp, resp.message.clone())
 }
 
+/// Handles the `dest force cut` subcommand.
+/// Calls the matching hub-api endpoint and renders the result (JSON with `--json`).
 async fn cmd_dest_force_cut(
     module: &GazerModule,
     flags: &HashMap<String, String>,
@@ -939,6 +912,8 @@ async fn cmd_dest_force_cut(
     render(flags, &json!({ "destination": dest }), human)
 }
 
+/// Handles the `stream status` subcommand.
+/// Calls the matching hub-api endpoint and renders the result (JSON with `--json`).
 async fn cmd_stream_status(
     module: &GazerModule,
     flags: &HashMap<String, String>,
@@ -954,6 +929,8 @@ async fn cmd_stream_status(
     render(flags, &json!({ "status": status }), human)
 }
 
+/// Handles the `stream start` subcommand.
+/// Calls the matching hub-api endpoint and renders the result (JSON with `--json`).
 async fn cmd_stream_start(
     module: &GazerModule,
     flags: &HashMap<String, String>,
@@ -970,6 +947,8 @@ async fn cmd_stream_start(
     render(flags, &resp, human)
 }
 
+/// Handles the `stream stop` subcommand.
+/// Calls the matching hub-api endpoint and renders the result (JSON with `--json`).
 async fn cmd_stream_stop(
     module: &GazerModule,
     flags: &HashMap<String, String>,
@@ -982,6 +961,8 @@ async fn cmd_stream_stop(
     render(flags, &resp, human)
 }
 
+/// Handles the `stream live` subcommand.
+/// Calls the matching hub-api endpoint and renders the result (JSON with `--json`).
 async fn cmd_stream_live(
     module: &GazerModule,
     flags: &HashMap<String, String>,
@@ -1014,6 +995,8 @@ async fn cmd_stream_live(
     render(flags, &json!({ "streams": streams }), human)
 }
 
+/// Handles the `room list` subcommand.
+/// Calls the matching hub-api endpoint and renders the result (JSON with `--json`).
 async fn cmd_room_list(
     module: &GazerModule,
     flags: &HashMap<String, String>,
@@ -1041,6 +1024,8 @@ async fn cmd_room_list(
     render(flags, &json!({ "rooms": rooms }), human)
 }
 
+/// Handles the `room show` subcommand.
+/// Calls the matching hub-api endpoint and renders the result (JSON with `--json`).
 async fn cmd_room_show(
     module: &GazerModule,
     flags: &HashMap<String, String>,
@@ -1061,6 +1046,8 @@ async fn cmd_room_show(
     render(flags, &room, human)
 }
 
+/// Handles the `room create` subcommand.
+/// Calls the matching hub-api endpoint and renders the result (JSON with `--json`).
 async fn cmd_room_create(
     module: &GazerModule,
     flags: &HashMap<String, String>,
@@ -1080,6 +1067,8 @@ async fn cmd_room_create(
     render(flags, &room, human)
 }
 
+/// Handles the `room update` subcommand.
+/// Calls the matching hub-api endpoint and renders the result (JSON with `--json`).
 async fn cmd_room_update(
     module: &GazerModule,
     flags: &HashMap<String, String>,
@@ -1099,6 +1088,8 @@ async fn cmd_room_update(
     render(flags, &room, human)
 }
 
+/// Handles the `room delete` subcommand.
+/// Calls the matching hub-api endpoint and renders the result (JSON with `--json`).
 async fn cmd_room_delete(
     module: &GazerModule,
     flags: &HashMap<String, String>,
@@ -1112,6 +1103,8 @@ async fn cmd_room_delete(
     render(flags, &resp, resp.message.clone())
 }
 
+/// Handles the `room lock` subcommand.
+/// Calls the matching hub-api endpoint and renders the result (JSON with `--json`).
 async fn cmd_room_lock(
     module: &GazerModule,
     flags: &HashMap<String, String>,
@@ -1125,6 +1118,8 @@ async fn cmd_room_lock(
     render(flags, &resp, resp.message.clone())
 }
 
+/// Handles the `room unlock` subcommand.
+/// Calls the matching hub-api endpoint and renders the result (JSON with `--json`).
 async fn cmd_room_unlock(
     module: &GazerModule,
     flags: &HashMap<String, String>,
@@ -1138,6 +1133,8 @@ async fn cmd_room_unlock(
     render(flags, &resp, resp.message.clone())
 }
 
+/// Handles the `room participants` subcommand.
+/// Calls the matching hub-api endpoint and renders the result (JSON with `--json`).
 async fn cmd_room_participants(
     module: &GazerModule,
     flags: &HashMap<String, String>,
@@ -1165,6 +1162,8 @@ async fn cmd_room_participants(
     render(flags, &resp, human)
 }
 
+/// Handles the `room kick` subcommand.
+/// Calls the matching hub-api endpoint and renders the result (JSON with `--json`).
 async fn cmd_room_kick(
     module: &GazerModule,
     flags: &HashMap<String, String>,
@@ -1179,6 +1178,8 @@ async fn cmd_room_kick(
     render(flags, &resp, resp.message.clone())
 }
 
+/// Handles the `room mute` subcommand.
+/// Calls the matching hub-api endpoint and renders the result (JSON with `--json`).
 async fn cmd_room_mute(
     module: &GazerModule,
     flags: &HashMap<String, String>,
@@ -1194,6 +1195,8 @@ async fn cmd_room_mute(
     render(flags, &resp, human)
 }
 
+/// Handles the `room unmute` subcommand.
+/// Calls the matching hub-api endpoint and renders the result (JSON with `--json`).
 async fn cmd_room_unmute(
     module: &GazerModule,
     flags: &HashMap<String, String>,
@@ -1209,6 +1212,8 @@ async fn cmd_room_unmute(
     render(flags, &resp, human)
 }
 
+/// Handles the `room mute all` subcommand.
+/// Calls the matching hub-api endpoint and renders the result (JSON with `--json`).
 async fn cmd_room_mute_all(
     module: &GazerModule,
     flags: &HashMap<String, String>,
@@ -1223,6 +1228,8 @@ async fn cmd_room_mute_all(
     render(flags, &resp, human)
 }
 
+/// Handles the `hand list` subcommand.
+/// Calls the matching hub-api endpoint and renders the result (JSON with `--json`).
 async fn cmd_hand_list(
     module: &GazerModule,
     flags: &HashMap<String, String>,
@@ -1253,6 +1260,8 @@ async fn cmd_hand_list(
     render(flags, &resp, human)
 }
 
+/// Handles the `hand ack` subcommand.
+/// Calls the matching hub-api endpoint and renders the result (JSON with `--json`).
 async fn cmd_hand_ack(
     module: &GazerModule,
     flags: &HashMap<String, String>,
@@ -1268,6 +1277,8 @@ async fn cmd_hand_ack(
     render(flags, &json!({ "hand": hand }), human)
 }
 
+/// Handles the `hand lower` subcommand.
+/// Calls the matching hub-api endpoint and renders the result (JSON with `--json`).
 async fn cmd_hand_lower(
     module: &GazerModule,
     flags: &HashMap<String, String>,
@@ -1283,6 +1294,8 @@ async fn cmd_hand_lower(
     render(flags, &resp, human)
 }
 
+/// Handles the `hand reset` subcommand.
+/// Calls the matching hub-api endpoint and renders the result (JSON with `--json`).
 async fn cmd_hand_reset(
     module: &GazerModule,
     flags: &HashMap<String, String>,
@@ -1297,6 +1310,8 @@ async fn cmd_hand_reset(
     render(flags, &resp, human)
 }
 
+/// Handles the `town hall show` subcommand.
+/// Calls the matching hub-api endpoint and renders the result (JSON with `--json`).
 async fn cmd_town_hall_show(
     module: &GazerModule,
     flags: &HashMap<String, String>,
@@ -1312,6 +1327,8 @@ async fn cmd_town_hall_show(
     render(flags, &resp, human)
 }
 
+/// Handles the `town hall ensure` subcommand.
+/// Calls the matching hub-api endpoint and renders the result (JSON with `--json`).
 async fn cmd_town_hall_ensure(
     module: &GazerModule,
     flags: &HashMap<String, String>,
@@ -1432,7 +1449,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn destination_add_reads_key_from_env_or_stdin_only() {
+    async fn destination_add_takes_only_cli_resolved_key_and_refuses_daemon_side_env_stdin() {
         let server = MockServer::start().await;
         let module = setup_module(&server).await;
 
@@ -1467,81 +1484,36 @@ mod tests {
             "rtmps://live.twitch.tv/app".to_string(),
         );
 
-        // Missing both --stream-key-env and --stream-key-stdin must fail.
-        let err = dispatch_with_io(
-            &module,
-            &["destination".to_string(), "add".to_string()],
-            &flags,
-            &[],
-            |_| Err(()),
-            || Ok("unused".to_string()),
-        )
-        .await
-        .expect_err("missing key source must fail");
+        let add_path = || ["destination".to_string(), "add".to_string()];
+
+        // No resolved key: fails loud, naming the CLI flags.
+        let err = dispatch(&module, &add_path(), &flags, &[])
+            .await
+            .expect_err("missing key source must fail");
         assert!(err.to_string().contains("--stream-key-env"));
 
-        // --stream-key-stdin reads from stdin_reader.
-        flags.insert("stream-key-stdin".to_string(), "true".to_string());
-        let res = dispatch_with_io(
-            &module,
-            &["destination".to_string(), "add".to_string()],
-            &flags,
-            &[],
-            |_| Err(()),
-            || Ok("live_from_stdin_secret".to_string()),
-        )
-        .await
-        .expect("destination add via stdin");
+        // Raw env/stdin flags reaching the daemon are rejected, never honoured
+        // (the daemon must not read its own env or stdin).
+        for raw in ["stream-key-env", "stream-key-stdin"] {
+            let mut bad = flags.clone();
+            bad.insert(raw.to_string(), "PATH".to_string());
+            let err = dispatch(&module, &add_path(), &bad, &[])
+                .await
+                .expect_err("daemon-side env/stdin must be refused");
+            assert!(err.to_string().contains("resolved by the CLI"));
+            assert!(!err.to_string().contains("live_from_stdin_secret"));
+        }
+
+        // CLI-resolved value is sent and never echoed.
+        flags.insert(
+            "stream-key-value".to_string(),
+            "live_from_stdin_secret".to_string(),
+        );
+        let res = dispatch(&module, &add_path(), &flags, &[])
+            .await
+            .expect("destination add via resolved value");
         assert!(res.output.contains("d-1"));
         assert!(!res.output.contains("live_from_stdin_secret"));
-
-        // --stream-key-env reads from env_reader.
-        let env_var = "GAZER_TEST_DEST_KEY_UNIT";
-        Mock::given(method("POST"))
-            .and(path(format!(
-                "/api/v1/admin/{COMM_ID}/streams/destinations"
-            )))
-            .and(body_json(json!({
-                "platform": "twitch",
-                "rtmp_url": "rtmps://live.twitch.tv/app",
-                "stream_key": "live_from_env_secret"
-            })))
-            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
-                "success": true,
-                "destination": {
-                    "id": "d-2",
-                    "platform": "twitch",
-                    "rtmp_url": "rtmps://live.twitch.tv",
-                    "max_resolution": "1080p",
-                    "video_codec": "h264",
-                    "enabled": true,
-                    "force_cut": false
-                }
-            })))
-            .mount(&server)
-            .await;
-
-        let mut env_flags = HashMap::new();
-        env_flags.insert("platform".to_string(), "twitch".to_string());
-        env_flags.insert(
-            "rtmp-url".to_string(),
-            "rtmps://live.twitch.tv/app".to_string(),
-        );
-        env_flags.insert("stream-key-env".to_string(), env_var.to_string());
-        let res2 = dispatch_with_io(
-            &module,
-            &["destination".to_string(), "add".to_string()],
-            &env_flags,
-            &[],
-            |var| {
-                assert_eq!(var, env_var);
-                Ok("live_from_env_secret".to_string())
-            },
-            || Ok(String::new()),
-        )
-        .await
-        .expect("destination add via env");
-        assert!(res2.output.contains("d-2"));
     }
 
     #[tokio::test]

@@ -14,6 +14,8 @@ pub enum ErrorBody {
 }
 
 impl std::fmt::Display for ErrorBody {
+    /// Formats this value with secrets redacted.
+    /// Safe to log.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Structured { code, message } => {
@@ -66,6 +68,10 @@ pub enum GazerError {
     /// Client construction, configuration, or TLS bootstrap failure.
     #[error("failed to set up gazer HTTP client: {0}")]
     Setup(String),
+
+    /// A value destined for a URL path segment failed validation.
+    #[error("invalid {field}: must match [A-Za-z0-9_-]{{1,128}}")]
+    InvalidPathSegment { field: &'static str },
 
     /// Network, DNS, timeout, or TLS transport failure.
     #[error("transport error: {0}")]
@@ -123,7 +129,10 @@ impl GazerError {
             Self::RateLimited { .. } => Some(429),
             Self::ServiceUnavailable { .. } => Some(503),
             Self::Status { status, .. } => Some(*status),
-            Self::Setup(_) | Self::Transport(_) | Self::Decode(_) => None,
+            Self::Setup(_)
+            | Self::InvalidPathSegment { .. }
+            | Self::Transport(_)
+            | Self::Decode(_) => None,
         }
     }
 }

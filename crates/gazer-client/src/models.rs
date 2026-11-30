@@ -8,6 +8,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+/// Returns a fixed placeholder for a sensitive string field.
+/// Used in `Debug` impls so secrets never reach logs.
 fn redact_field(value: &str) -> &'static str {
     if value.is_empty() {
         "<empty>"
@@ -16,6 +18,8 @@ fn redact_field(value: &str) -> &'static str {
     }
 }
 
+/// Returns a fixed placeholder for a sensitive optional field.
+/// Used in `Debug` impls so secrets never reach logs.
 fn redact_opt(value: &Option<String>) -> &'static str {
     match value {
         Some(s) if !s.is_empty() => "<redacted>",
@@ -33,11 +37,11 @@ pub struct MessageResponse {
     pub message: String,
 }
 
+/// Serde default returning `true`.
+/// Used for fields that are enabled unless explicitly disabled.
 fn default_true() -> bool {
     true
 }
-
-// ── Stream Config ────────────────────────────────────────────────────────────
 
 /// Community stream configuration (never includes the plaintext stream key).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -96,6 +100,8 @@ pub struct KeyRevealResponse {
 }
 
 impl fmt::Debug for KeyRevealResponse {
+    /// Formats this value with secrets redacted.
+    /// Safe to log.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("KeyRevealResponse")
             .field("success", &self.success)
@@ -126,8 +132,6 @@ pub struct UpdateStreamConfigRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_codec: Option<String>,
 }
-
-// ── Output Destinations ──────────────────────────────────────────────────────
 
 /// Redacted output destination DTO returned by `hub-api`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -189,6 +193,8 @@ pub struct AddDestinationRequest {
 }
 
 impl fmt::Debug for AddDestinationRequest {
+    /// Formats this value with secrets redacted.
+    /// Safe to log.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AddDestinationRequest")
             .field("platform", &self.platform)
@@ -225,6 +231,8 @@ pub struct UpdateDestinationRequest {
 }
 
 impl fmt::Debug for UpdateDestinationRequest {
+    /// Formats this value with secrets redacted.
+    /// Safe to log.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UpdateDestinationRequest")
             .field("platform", &self.platform)
@@ -245,8 +253,6 @@ pub struct ToggleForceCutRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub force_cut: Option<bool>,
 }
-
-// ── Pipeline & Live Streams ──────────────────────────────────────────────────
 
 /// Live streaming status for a community.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -324,8 +330,6 @@ pub struct LiveStreamsResponse {
     #[serde(default)]
     pub streams: Vec<LiveStream>,
 }
-
-// ── Calls / Rooms ────────────────────────────────────────────────────────────
 
 /// Live RTC room descriptor.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
