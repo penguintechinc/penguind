@@ -1,0 +1,168 @@
+//! Test doubles for `penguin-module-gazer` unit and integration tests.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use penguin_sdk::{
+    Event, EventSink, HostServices, LicenseChecker, LogLevel, Logger, Metrics, MetricsError,
+    SecretError, SecretStore,
+};
+
+/// In-memory [`SecretStore`] for tests.
+#[derive(Default)]
+pub struct InMemorySecretStore {
+    values: Mutex<HashMap<String, Vec<u8>>>,
+}
+
+#[async_trait]
+impl SecretStore for InMemorySecretStore {
+    async fn get(&self, key: &str) -> Result<Vec<u8>, SecretError> {
+        self.values
+            .lock()
+            .unwrap()
+            .get(key)
+            .cloned()
+            .ok_or(SecretError::NotFound)
+    }
+
+    async fn set(&self, key: &str, value: &[u8]) -> Result<(), SecretError> {
+        self.values
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), value.to_vec());
+        Ok(())
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), SecretError> {
+        let mut values = self.values.lock().unwrap();
+        values.remove(key).map(|_| ()).ok_or(SecretError::NotFound)
+    }
+}
+
+/// [`Logger`] recording every emitted line for secret-hygiene assertions.
+#[derive(Default)]
+pub struct RecordingLogger {
+    lines: Mutex<Vec<String>>,
+}
+
+impl Logger for RecordingLogger {
+    fn log(&self, level: LogLevel, message: &str, fields: &[(&str, &str)]) {
+        let mut rendered = format!("{} {message}", level.as_str());
+        for (key, value) in fields {
+            rendered.push_str(&format!(" {key}={value}"));
+        }
+        self.lines.lock().unwrap().push(rendered);
+    }
+}
+
+impl RecordingLogger {
+    pub fn lines(&self) -> Vec<String> {
+        self.lines.lock().unwrap().clone()
+    }
+}
+
+/// [`LicenseChecker`] stub.
+pub struct FakeLicenseChecker;
+
+impl LicenseChecker for FakeLicenseChecker {
+    fn feature_enabled(&self, _key: &str) -> bool {
+        true
+    }
+
+    fn tier(&self) -> String {
+        "professional".to_string()
+    }
+}
+
+/// [`EventSink`] stub.
+#[derive(Default)]
+pub struct FakeEventSink {
+    events: Mutex<Vec<Event>>,
+}
+
+impl EventSink for FakeEventSink {
+    fn publish(&self, event: Event) {
+        self.events.lock().unwrap().push(event);
+    }
+}
+
+/// Private `prometheus::Registry` per test.
+pub struct RecordingMetrics {
+    registry: prometheus::Registry,
+}
+
+impl Default for RecordingMetrics {
+    fn default() -> Self {
+        Self {
+            registry: prometheus::Registry::new(),
+        }
+    }
+}
+
+impl Metrics for RecordingMetrics {
+    fn register(
+        &self,
+        collector: Box<dyn prometheus::core::Collector>,
+    ) -> Result<(), MetricsError> {
+        self.registry
+            .register(collector)
+            .map_err(|err| MetricsError(err.to_string()))
+    }
+}
+
+/// Minimal [`HostServices`] test double.
+pub struct FakeHost {
+    pub config: Vec<u8>,
+    pub secrets: Arc<InMemorySecretStore>,
+    pub logger: Arc<RecordingLogger>,
+    license: Arc<FakeLicenseChecker>,
+    metrics: Arc<RecordingMetrics>,
+    data_dir: PathBuf,
+    events: Arc<FakeEventSink>,
+}
+
+impl FakeHost {
+    pub fn new(data_dir: PathBuf) -> Self {
+        Self {
+            config: Vec::new(),
+            secrets: Arc::new(InMemorySecretStore::default()),
+            logger: Arc::new(RecordingLogger::default()),
+            license: Arc::new(FakeLicenseChecker),
+            metrics: Arc::new(RecordingMetrics::default()),
+            data_dir,
+            events: Arc::new(FakeEventSink::default()),
+        }
+    }
+}
+
+impl HostServices for FakeHost {
+    fn logger(&self) -> Arc<dyn Logger> {
+        self.logger.clone()
+    }
+
+    fn secrets(&self) -> Arc<dyn SecretStore> {
+        self.secrets.clone()
+    }
+
+    fn license(&self) -> Arc<dyn LicenseChecker> {
+        self.license.clone()
+    }
+
+    fn metrics(&self) -> Arc<dyn Metrics> {
+        self.metrics.clone()
+    }
+
+    fn config(&self) -> Vec<u8> {
+        self.config.clone()
+    }
+
+    fn data_dir(&self) -> PathBuf {
+        self.data_dir.clone()
+    }
+
+    fn events(&self) -> Arc<dyn EventSink> {
+        self.events.clone()
+    }
+}

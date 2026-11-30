@@ -1835,6 +1835,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "gazer-client"
+version = "0.2.0"
+dependencies = [
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+ "webpki-roots",
+ "wiremock",
+]
+
+[[package]]
 name = "gdk"
 version = "0.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3850,6 +3864,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "penguin-module-gazer"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "gazer-client",
+ "jsonschema",
+ "penguin-sdk",
+ "prometheus",
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "tempfile",
+ "tokio",
+ "wiremock",
+]
+
+[[package]]
 name = "penguin-module-squawk"
 version = "0.2.0"
 dependencies = [
@@ -3965,6 +3996,7 @@ dependencies = [
 name = "penguin-registry"
 version = "0.2.0"
 dependencies = [
+ "penguin-module-gazer",
  "penguin-module-squawk",
  "penguin-module-tobogganing",
  "penguin-module-waddleai",
