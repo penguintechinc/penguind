@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 penguin-sdk.workspace = true
+penguin-wasm-guest = { path = "../penguin-wasm-guest" }
 wasmtime.workspace = true
 tokio.workspace = true
 async-trait.workspace = true

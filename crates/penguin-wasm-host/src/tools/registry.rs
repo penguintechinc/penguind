@@ -16,7 +16,7 @@ use crate::tools::ToolMetrics;
 /// Largest accepted serialized argument payload (matches the waddles tool-invoke cap).
 /// Enforced at the ABI boundary, where the raw bytes are already in hand, so the
 /// registry never re-serializes parsed arguments just to measure them.
-pub const MAX_ARGS_BYTES: usize = 64 * 1024;
+pub use penguin_wasm_guest::codes::MAX_ARGS_BYTES;
 
 /// The declared JSON type of a tool's result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

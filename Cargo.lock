@@ -4106,6 +4106,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "penguin-wasm-guest"
+version = "0.2.0"
+
+[[package]]
 name = "penguin-wasm-host"
 version = "0.2.0"
 dependencies = [
@@ -4113,6 +4117,7 @@ dependencies = [
  "jsonschema",
  "minisign-verify",
  "penguin-sdk",
+ "penguin-wasm-guest",
  "prometheus",
  "reqwest",
  "rustls",
