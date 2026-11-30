@@ -28,6 +28,7 @@ pub fn builtin_modules() -> BTreeMap<String, Factory> {
     );
     registry.insert("waddlebot".to_string(), penguin_module_waddlebot::factory);
     registry.insert("waddleai".to_string(), penguin_module_waddleai::factory);
+    registry.insert("gazer".to_string(), penguin_module_gazer::factory);
     registry
 }
 
@@ -110,6 +111,25 @@ mod tests {
             "the module itself (shim install/status/telemetry) must load with no license \
              server reachable; the WaddleAI product entitlement is checked server-side when a \
              forwarded hook event is evaluated, not at module load time"
+        );
+    }
+
+    #[test]
+    fn gazer_is_registered_as_a_builtin() {
+        let registry = builtin_modules();
+        assert!(registry.contains_key("gazer"));
+    }
+
+    #[test]
+    fn gazer_factory_reports_its_own_identity_before_init() {
+        let registry = builtin_modules();
+        let factory = registry.get("gazer").expect("gazer registered");
+        let info = factory().info();
+        assert_eq!(info.name, "gazer");
+        assert_eq!(info.version, "1.0.0");
+        assert!(
+            info.license_feature.is_empty(),
+            "gazer loads with no license gate; plan-gated endpoints surface HTTP 402 from hub-api"
         );
     }
 }
