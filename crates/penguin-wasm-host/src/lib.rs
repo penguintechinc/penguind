@@ -15,6 +15,7 @@ pub mod distribution;
 pub mod error;
 pub mod executors;
 pub mod runtime;
+pub mod testing;
 pub mod tls;
 pub mod tools;
 

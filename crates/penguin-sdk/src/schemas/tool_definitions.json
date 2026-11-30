@@ -155,5 +155,21 @@
       },
       "return_type": "string"
     }
-  ]
+  ],
+  "modules": {
+    "squawk": {
+      "description": "Per-module command registry. `wasm: true` commands run in the wasm guest through the listed host tools; `wasm: false` are native-only and fail loudly (Unsupported) on wasm.",
+      "commands": [
+        { "id": "query", "name": "query", "wasm": true, "host_tools": ["doh_query"] },
+        { "id": "forward.status", "name": "status", "wasm": false, "host_tools": [] },
+        { "id": "forward.start", "name": "start", "wasm": false, "host_tools": [] },
+        { "id": "forward.stop", "name": "stop", "wasm": false, "host_tools": [] },
+        { "id": "config", "name": "config", "wasm": true, "host_tools": ["config_read"] },
+        { "id": "cache.stats", "name": "stats", "wasm": false, "host_tools": [] },
+        { "id": "cache.flush", "name": "flush", "wasm": false, "host_tools": [] },
+        { "id": "license", "name": "license", "wasm": true, "host_tools": ["config_read", "license_verify"] },
+        { "id": "time", "name": "time", "wasm": false, "host_tools": [] }
+      ]
+    }
+  }
 }
