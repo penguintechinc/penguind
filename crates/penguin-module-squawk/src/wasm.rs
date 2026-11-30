@@ -1,24 +1,29 @@
 //! wasm guest entry point (`--features wasm`, `wasm32-unknown-unknown`).
 //!
-//! The host's `run()` ABI carries no arguments, so the guest executes one fixed
-//! command ([`ENTRY_COMMAND`]) through [`crate::core::dispatch`] and reports the
-//! result through the `logger` host tool. Native-only commands are reachable
-//! only through the native `Module`, never here.
+//! `run()` reads the host-supplied invocation (`{"command": str, "args": <json>}`,
+//! via the built-in `invocation` tool), runs it through [`crate::core::dispatch`],
+//! and logs a summary `{command, exit_code, output_bytes}` (never the body) through the `logger` host tool, which the
+//! host records. A bad invocation or a failed command returns the error's
+//! negative ABI code (fail loud); native-only commands are `NotImplemented`.
 
-use penguin_wasm_guest::{AbiError, HostTools, ToolCaller, export_run};
+use penguin_wasm_guest::{AbiError, HostTools, ToolCaller, export_run, invocation};
 use serde_json::json;
 
 use crate::core;
 
-/// The command the guest runs per `run()` (the only one needing no input).
-pub const ENTRY_COMMAND: &str = "config";
-
-/// Runs [`ENTRY_COMMAND`] against the host tools and logs its output; any
-/// failure is returned as its ABI code (the host sees a non-zero exit).
+/// Runs the requested command against the host tools and logs its result.
 pub fn run_entry(tools: &HostTools) -> Result<(), AbiError> {
-    let raw = core::dispatch(tools, ENTRY_COMMAND, b"").map_err(|e| e.abi_error())?;
-    let out: core::CommandOutput = serde_json::from_slice(&raw).map_err(|_| AbiError::Failed)?;
-    let message = format!("squawk {ENTRY_COMMAND}: {}", out.json);
+    let raw = invocation(tools)?;
+    let (command, args) = core::parse_invocation(&raw).map_err(|e| e.abi_error())?;
+    let result = core::dispatch(tools, &command, &args).map_err(|e| e.abi_error())?;
+    let out: core::CommandOutput = serde_json::from_slice(&result).map_err(|_| AbiError::Failed)?;
+    // Summary only: the result body (e.g. the config view) is never logged.
+    let message = json!({
+        "command": command,
+        "exit_code": out.exit_code,
+        "output_bytes": out.output.len(),
+    })
+    .to_string();
     tools.call(
         "logger",
         json!({"level": "INFO", "message": message})

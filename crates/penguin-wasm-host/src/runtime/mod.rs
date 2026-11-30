@@ -58,6 +58,9 @@ pub(crate) struct HostState {
     attempts: u64,
     rejected: u64,
     max_calls: u32,
+    /// This run's input, served verbatim by the built-in `invocation` tool.
+    /// Lives in the per-run store, so it can never leak between runs.
+    input: Arc<[u8]>,
 }
 
 /// Epoch tick period; the ticker thread bumps the engine epoch at this rate.
@@ -119,6 +122,18 @@ impl WasmRuntime {
         wasm: &[u8],
         limits: ModuleLimits,
     ) -> Result<RunOutcome, WasmHostError> {
+        self.run_with_input(wasm, limits, &[]).await
+    }
+
+    /// Like [`WasmRuntime::run`], but hands the guest `input` through the
+    /// built-in `invocation` tool. Input over `MAX_OUTPUT_BYTES` (the most a
+    /// guest buffer can receive) is refused before anything is instantiated.
+    pub async fn run_with_input(
+        &self,
+        wasm: &[u8],
+        limits: ModuleLimits,
+        input: &[u8],
+    ) -> Result<RunOutcome, WasmHostError> {
         if !self.enabled() {
             return Err(WasmHostError::FlagDisabled(WASM_MODULES_FLAG));
         }
@@ -126,6 +141,12 @@ impl WasmRuntime {
             return Err(WasmHostError::ModuleTooLarge {
                 size: wasm.len(),
                 max: limits.max_wasm_bytes,
+            });
+        }
+        if input.len() > abi::MAX_OUTPUT_BYTES {
+            return Err(WasmHostError::InputTooLarge {
+                size: input.len(),
+                max: abi::MAX_OUTPUT_BYTES,
             });
         }
         let module = self.compile(wasm, limits.wall_timeout).await?;
@@ -149,6 +170,7 @@ impl WasmRuntime {
             attempts: 0,
             rejected: 0,
             max_calls: limits.max_tool_calls,
+            input: Arc::from(input),
         };
         let mut store = Store::new(&self.engine, state);
         store.limiter(|s| &mut s.limiter);
@@ -259,6 +281,9 @@ pub(crate) fn memory_of(caller: &mut Caller<'_, HostState>) -> Option<wasmtime::
 impl HostState {
     pub(crate) fn registry(&self) -> Arc<ToolRegistry> {
         self.registry.clone()
+    }
+    pub(crate) fn input(&self) -> Arc<[u8]> {
+        self.input.clone()
     }
     pub(crate) fn allowed(&self) -> Arc<HashSet<String>> {
         self.allowed.clone()

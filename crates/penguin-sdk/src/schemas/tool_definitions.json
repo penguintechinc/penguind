@@ -7,6 +7,12 @@
   },
   "tools": [
     {
+      "id": "invocation",
+      "description": "Built-in: returns this run's input bytes verbatim (host-served; needs no allowlist, license or egress).",
+      "parameters": { "type": "object" },
+      "return_type": "string"
+    },
+    {
       "id": "doh_query",
       "description": "Perform DNS over HTTPS queries.",
       "parameters": {

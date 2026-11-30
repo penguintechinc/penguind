@@ -27,7 +27,6 @@ use squawk_client::doh::DnsResponse;
 use squawk_client::forwarder::Forwarder;
 
 use crate::core;
-use crate::mask::mask_secret;
 use crate::module::SquawkModule;
 
 /// Upper bound on a `query` command's DoH round trip. Matches Go's
@@ -310,12 +309,11 @@ async fn forward_stop(module: &SquawkModule) -> CommandResult {
 /// `license.user_token`) is masked before it can ever reach the terminal,
 /// a log, or a support ticket screenshot.
 fn handle_config(module: &SquawkModule) -> Result<CommandResult, ModuleError> {
-    let mut redacted = module.config().clone();
-    redacted.doh.auth_token = mask_secret(&redacted.doh.auth_token);
-    redacted.license.license_key = mask_secret(&redacted.license.license_key);
-    redacted.license.user_token = mask_secret(&redacted.license.user_token);
-
-    let json = serde_json::to_vec_pretty(&redacted)
+    let raw = serde_json::to_value(module.config())
+        .map_err(|err| ModuleError::new(format!("render config: {err}")))?;
+    let view = core::ConfigView::from_value(&raw)
+        .map_err(|err| ModuleError::new(format!("render config: {err}")))?;
+    let json = serde_json::to_vec_pretty(&view)
         .map_err(|err| ModuleError::new(format!("render config: {err}")))?;
     let output = String::from_utf8_lossy(&json).into_owned();
     Ok(CommandResult {
