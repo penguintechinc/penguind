@@ -790,7 +790,10 @@ impl Module for WaddleAiModule {
         let max_age = Duration::from_secs(self.config().denylist.max_age_secs);
 
         let mut detail = HashMap::new();
-        detail.insert("server".to_string(), self.config().server.base_url.clone());
+        detail.insert(
+            "server".to_string(),
+            crate::core::redact_url(&self.config().server.base_url),
+        );
         detail.insert("key_present".to_string(), self.key_present().to_string());
         detail.insert("auth".to_string(), probe.state.as_str().to_string());
         detail.insert(
