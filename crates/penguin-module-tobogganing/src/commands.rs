@@ -12,10 +12,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use penguin_sdk::{CommandResult, CommandSpec, FlagSpec, FlagType, Module, ModuleError, Status};
-use serde::Serialize;
-
+use crate::core;
 use crate::module::TobogganingModule;
+use penguin_sdk::{CommandResult, CommandSpec, FlagSpec, FlagType, Module, ModuleError, Status};
 
 /// Declares Tobogganing's CLI command tree. Preserves the Go module's tray
 /// flags (`connect`/`disconnect`) and command shape exactly.
@@ -127,12 +126,6 @@ async fn cmd_disconnect(module: &TobogganingModule) -> CommandResult {
     }
 }
 
-#[derive(Serialize)]
-struct StatusJson<'a> {
-    state: &'a str,
-    detail: BTreeMap<&'a String, &'a String>,
-}
-
 /// `tobogganing status [--json]`.
 async fn cmd_status(
     module: &TobogganingModule,
@@ -141,11 +134,8 @@ async fn cmd_status(
     let status: Status = module.status().await?;
 
     if as_json {
-        let payload = StatusJson {
-            state: status.state.as_str(),
-            detail: status.detail.iter().collect(),
-        };
-        let json = serde_json::to_vec(&payload).unwrap_or_default();
+        let json = serde_json::to_vec(&core::status_json(status.state.as_str(), &sorted(&status)))
+            .map_err(|e| ModuleError::new(format!("encoding status json: {e}")))?;
         return Ok(CommandResult {
             output: String::from_utf8_lossy(&json).into_owned(),
             json,
@@ -164,13 +154,16 @@ async fn cmd_status(
 /// sorted by key — see this module's doc for the Go non-determinism this
 /// fixes.
 fn format_status_text(status: &Status) -> String {
-    let mut output = format!("State: {}\n", status.state.as_str());
-    let mut keys: Vec<&String> = status.detail.keys().collect();
-    keys.sort();
-    for key in keys {
-        output.push_str(&format!("  {key}: {}\n", status.detail[key]));
-    }
-    output
+    core::format_status_text(status.state.as_str(), &sorted(status))
+}
+
+/// The status detail as a key-sorted map, the shape [`core`] renders.
+fn sorted(status: &Status) -> BTreeMap<String, String> {
+    status
+        .detail
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 /// `tobogganing rotate [--force]`.
