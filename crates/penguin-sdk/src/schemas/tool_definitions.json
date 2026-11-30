@@ -246,6 +246,15 @@
         { "id": "loyalty.config", "name": "config", "wasm": false, "host_tools": [] },
         { "id": "loyalty.adjust", "name": "adjust", "wasm": false, "host_tools": [] }
       ]
+    },
+    "tobogganing": {
+      "description": "Tunnel state (token, interface) lives in the native daemon process, so connect/disconnect/rotate are native-only. `status` runs in the guest as a stateless, config-derived view.",
+      "commands": [
+        { "id": "connect", "name": "connect", "wasm": false, "host_tools": [] },
+        { "id": "disconnect", "name": "disconnect", "wasm": false, "host_tools": [] },
+        { "id": "status", "name": "status", "wasm": true, "host_tools": ["config_read"] },
+        { "id": "rotate", "name": "rotate", "wasm": false, "host_tools": [] }
+      ]
     }
   }
 }
