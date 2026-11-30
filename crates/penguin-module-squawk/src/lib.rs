@@ -8,7 +8,6 @@
 //! per-OS, crash-safe system-resolver state machine it drives when
 //! `system_dns.manage` is enabled — is its own reviewed-and-tested-in-
 //! isolation submodule, implemented ahead of this one.
-
 //!
 //! # Build targets
 //!

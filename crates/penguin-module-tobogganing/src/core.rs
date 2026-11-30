@@ -116,8 +116,9 @@ pub fn status_json(state: &str, detail: &BTreeMap<String, String>) -> Value {
 }
 
 /// Strips any `user[:password]@` userinfo from a URL so a credential embedded
-/// in `manager_url` never reaches output or logs. A value with no authority
-/// section is returned unchanged.
+/// in `manager_url` never reaches output or logs. Scheme-less values are
+/// handled too: any `@` before the first `/`, `?` or `#` marks userinfo and is
+/// stripped (fail closed).
 pub fn redact_url(url: &str) -> String {
     let (prefix, rest) = match url.split_once("://") {
         Some((scheme, rest)) => (format!("{scheme}://"), rest),

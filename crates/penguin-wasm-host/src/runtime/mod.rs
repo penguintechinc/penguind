@@ -143,6 +143,7 @@ impl WasmRuntime {
                 max: limits.max_wasm_bytes,
             });
         }
+        self.registry.validate_allowlist(&limits.allowed_tools)?;
         if input.len() > abi::MAX_OUTPUT_BYTES {
             return Err(WasmHostError::InputTooLarge {
                 size: input.len(),
