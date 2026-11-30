@@ -13,6 +13,8 @@ pub use penguin_wasm_guest::codes::{
     E_TIMEOUT, E_TOO_MANY_CALLS, E_UNKNOWN_TOOL, MAX_OUTPUT_BYTES,
 };
 
+/// Built-in tool returning the current run's input bytes.
+pub const INVOCATION_TOOL: &str = "invocation";
 const MAX_NAME_BYTES: usize = 128;
 /// Longest error message written to the guest (bytes; cut on a char boundary).
 pub const MAX_ERROR_MESSAGE_BYTES: usize = 512;
@@ -103,6 +105,17 @@ pub(crate) async fn call_tool(
     let Some(args_raw) = args_raw else {
         return finish(&mut caller, E_BAD_POINTER);
     };
+
+    // Built-in, always available (no allowlist/license/egress): the run's
+    // input, verbatim. Handled before JSON parsing — the input need not be JSON.
+    if name == INVOCATION_TOOL {
+        let input = caller.data().input();
+        return if write(&mut caller, &mem, op, oc, &input) {
+            finish(&mut caller, i32::try_from(input.len()).unwrap_or(i32::MAX))
+        } else {
+            finish(&mut caller, E_BUFFER_TOO_SMALL)
+        };
+    }
 
     let registry = caller.data().registry();
     let allowed = caller.data().allowed();

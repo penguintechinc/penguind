@@ -183,6 +183,12 @@ impl ToolCaller for HostTools {
     }
 }
 
+/// Reads this run's input (the bytes the host passed to `run_with_input`)
+/// through the built-in `invocation` tool; empty when none was supplied.
+pub fn invocation<T: ToolCaller>(tools: &T) -> Result<Vec<u8>, AbiError> {
+    tools.call("invocation", b"{}")
+}
+
 /// Exports `run() -> i32` for the host from a `fn(&HostTools) -> Result<(), AbiError>`.
 /// Returns 0 on `Ok`, or the error's negative ABI code on `Err`.
 #[macro_export]
