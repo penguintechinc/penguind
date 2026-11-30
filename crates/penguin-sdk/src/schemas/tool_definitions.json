@@ -176,6 +176,21 @@
         { "id": "license", "name": "license", "wasm": true, "host_tools": ["config_read", "license_verify"] },
         { "id": "time", "name": "time", "wasm": false, "host_tools": [] }
       ]
+    },
+    "waddleai": {
+      "description": "Per-module command registry. `wasm: true` commands run in the wasm guest through the listed host tools; `wasm: false` are native-only and fail loudly (Unsupported) on wasm. waddleai: only the config-derived `status` runs on wasm; key storage, hook-shim files, the denylist cache and hook evaluation need secrets/filesystem/clock with no host tool id.",
+      "commands": [
+        { "id": "status", "name": "status", "wasm": true, "host_tools": ["config_read"] },
+        { "id": "key.set", "name": "set", "wasm": false, "host_tools": [] },
+        { "id": "key.status", "name": "status", "wasm": false, "host_tools": [] },
+        { "id": "hooks.list", "name": "list", "wasm": false, "host_tools": [] },
+        { "id": "hooks.install", "name": "install", "wasm": false, "host_tools": [] },
+        { "id": "hooks.uninstall", "name": "uninstall", "wasm": false, "host_tools": [] },
+        { "id": "denylist.sync", "name": "sync", "wasm": false, "host_tools": [] },
+        { "id": "denylist.status", "name": "status", "wasm": false, "host_tools": [] },
+        { "id": "hook.pre-tool-use", "name": "pre-tool-use", "wasm": false, "host_tools": [] },
+        { "id": "hook.post-tool-use", "name": "post-tool-use", "wasm": false, "host_tools": [] }
+      ]
     }
   }
 }
