@@ -60,6 +60,9 @@ pub struct ToolDefinition {
     pub description: String,
     /// The declared result type.
     pub return_type: ReturnType,
+    /// Served inside the ABI layer (`"builtin": true`): has no executor and
+    /// cannot be allowlisted.
+    pub builtin: bool,
     validator: Validator,
 }
 
@@ -75,6 +78,12 @@ pub enum RegistryError {
     /// An executor could not be constructed (bad config or endpoint).
     #[error("executor setup failed: {0}")]
     Executor(String),
+    /// An executor was registered for a built-in tool (served by the ABI).
+    #[error("tool {0} is built in and cannot have an executor")]
+    BuiltinExecutor(String),
+    /// A module allowlist names an undeclared or built-in tool.
+    #[error("invalid allowlist entry {0}: unknown or built-in tool")]
+    BadAllowlistEntry(String),
     /// Two executors claim the same tool.
     #[error("duplicate executor for tool: {0}")]
     Duplicate(String),
@@ -117,6 +126,7 @@ impl ToolRegistry {
                 id: id.to_string(),
                 description: tool["description"].as_str().unwrap_or("").to_string(),
                 return_type,
+                builtin: tool["builtin"].as_bool().unwrap_or(false),
                 validator,
             };
             if defs.insert(id.to_string(), def).is_some() {
@@ -148,13 +158,27 @@ impl ToolRegistry {
     /// Registers an executor; its id must be declared and not yet taken.
     pub fn register(&mut self, executor: Arc<dyn ToolExecutor>) -> Result<(), RegistryError> {
         let id = executor.id().to_string();
-        if !self.defs.contains_key(&id) {
+        let Some(def) = self.defs.get(&id) else {
             return Err(RegistryError::Undeclared(id));
+        };
+        if def.builtin {
+            return Err(RegistryError::BuiltinExecutor(id));
         }
         if self.executors.contains_key(&id) {
             return Err(RegistryError::Duplicate(id));
         }
         self.executors.insert(id, executor);
+        Ok(())
+    }
+
+    /// Rejects a module allowlist naming an undeclared tool or a built-in one
+    /// (built-ins are always available and are not grantable).
+    pub fn validate_allowlist(&self, allowed: &HashSet<String>) -> Result<(), RegistryError> {
+        for id in allowed {
+            if self.defs.get(id).is_none_or(|d| d.builtin) {
+                return Err(RegistryError::BadAllowlistEntry(id.clone()));
+            }
+        }
         Ok(())
     }
 
@@ -215,6 +239,10 @@ impl ToolRegistry {
             .defs
             .get(name)
             .ok_or_else(|| ToolError::UnknownTool(name.to_string()))?;
+        if def.builtin {
+            // Served in the ABI layer; reaching the registry means a non-guest caller.
+            return Err(ToolError::Forbidden(format!("{name}: built-in tool")));
+        }
         if let Some(set) = allowed
             && !set.contains(name)
         {

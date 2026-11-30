@@ -83,7 +83,7 @@ COVER_IGNORE_INT := $(COVER_EXCLUDE_ALWAYS)
 
 .PHONY: help setup build test test-unit test-integration test-integration-cover \
         lint format test-security smoke-test test-telemetry clean proto \
-        pre-commit parity docker-image docker-volumes tools install-hooks verify-hooks
+        pre-commit parity wasm-modules docker-image docker-volumes tools install-hooks verify-hooks
 
 help: ## Show available targets
 	@grep -hE '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) \
@@ -181,6 +181,25 @@ clean: ## Remove build artifacts
 # libprotobuf-dev is required alongside protobuf-compiler: it supplies the
 # well-known types (google/protobuf/empty.proto) that the vendored go-plugin
 # grpc_stdio.proto imports. Without it the build fails on that import.
+WASM_MODULES := squawk tobogganing waddleai waddlebot gazer
+WASM_TARGET := wasm32-unknown-unknown
+
+wasm-modules: SHELL := /bin/bash
+wasm-modules: ## Build all five product-module wasm guests; fails unless exactly 5 artifacts exist
+	@set -euo pipefail; \
+	rustup target add $(WASM_TARGET); \
+	for m in $(WASM_MODULES); do \
+	  $(CARGO) build -p penguin-module-$$m --target $(WASM_TARGET) --features wasm --release --locked; \
+	done; \
+	n=0; \
+	for m in $(WASM_MODULES); do \
+	  f="$${CARGO_TARGET_DIR:-target}/$(WASM_TARGET)/release/penguin_module_$$m.wasm"; \
+	  test -s "$$f" || { echo "missing wasm artifact: $$f" >&2; exit 1; }; \
+	  echo "built $$f"; n=$$((n+1)); \
+	done; \
+	echo "wasm artifacts built: $$n"; \
+	test "$$n" -eq 5
+
 docker-image: ## Build the pinned Rust image (adds protoc, which rust:$(RUST_VERSION) lacks)
 	@printf 'FROM rust:$(RUST_VERSION)-bookworm\nRUN apt-get update \
 && apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev \

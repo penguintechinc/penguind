@@ -1,6 +1,7 @@
 # WASM module pipeline: builds and tests the wasm tool-call host
-# (crates/penguin-wasm-host) and checks RustSec advisories. The wasm32-wasip1
-# target is installed so host/module builds that target WASI resolve. Actions
+# (crates/penguin-wasm-host), builds each product module as a
+# wasm32-unknown-unknown guest (the host provides only penguin.* imports, no
+# WASI) and runs its host test, and checks RustSec advisories. Actions
 # pinned to commit SHAs; no github.event.* is interpolated into any run: step.
 name: module-pipeline
 
@@ -8,6 +9,8 @@ on:
   pull_request:
     paths:
       - "crates/penguin-wasm-host/**"
+      - "crates/penguin-wasm-guest/**"
+      - "crates/penguin-module-*/**"
       - "crates/penguin-sdk/**"
       - "modules/**"
       - "Cargo.toml"
@@ -22,7 +25,8 @@ permissions:
 
 jobs:
   wasm-host:
-    runs-on: ubuntu-latest
+    runs-on:
+      group: dal2alpha
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
@@ -30,7 +34,7 @@ jobs:
         uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
         with:
           toolchain: '1.97.0'
-          targets: wasm32-wasip1
+          targets: wasm32-unknown-unknown
 
       - name: protoc
         # penguin-proto's build script needs protoc + well-known types (see ci.yml).
@@ -54,3 +58,49 @@ jobs:
           set -euo pipefail
           cargo install cargo-deny --version 0.20.2 --locked
           cargo deny check advisories
+
+  wasm-modules:
+    runs-on:
+      group: dal2alpha
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [squawk, tobogganing, waddleai, waddlebot, gazer]
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Install Rust (matches rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
+        with:
+          toolchain: '1.97.0'
+          targets: wasm32-unknown-unknown
+
+      - name: protoc
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev
+
+      - name: Add wasm target
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Build wasm guest
+        env:
+          MODULE: ${{ matrix.module }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build -p "penguin-module-${MODULE}" --target wasm32-unknown-unknown --features wasm --release --locked
+
+      - name: Host test for module
+        env:
+          MODULE: ${{ matrix.module }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test -p penguin-wasm-host --test "module_${MODULE}" --locked
+
+      - name: Module crate tests
+        env:
+          MODULE: ${{ matrix.module }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test -p "penguin-module-${MODULE}" --locked

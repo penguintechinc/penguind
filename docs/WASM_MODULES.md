@@ -1,6 +1,6 @@
 # WASM Modules
 
-WASM guests run sandboxed business logic and reach the daemon only through `penguin.call_tool` tool calls. Status as of 2026-11-09.
+WASM guests run sandboxed business logic and reach the daemon only through `penguin.call_tool` tool calls. Status as of 2026-11-30.
 
 ## Roadmap
 
@@ -8,18 +8,18 @@ Source: `.PLAN` (roadmap) and `~/.claude/plans/where-are-we-on-imperative-lynx.m
 
 | Phase | Item | Plan status | Tree check |
 |---|---|---|---|
-| P1 | Universal tool schema | Partial, untracked | `crates/penguin-sdk/src/schemas/tool_definitions.json`, 11 tools, untracked |
+| P1 | Universal tool schema | Done | `crates/penguin-sdk/src/schemas/tool_definitions.json` tracked; also carries per-module `commands` (drift-tested) and the built-in `invocation` tool |
 | P1 | Executors + async registry | Written, not compiled | Moved into `crates/penguin-wasm-host` (`ToolRegistry`, `LoggerExecutor`, `ConfigReadExecutor`); untracked |
 | P1 | Shared-memory arena | Not started | Not started (no code found) |
 | P2 | Fetcher, signature + SHA verifier | Written, not compiled | `crates/penguin-wasm-host/src/distribution/` (minisign/Ed25519 + SHA-256) |
 | P2 | Network gatekeeper (FQDN/CIDR) | Written, not compiled | `distribution/network_gatekeeper.rs`, default-deny except loopback |
-| P3 | CI module pipeline | Broken | `.github/workflows/module_pipeline.yml` uses `wasm32-wasip1`; untracked, not yet proven green |
+| P3 | CI module pipeline | Written, not yet proven green | `.github/workflows/module_pipeline.yml`: `wasm32-unknown-unknown`, matrix over the 5 modules (build guest, host test, crate tests), `dal2alpha` runners; `make wasm-modules` builds all five locally |
 | P3 | Build, test, publish to `packages/` | Not started | Not verified |
 | P4 | Wasmtime runtime + `call_tool` import | Engine + Linker only | Implemented: `WasmRuntime::run` in `runtime/mod.rs`, fuel + memory + wall-clock caps |
 | P4 | Module SDK `call_tool` | Calls missing method | `HostServices::call_tool` default method in `crates/penguin-sdk/src/host.rs`; `plugin/host_capability.rs` wraps it |
 | P4 | MPSC control-plane queue | Not in plan status | Not started (no `mpsc` code in the wasm path) |
 | P4 | Finalize + release SDK | Not started | Not started; `penguin-wasm-host` is `publish = false` |
-| P5 | Migrate `squawk`, `tobogganing` | Not started | `modules/squawk` exists; migration not started |
+| P5 | Migrate `squawk`, `tobogganing` | Done (wasm-capable subset) | squawk, tobogganing, waddleai, waddlebot, gazer build as guests via `penguin-wasm-guest`; see Module coverage |
 | P5 | Red-team audit | Not started | Not started |
 
 Next steps, from the plan: wire the host into the daemon behind the flag (only the integration test uses it today), add the MPSC queue, add OTel spans per tool call, then run the red-team audit.
@@ -44,6 +44,22 @@ guest.wasm  --penguin.call_tool(name, json_args)-->  penguin-wasm-host
 | Flag | PostHog `penguind.wasm-modules` | Gates all execution; unseen = OFF |
 
 ABI details (import signature, result and error codes, guest memory layout, `MAX_ARGS_BYTES`): see crate docs in `crates/penguin-wasm-host/src/lib.rs`, `runtime/mod.rs`, and `runtime/abi.rs`. The ABI is a core-module ptr/len import, not the WIT component model.
+
+### Target and per-run input
+
+- Guests target `wasm32-unknown-unknown`, not `wasm32-wasip1`: the host provides only `penguin.*` imports and no WASI, so a WASI import would fail to link.
+- Per-run input goes through `WasmRuntime::run_with_input` and the built-in `invocation` tool, which returns the input bytes verbatim. It is declared in `tool_definitions.json` with `"builtin": true`, is served inside `abi::call_tool`, has no executor, needs no allowlist, and cannot be allowlisted (a manifest naming it is rejected with `WasmHostError::Allowlist`).
+- Build all guests: `make wasm-modules` (fails unless exactly 5 `.wasm` artifacts exist).
+
+### Module coverage
+
+| Module | Wasm-capable | Native-only |
+|---|---|---|
+| squawk | `query`, `config`; `license` is wired but fails `NotImplemented` (no `license_verify` executor yet) | `forward.*`, `cache.*`, `time` |
+| tobogganing | `status` only | everything else |
+| waddleai | `status` only | everything else |
+| waddlebot | none | all (needs a host-side, credential-attaching `http_request` executor; follow-up) |
+| gazer | none | all (same follow-up) |
 
 ### Tools (schema ids)
 

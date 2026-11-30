@@ -320,10 +320,17 @@ fn query<T: ToolCaller>(t: &T, request: &Request) -> Result<CommandOutput, CoreE
 fn config<T: ToolCaller>(t: &T) -> Result<CommandOutput, CoreError> {
     let raw = call_json(t, "config_read", &json!({"path": ""}))?;
     let view = ConfigView::from_value(&raw["value"])?;
-    let output = serde_json::to_string_pretty(&view).unwrap_or_default();
+    let output = serde_json::to_string_pretty(&view).map_err(|e| CoreError::BadResult {
+        tool: "config_read",
+        reason: format!("serialize config: {e}"),
+    })?;
+    let json = serde_json::to_value(&view).map_err(|e| CoreError::BadResult {
+        tool: "config_read",
+        reason: format!("serialize config: {e}"),
+    })?;
     Ok(CommandOutput {
         output,
-        json: serde_json::to_value(&view).unwrap_or(Value::Null),
+        json,
         exit_code: 0,
     })
 }

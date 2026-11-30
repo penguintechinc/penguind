@@ -24,6 +24,9 @@ pub enum WasmHostError {
         /// The cap (`MAX_OUTPUT_BYTES`).
         max: usize,
     },
+    /// The module allowlist names an undeclared or built-in tool.
+    #[error(transparent)]
+    Allowlist(#[from] crate::tools::RegistryError),
     /// The engine could not be configured.
     #[error("wasm engine setup failed: {0}")]
     Engine(String),
