@@ -176,6 +176,38 @@
         { "id": "license", "name": "license", "wasm": true, "host_tools": ["config_read", "license_verify"] },
         { "id": "time", "name": "time", "wasm": false, "host_tools": [] }
       ]
+    },
+    "waddlebot": {
+      "description": "Every waddlebot command calls the hub with the Community Access Token held in the daemon secret store; no host tool carries that credential, so all commands are native-only and fail loudly (Unsupported) on wasm.",
+      "commands": [
+        { "id": "status", "name": "status", "wasm": false, "host_tools": [] },
+        { "id": "community.list", "name": "list", "wasm": false, "host_tools": [] },
+        { "id": "community.use", "name": "use", "wasm": false, "host_tools": [] },
+        { "id": "music.settings", "name": "settings", "wasm": false, "host_tools": [] },
+        { "id": "music.provider.list", "name": "list", "wasm": false, "host_tools": [] },
+        { "id": "music.provider.disconnect", "name": "disconnect", "wasm": false, "host_tools": [] },
+        { "id": "music.station.list", "name": "list", "wasm": false, "host_tools": [] },
+        { "id": "music.station.add", "name": "add", "wasm": false, "host_tools": [] },
+        { "id": "music.station.remove", "name": "remove", "wasm": false, "host_tools": [] },
+        { "id": "browser-sources.list", "name": "list", "wasm": false, "host_tools": [] },
+        { "id": "browser-sources.regenerate", "name": "regenerate", "wasm": false, "host_tools": [] },
+        { "id": "token.list", "name": "list", "wasm": false, "host_tools": [] },
+        { "id": "token.scopes", "name": "scopes", "wasm": false, "host_tools": [] },
+        { "id": "token.create", "name": "create", "wasm": false, "host_tools": [] },
+        { "id": "token.revoke", "name": "revoke", "wasm": false, "host_tools": [] },
+        { "id": "token.rotate", "name": "rotate", "wasm": false, "host_tools": [] },
+        { "id": "announce.list", "name": "list", "wasm": false, "host_tools": [] },
+        { "id": "announce.show", "name": "show", "wasm": false, "host_tools": [] },
+        { "id": "announce.create", "name": "create", "wasm": false, "host_tools": [] },
+        { "id": "announce.publish", "name": "publish", "wasm": false, "host_tools": [] },
+        { "id": "workflow.list", "name": "list", "wasm": false, "host_tools": [] },
+        { "id": "workflow.show", "name": "show", "wasm": false, "host_tools": [] },
+        { "id": "workflow.create", "name": "create", "wasm": false, "host_tools": [] },
+        { "id": "workflow.update", "name": "update", "wasm": false, "host_tools": [] },
+        { "id": "workflow.delete", "name": "delete", "wasm": false, "host_tools": [] },
+        { "id": "loyalty.config", "name": "config", "wasm": false, "host_tools": [] },
+        { "id": "loyalty.adjust", "name": "adjust", "wasm": false, "host_tools": [] }
+      ]
     }
   }
 }
