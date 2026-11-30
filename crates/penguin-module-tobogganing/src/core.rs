@@ -119,13 +119,15 @@ pub fn status_json(state: &str, detail: &BTreeMap<String, String>) -> Value {
 /// in `manager_url` never reaches output or logs. A value with no authority
 /// section is returned unchanged.
 pub fn redact_url(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return url.to_string();
+    let (prefix, rest) = match url.split_once("://") {
+        Some((scheme, rest)) => (format!("{scheme}://"), rest),
+        None => (String::new(), url),
     };
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(end);
+    // Fail closed: any '@' in the authority marks userinfo, scheme or not.
     let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    format!("{scheme}://{host}{tail}")
+    format!("{prefix}{host}{tail}")
 }
 
 /// Allowlisted view of the module config: ONLY these known fields exist, so
@@ -407,6 +409,9 @@ mod tests {
         assert_eq!(redact_url("https://a:b@h/p"), "https://h/p");
         assert_eq!(redact_url("https://h:1/p@x"), "https://h:1/p@x");
         assert_eq!(redact_url("not a url"), "not a url");
+        assert_eq!(redact_url("user:pw@host"), "host");
+        assert_eq!(redact_url("user:pw@host:8080/p?q=1"), "host:8080/p?q=1");
+        assert_eq!(redact_url("h/p@x"), "h/p@x");
     }
 
     /// The allowlist covers exactly the native `ModuleConfig` fields, so a
