@@ -69,12 +69,15 @@ impl RecordingLogger {
 }
 
 /// [`LicenseChecker`] stub.
-pub struct FakeLicenseChecker;
+pub struct FakeLicenseChecker {
+    /// Value returned for every feature key.
+    pub enabled: bool,
+}
 
 impl LicenseChecker for FakeLicenseChecker {
-    /// Test double: all features disabled.
+    /// Test double: every feature follows `enabled` (default on).
     fn feature_enabled(&self, _key: &str) -> bool {
-        true
+        self.enabled
     }
 
     /// Test double: fixed tier.
@@ -140,11 +143,19 @@ impl FakeHost {
             config: Vec::new(),
             secrets: Arc::new(InMemorySecretStore::default()),
             logger: Arc::new(RecordingLogger::default()),
-            license: Arc::new(FakeLicenseChecker),
+            license: Arc::new(FakeLicenseChecker { enabled: true }),
             metrics: Arc::new(RecordingMetrics::default()),
             data_dir,
             events: Arc::new(FakeEventSink::default()),
         }
+    }
+}
+
+impl FakeHost {
+    /// Turns every feature flag (incl. `penguind.gazer`) on or off.
+    pub fn with_flags(mut self, enabled: bool) -> Self {
+        self.license = Arc::new(FakeLicenseChecker { enabled });
+        self
     }
 }
 

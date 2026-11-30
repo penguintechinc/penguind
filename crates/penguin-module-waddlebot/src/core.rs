@@ -136,7 +136,10 @@ pub fn json_requested(flags: &HashMap<String, String>) -> bool {
 /// Pretty-prints an opaque hub `Value` — used by every `workflow`/`loyalty`
 /// handler, where there is no fixed schema to summarise.
 pub fn pretty(value: &Value) -> String {
-    serde_json::to_string_pretty(value).unwrap_or_default()
+    // A `Value` always serialises; if that ever breaks, say so in the output
+    // rather than returning an empty string that looks like a valid result.
+    serde_json::to_string_pretty(value)
+        .unwrap_or_else(|err| format!("<failed to render hub response: {err}>"))
 }
 
 /// Splits a comma-separated flag into trimmed, non-empty items.
