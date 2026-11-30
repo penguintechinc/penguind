@@ -7,28 +7,13 @@ use wasmtime::Caller;
 use super::{HostState, memory_of};
 use crate::tools::MAX_ARGS_BYTES;
 
-/// Unknown tool id.
-pub const E_UNKNOWN_TOOL: i32 = -1;
-/// Arguments malformed or failed schema validation.
-pub const E_INVALID_ARGS: i32 = -2;
-/// The executor failed or returned a bad result.
-pub const E_FAILED: i32 = -3;
-/// Tool declared but not implemented on this host.
-pub const E_NOT_IMPLEMENTED: i32 = -4;
-/// Tool not in this module's allowlist.
-pub const E_FORBIDDEN: i32 = -5;
-/// The executor timed out.
-pub const E_TIMEOUT: i32 = -6;
-/// The guest's output buffer was too small for the result.
-pub const E_BUFFER_TOO_SMALL: i32 = -7;
-/// A pointer/length pair fell outside guest memory.
-pub const E_BAD_POINTER: i32 = -8;
-/// The per-run tool call budget is spent.
-pub const E_TOO_MANY_CALLS: i32 = -9;
+// One shared definition of the codes lives in the guest crate.
+pub use penguin_wasm_guest::codes::{
+    E_BAD_POINTER, E_BUFFER_TOO_SMALL, E_FAILED, E_FORBIDDEN, E_INVALID_ARGS, E_NOT_IMPLEMENTED,
+    E_TIMEOUT, E_TOO_MANY_CALLS, E_UNKNOWN_TOOL, MAX_OUTPUT_BYTES,
+};
 
 const MAX_NAME_BYTES: usize = 128;
-/// Largest result body the host will write into guest memory.
-pub const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 /// Longest error message written to the guest (bytes; cut on a char boundary).
 pub const MAX_ERROR_MESSAGE_BYTES: usize = 512;
 

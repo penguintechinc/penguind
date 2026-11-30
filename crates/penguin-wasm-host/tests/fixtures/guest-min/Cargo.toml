@@ -1,0 +1,18 @@
+[package]
+name = "guest-min"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+# Makes `run` call the host with an out-of-bounds pointer instead of logging.
+oob = []
+
+[dependencies]
+penguin-wasm-guest = { path = "../../../../penguin-wasm-guest" }
+
+# Standalone: not a member of the penguind workspace.
+[workspace]
