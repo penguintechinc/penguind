@@ -258,6 +258,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn allowlist_naming_unknown_or_builtin_tool_is_a_typed_error() {
+        let (_c, _state, f, _t) = factory(true);
+        for bad in ["invocation", "no_such_tool"] {
+            let limits = ModuleLimits::default().allowing([bad]);
+            let err = f
+                .run_wasm_module("m", b"junk", limits)
+                .await
+                .expect_err("rejected");
+            assert!(
+                matches!(err, WasmRunError::Host(WasmHostError::Allowlist(_))),
+                "{err:?}"
+            );
+            assert!(err.to_string().contains(bad), "{err}");
+        }
+    }
+
+    #[tokio::test]
     async fn denied_tool_and_bad_inputs_are_typed_errors() {
         let (_c, state, f, _t) = factory(true);
         // Default limits are deny-all.

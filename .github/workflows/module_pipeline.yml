@@ -25,8 +25,8 @@ permissions:
 
 jobs:
   wasm-host:
-    runs-on:
-      group: dal2alpha
+    runs-on: ${{ fromJSON((github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || github.event_name == 'release' || github.base_ref == 'main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && '"ubuntu-24.04"' || '{"group":"dal2alpha"}') }}  # Runner Routing; fork PRs stay hosted
+    container: rust:1.97-bookworm
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
@@ -38,7 +38,7 @@ jobs:
 
       - name: protoc
         # penguin-proto's build script needs protoc + well-known types (see ci.yml).
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev
+        run: apt-get update && apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev
 
       - name: Build penguin-wasm-host
         shell: bash
@@ -60,8 +60,8 @@ jobs:
           cargo deny check advisories
 
   wasm-modules:
-    runs-on:
-      group: dal2alpha
+    runs-on: ${{ fromJSON((github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || github.event_name == 'release' || github.base_ref == 'main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && '"ubuntu-24.04"' || '{"group":"dal2alpha"}') }}  # Runner Routing; fork PRs stay hosted
+    container: rust:1.97-bookworm
     strategy:
       fail-fast: false
       matrix:
@@ -76,7 +76,7 @@ jobs:
           targets: wasm32-unknown-unknown
 
       - name: protoc
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev
+        run: apt-get update && apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev
 
       - name: Add wasm target
         run: rustup target add wasm32-unknown-unknown

@@ -46,3 +46,16 @@ async fn manifest_allowlisting_builtin_is_rejected() {
         WasmHostError::Allowlist(RegistryError::BadAllowlistEntry(_))
     ));
 }
+
+/// The JSON `builtin` flag and the ABI's `INVOCATION_TOOL` must agree, and
+/// `invocation` must be the only built-in.
+#[test]
+fn builtin_flag_matches_abi_constant_and_is_unique() {
+    let reg = ToolRegistry::from_embedded().expect("registry");
+    let builtins: Vec<String> = reg
+        .tool_ids()
+        .into_iter()
+        .filter(|id| reg.definition(id).is_some_and(|d| d.builtin))
+        .collect();
+    assert_eq!(builtins, [penguin_wasm_host::runtime::abi::INVOCATION_TOOL]);
+}

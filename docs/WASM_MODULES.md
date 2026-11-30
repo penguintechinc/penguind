@@ -49,6 +49,7 @@ ABI details (import signature, result and error codes, guest memory layout, `MAX
 
 - Guests target `wasm32-unknown-unknown`, not `wasm32-wasip1`: the host provides only `penguin.*` imports and no WASI, so a WASI import would fail to link.
 - Per-run input goes through `WasmRuntime::run_with_input` and the built-in `invocation` tool, which returns the input bytes verbatim. It is declared in `tool_definitions.json` with `"builtin": true`, is served inside `abi::call_tool`, has no executor, needs no allowlist, and cannot be allowlisted (a manifest naming it is rejected with `WasmHostError::Allowlist`).
+- Allowlist validation is fail-closed: `run`/`run_with_input` reject the whole run if `allowed_tools` names an undeclared or built-in tool. A signed manifest granting a tool newer than the host therefore fails the module (version skew) instead of running with an inert grant. The daemon surfaces it as `WasmRunError::Host(WasmHostError::Allowlist(..))`, e.g. `invalid allowlist entry foo: unknown or built-in tool`.
 - Build all guests: `make wasm-modules` (fails unless exactly 5 `.wasm` artifacts exist).
 
 ### Module coverage

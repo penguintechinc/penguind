@@ -178,9 +178,6 @@ pre-commit: lint test test-security ## Everything that must pass before a commit
 clean: ## Remove build artifacts
 	$(CARGO) clean
 
-# libprotobuf-dev is required alongside protobuf-compiler: it supplies the
-# well-known types (google/protobuf/empty.proto) that the vendored go-plugin
-# grpc_stdio.proto imports. Without it the build fails on that import.
 WASM_MODULES := squawk tobogganing waddleai waddlebot gazer
 WASM_TARGET := wasm32-unknown-unknown
 
@@ -191,15 +188,18 @@ wasm-modules: ## Build all five product-module wasm guests; fails unless exactly
 	for m in $(WASM_MODULES); do \
 	  $(CARGO) build -p penguin-module-$$m --target $(WASM_TARGET) --features wasm --release --locked; \
 	done; \
-	n=0; \
+	dir="$${CARGO_TARGET_DIR:-target}/$(WASM_TARGET)/release"; \
 	for m in $(WASM_MODULES); do \
-	  f="$${CARGO_TARGET_DIR:-target}/$(WASM_TARGET)/release/penguin_module_$$m.wasm"; \
-	  test -s "$$f" || { echo "missing wasm artifact: $$f" >&2; exit 1; }; \
-	  echo "built $$f"; n=$$((n+1)); \
+	  test -s "$$dir/penguin_module_$$m.wasm" || { echo "missing wasm artifact for $$m" >&2; exit 1; }; \
 	done; \
-	echo "wasm artifacts built: $$n"; \
+	n=$$(find "$$dir" -maxdepth 1 -name 'penguin_module_*.wasm' -size +0 | wc -l); \
+	find "$$dir" -maxdepth 1 -name 'penguin_module_*.wasm' -size +0 | sort; \
+	echo "wasm artifacts present: $$n"; \
 	test "$$n" -eq 5
 
+# libprotobuf-dev is required alongside protobuf-compiler: it supplies the
+# well-known types (google/protobuf/empty.proto) that the vendored go-plugin
+# grpc_stdio.proto imports. Without it the build fails on that import.
 docker-image: ## Build the pinned Rust image (adds protoc, which rust:$(RUST_VERSION) lacks)
 	@printf 'FROM rust:$(RUST_VERSION)-bookworm\nRUN apt-get update \
 && apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev \
