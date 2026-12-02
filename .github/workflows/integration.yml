@@ -30,7 +30,7 @@ jobs:
   integration:
     runs-on: ubuntu-latest
     container:
-      image: rust:1.97-bookworm
+      image: rust:1.97-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97
       # Privileged: root-only tests self-skip when unprivileged, so without this
       # the tier would silently pass by skipping everything that matters.
       options: --privileged
