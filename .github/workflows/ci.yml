@@ -14,7 +14,7 @@ permissions:
 jobs:
   rust:
     runs-on: ubuntu-latest
-    container: rust:1.97-bookworm
+    container: rust:1.97-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: protoc
@@ -61,7 +61,7 @@ jobs:
 
   supply-chain:
     runs-on: ubuntu-latest
-    container: rust:1.97-bookworm
+    container: rust:1.97-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: cargo-deny (licenses, bans, sources, advisories)
