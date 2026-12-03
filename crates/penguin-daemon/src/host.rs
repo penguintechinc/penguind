@@ -840,7 +840,7 @@ mod tests {
             .call_tool("license_verify", json!({}))
             .await
             .expect_err("flag off refuses");
-        assert!(matches!(err, TE::Failed { .. }), "{err:?}");
+        assert!(matches!(err, TE::NotImplemented(_)), "{err:?}");
         assert!(!err.to_string().contains("KEY-LEAK"));
     }
 

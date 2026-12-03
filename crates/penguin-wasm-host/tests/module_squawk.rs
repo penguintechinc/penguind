@@ -187,7 +187,7 @@ async fn squawk_license_flag_off_fails_loud() {
     let dir = tempfile::tempdir().expect("tmp");
     let url = license_server(200, r#"{"tier":"professional","features":[]}"#).await;
     let (out, logs) = run_license(&[penguin_wasm_host::WASM_MODULES_FLAG], &url, dir.path()).await;
-    assert_eq!(out.exit_code, abi::E_FAILED, "{:?}", out.calls);
+    assert_eq!(out.exit_code, abi::E_NOT_IMPLEMENTED, "{:?}", out.calls);
     assert!(logs.is_empty());
     assert_no_key(&out, &logs);
 }

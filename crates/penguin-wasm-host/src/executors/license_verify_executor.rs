@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use penguin_sdk::LicenseChecker;
 use serde_json::{Value, json};
 
-use super::ToolExecutor;
+use super::{Refusal, ToolExecutor, refuse};
 
 /// Feature flag gating the executor (unseen = off, fail loud).
 pub const WASM_LICENSE_VERIFY_FLAG: &str = "penguind.wasm-license-verify";
@@ -121,8 +121,9 @@ impl ToolExecutor for LicenseVerifyExecutor {
                 flag = WASM_LICENSE_VERIFY_FLAG,
                 "license_verify refused: flag off"
             );
-            return Err(format!(
-                "license_verify is disabled ({WASM_LICENSE_VERIFY_FLAG} is off)"
+            return Err(refuse(
+                Refusal::Disabled,
+                &format!("license_verify is disabled ({WASM_LICENSE_VERIFY_FLAG} is off)"),
             ));
         }
         let verdict = if self.key.is_empty() {
@@ -207,6 +208,9 @@ mod tests {
         let fake = Arc::new(Fake::default());
         let e = exec(b"license:\n  license_key: GOOD\n", false, fake.clone());
         let err = e.execute(json!({})).await.expect_err("refused");
+        let (kind, msg) = super::super::classify(err);
+        assert_eq!(kind, Some(Refusal::Disabled));
+        let err = msg;
         assert!(err.contains(WASM_LICENSE_VERIFY_FLAG));
         assert!(!err.contains("GOOD"));
         assert!(fake.0.lock().expect("lock").is_empty());
