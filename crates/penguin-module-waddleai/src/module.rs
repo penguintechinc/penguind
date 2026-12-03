@@ -47,6 +47,18 @@ use crate::error::WaddleAiError;
 use crate::hooks::{self, Ecosystem, Shim};
 use crate::metrics::WaddleAiMetrics;
 
+/// Opt-out kill-switch flag: when ON the waddleai module refuses to init or
+/// dispatch. Unseen/OFF (incl. an unreachable flag service, which keeps the
+/// last-known cached value) leaves the module working.
+pub const DISABLE_FLAG: &str = "penguind.disable-waddleai";
+
+/// Fail-loud refusal used when [`DISABLE_FLAG`] is on.
+fn disabled_error() -> ModuleError {
+    ModuleError::new(format!(
+        "waddleai is disabled: kill-switch flag '{DISABLE_FLAG}' is on"
+    ))
+}
+
 /// How long a cached auth probe (shared by [`Module::status`] and
 /// [`Module::health`]) is trusted before a fresh one runs. Matches every
 /// other built-in module's own health-cache TTL.
@@ -651,6 +663,13 @@ impl Module for WaddleAiModule {
     /// [`Module::health`]/[`Module::status`] once it starts trying to
     /// actually talk to WaddleAI.
     async fn init(&self, host: Arc<dyn HostServices>) -> Result<(), ModuleError> {
+        if host.license().feature_enabled(DISABLE_FLAG) {
+            host.logger().warn(
+                "waddleai refused to initialise: kill-switch flag is on",
+                &[("flag", DISABLE_FLAG)],
+            );
+            return Err(disabled_error());
+        }
         let logger = host.logger();
 
         let raw = host.config();
@@ -879,6 +898,11 @@ impl Module for WaddleAiModule {
         flags: &HashMap<String, String>,
         args: &[String],
     ) -> Result<CommandResult, ModuleError> {
+        if let Some(host) = self.inner.host.get()
+            && host.license().feature_enabled(DISABLE_FLAG)
+        {
+            return Err(disabled_error());
+        }
         commands::dispatch(self, path, flags, args).await
     }
 
@@ -1286,5 +1310,50 @@ mod tests {
     async fn default_impl_builds_a_fresh_module() {
         let module = WaddleAiModule::default();
         assert_eq!(module.info().name, "waddleai");
+    }
+
+    fn kill_switch_host(dir: &tempfile::TempDir) -> Arc<FakeHost> {
+        let mut host = FakeHost::new(dir.path().to_path_buf());
+        host.config = config_bytes("http://127.0.0.1:1");
+        Arc::new(host)
+    }
+
+    #[tokio::test]
+    async fn kill_switch_unseen_module_inits_and_dispatches() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = kill_switch_host(&dir);
+        let module = WaddleAiModule::new();
+        module
+            .init(host)
+            .await
+            .expect("init works with flag unseen");
+        if let Err(err) = module.dispatch(&[], &HashMap::new(), &[]).await {
+            assert!(!err.to_string().contains(DISABLE_FLAG), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn kill_switch_on_refuses_init() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = kill_switch_host(&dir);
+        host.set_kill_switch(true);
+        let module = WaddleAiModule::new();
+        let err = module.init(host).await.unwrap_err();
+        assert!(err.to_string().contains(DISABLE_FLAG), "{err}");
+        assert!(err.to_string().contains("disabled"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn kill_switch_on_refuses_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = kill_switch_host(&dir);
+        let module = WaddleAiModule::new();
+        module.init(host.clone()).await.expect("init works");
+        host.set_kill_switch(true);
+        let err = module
+            .dispatch(&[], &HashMap::new(), &[])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(DISABLE_FLAG), "{err}");
     }
 }
