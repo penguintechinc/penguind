@@ -67,9 +67,9 @@ impl ToolExecutor for ConfigReadExecutor {
         for part in path.split('.').filter(|p| !p.is_empty()) {
             if is_sensitive(part) {
                 tracing::warn!("config_read of a credential path refused");
-                return Err(format!(
-                    "{}config path is a credential",
-                    super::DENIED_PREFIX
+                return Err(super::refuse(
+                    super::Refusal::Forbidden,
+                    "config path is a credential",
                 ));
             }
             node = node
@@ -96,7 +96,11 @@ mod tests {
             "doh.nested.secret",
         ] {
             let err = e.execute(json!({"path": path})).await.expect_err(path);
-            assert!(err.starts_with(super::super::DENIED_PREFIX), "{err}");
+            assert_eq!(
+                super::super::classify(err.clone()).0,
+                Some(super::super::Refusal::Forbidden),
+                "{err}"
+            );
             assert!(!err.contains("KEY-LEAK"));
         }
     }

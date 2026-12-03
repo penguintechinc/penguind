@@ -2,28 +2,33 @@
 //! `wasm32-unknown-unknown`, and reaches the outside world only through a
 //! [`ToolCaller`] (host tool ids declared in `tool_definitions.json`).
 //!
-//! Every waddlebot command talks to the hub with a Community Access Token
-//! that lives in the daemon's secret store; no host tool attaches that
-//! credential, and handing the token to a guest would defeat the store. So
-//! the whole command tree is native-only: [`dispatch`] refuses each known
-//! command with [`CoreError::Unsupported`] (fail loud, never a stub) and
-//! rejects anything else as unknown. The native `Module` shares this file's
-//! pure argument helpers.
+//! Waddlebot commands talk to the hub with a Community Access Token that
+//! lives in the daemon's secret store, and a guest must never see it. A
+//! command is wasm-capable only when the host's credential-attaching
+//! `http_request` tool covers it: the guest names the declared credential ref
+//! [`HUB_CREDENTIAL`] plus a relative path and the host attaches the bearer
+//! token itself. Today that is `status`; every other known command is
+//! refused with [`CoreError::Unsupported`] (fail loud, never a stub) and
+//! anything else is rejected as unknown. The native `Module` shares this
+//! file's pure argument helpers.
 
 use std::collections::HashMap;
 
 use penguin_wasm_guest::{AbiError, ToolCaller};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// Command ids (dotted path) that run through host tools, i.e. on wasm.
 /// Must match `wasm: true` in `tool_definitions.json` (drift-tested).
-pub const WASM_COMMANDS: &[&str] = &[];
+pub const WASM_COMMANDS: &[&str] = &["status"];
 
-/// Command ids that only exist natively: each needs the hub credential held
-/// in the secret store, for which there is no host tool.
+/// The credential ref the host declares for the hub (base URL from config key
+/// `hub.base_url`, Community Access Token from the secret store).
+pub const HUB_CREDENTIAL: &str = "hub";
+
+/// Command ids that only exist natively: each needs a hub call the
+/// `http_request` flow has not been wired for yet.
 pub const NATIVE_ONLY_COMMANDS: &[&str] = &[
-    "status",
     "community.list",
     "community.use",
     "music.settings",
@@ -64,6 +69,9 @@ pub enum CoreError {
     /// Not a waddlebot command at all.
     #[error("unknown command '{0}'")]
     UnknownCommand(String),
+    /// A host tool the command needs failed or refused (flag off, denied, ...).
+    #[error("host tool failed: {0:?}")]
+    Tool(AbiError),
 }
 
 impl CoreError {
@@ -73,6 +81,7 @@ impl CoreError {
             Self::InvalidArgs(_) => AbiError::InvalidArgs,
             Self::Unsupported(_) => AbiError::NotImplemented,
             Self::UnknownCommand(_) => AbiError::UnknownTool,
+            Self::Tool(e) => *e,
         }
     }
 }
@@ -115,17 +124,69 @@ pub fn parse_invocation(raw: &[u8]) -> Result<(String, Vec<u8>), CoreError> {
     Ok((command, args))
 }
 
-/// Runs waddlebot command `cmd` (dotted id, e.g. `token.create`) with a JSON
+/// Runs waddlebot command `cmd` (dotted id, e.g. `status`) with a JSON
 /// request body. Generic over [`ToolCaller`] so it runs under the wasm host
-/// and in native unit tests; today no command has a host-tool path, so a
-/// known command is refused (`Unsupported`) and anything else is unknown.
-pub fn dispatch<T: ToolCaller>(_tools: &T, cmd: &str, args: &[u8]) -> Result<Vec<u8>, CoreError> {
-    Request::parse(args)?;
+/// and in native unit tests. Returns the serialized `{output, exit_code}`.
+pub fn dispatch<T: ToolCaller>(tools: &T, cmd: &str, args: &[u8]) -> Result<Vec<u8>, CoreError> {
+    let req = Request::parse(args)?;
+    if cmd == "status" {
+        return status(tools, &req);
+    }
     if NATIVE_ONLY_COMMANDS.contains(&cmd) {
         tracing::warn!(command = cmd, "native-only command refused in wasm guest");
         return Err(CoreError::Unsupported(cmd.to_string()));
     }
     Err(CoreError::UnknownCommand(cmd.to_string()))
+}
+
+/// Reads one value from the module config through the `config_read` tool.
+fn config_value<T: ToolCaller>(tools: &T, path: &str) -> Result<Value, AbiError> {
+    let raw = tools.call(
+        "config_read",
+        json!({ "path": path }).to_string().as_bytes(),
+    )?;
+    let doc: Value = serde_json::from_slice(&raw).map_err(|_| AbiError::Failed)?;
+    Ok(doc["value"].clone())
+}
+
+/// `waddlebot status`: the configured hub and community plus an auth probe
+/// (`GET /communities/my` with the host-attached Community Access Token).
+/// 2xx = `ok`, 401/403 = `unauthorized`, any other status or a failed/timed-out
+/// request = `unreachable`; a refused or invalid call (flag off, denied) is an
+/// error, never a guessed state.
+fn status<T: ToolCaller>(tools: &T, req: &Request) -> Result<Vec<u8>, CoreError> {
+    let hub = config_value(tools, "hub.base_url").map_err(CoreError::Tool)?;
+    let hub = hub.as_str().unwrap_or_default().to_string();
+    // `community_id` defaults to 0 in the config schema; absent = default.
+    let community = config_value(tools, "community_id")
+        .ok()
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let probe = json!({
+        "credential_ref": HUB_CREDENTIAL,
+        "method": "GET",
+        "path": "/communities/my",
+    });
+    let auth = match tools.call("http_request", probe.to_string().as_bytes()) {
+        Ok(raw) => {
+            let doc: Value =
+                serde_json::from_slice(&raw).map_err(|_| CoreError::Tool(AbiError::Failed))?;
+            match doc["status"].as_u64() {
+                Some(200..=299) => "ok",
+                Some(401 | 403) => "unauthorized",
+                _ => "unreachable",
+            }
+        }
+        Err(AbiError::Failed | AbiError::Timeout) => "unreachable",
+        Err(other) => return Err(CoreError::Tool(other)),
+    };
+    let output = if json_requested(&req.flags) {
+        pretty(&json!({"auth": auth, "community": community.to_string(), "hub": hub}))
+    } else {
+        format!("  auth: {auth}\n  community: {community}\n  hub: {hub}\n")
+    };
+    serde_json::to_vec(&json!({"output": output, "exit_code": 0}))
+        .map_err(|_| CoreError::Tool(AbiError::Failed))
 }
 
 /// Whether `--json` was requested (the flag arrives as the string `"true"`).
@@ -203,6 +264,104 @@ mod tests {
             let err = dispatch(&NoCalls, id, b"").expect_err("unsupported");
             assert!(matches!(err, CoreError::Unsupported(_)), "{id}");
             assert_eq!(err.abi_error(), AbiError::NotImplemented);
+        }
+    }
+
+    /// A scripted host: answers `config_read` and `http_request` from fixed values.
+    struct Scripted {
+        http: Result<&'static str, AbiError>,
+        calls: std::cell::RefCell<Vec<(String, String)>>,
+    }
+
+    impl ToolCaller for Scripted {
+        /// Records the call and replies from the script.
+        fn call(&self, tool: &str, req: &[u8]) -> Result<Vec<u8>, AbiError> {
+            self.calls
+                .borrow_mut()
+                .push((tool.to_string(), String::from_utf8_lossy(req).to_string()));
+            match tool {
+                "config_read" => {
+                    let path = serde_json::from_slice::<Value>(req).expect("json")["path"]
+                        .as_str()
+                        .expect("path")
+                        .to_string();
+                    match path.as_str() {
+                        "hub.base_url" => Ok(
+                            br#"{"path":"hub.base_url","value":"https://hub.example/api"}"#
+                                .to_vec(),
+                        ),
+                        "community_id" => Ok(br#"{"path":"community_id","value":42}"#.to_vec()),
+                        _ => Err(AbiError::Failed),
+                    }
+                }
+                "http_request" => self.http.map(|b| b.as_bytes().to_vec()),
+                other => panic!("unexpected tool {other}"),
+            }
+        }
+    }
+
+    /// The dispatch result plus the `(tool, request)` calls it made.
+    type StatusRun = (Result<Vec<u8>, CoreError>, Vec<(String, String)>);
+
+    fn run_status(http: Result<&'static str, AbiError>, args: &[u8]) -> StatusRun {
+        let host = Scripted {
+            http,
+            calls: Default::default(),
+        };
+        let out = dispatch(&host, "status", args);
+        (out, host.calls.into_inner())
+    }
+
+    /// `status` maps probe outcomes to auth states, names the hub credential
+    /// ref (never a URL or token), and honours `--json`.
+    #[test]
+    fn status_reports_auth_states_through_http_request() {
+        for (http, want) in [
+            (
+                Ok(r#"{"status":200,"headers_allowlisted":{},"body":"{}"}"#),
+                "ok",
+            ),
+            (
+                Ok(r#"{"status":401,"headers_allowlisted":{},"body":""}"#),
+                "unauthorized",
+            ),
+            (
+                Ok(r#"{"status":503,"headers_allowlisted":{},"body":""}"#),
+                "unreachable",
+            ),
+            (Err(AbiError::Failed), "unreachable"),
+            (Err(AbiError::Timeout), "unreachable"),
+        ] {
+            let (out, calls) = run_status(http, b"{}");
+            let out: Value = serde_json::from_slice(&out.expect("ok")).expect("json");
+            let text = out["output"].as_str().expect("output");
+            assert!(text.contains(&format!("auth: {want}")), "{want}: {text}");
+            assert!(
+                text.contains("community: 42") && text.contains("hub: https://hub.example/api")
+            );
+            let http_call = calls.iter().find(|c| c.0 == "http_request").expect("probe");
+            let args: Value = serde_json::from_str(&http_call.1).expect("json");
+            assert_eq!(args["credential_ref"], HUB_CREDENTIAL);
+            assert_eq!(args["path"], "/communities/my");
+            assert!(args.get("url").is_none() && args.get("headers").is_none());
+        }
+        let (out, _) = run_status(Ok(r#"{"status":200}"#), br#"{"flags":{"json":"true"}}"#);
+        let out: Value = serde_json::from_slice(&out.expect("ok")).expect("json");
+        let doc: Value =
+            serde_json::from_str(out["output"].as_str().expect("o")).expect("json out");
+        assert_eq!(doc["auth"], "ok");
+    }
+
+    /// A refused probe (flag off, denied) is an error, never a guessed state.
+    #[test]
+    fn status_propagates_refusals() {
+        for e in [
+            AbiError::NotImplemented,
+            AbiError::Forbidden,
+            AbiError::InvalidArgs,
+        ] {
+            let (out, _) = run_status(Err(e), b"{}");
+            assert_eq!(out.expect_err("refused").abi_error(), e);
         }
     }
 

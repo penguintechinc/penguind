@@ -12,7 +12,7 @@ mod metrics_executor;
 
 pub use config_executor::ConfigReadExecutor;
 pub use doh_executor::{DEFAULT_DOH_ENDPOINT, DohQueryExecutor, MAX_DOH_RESPONSE_BYTES};
-pub use executor::{DENIED_PREFIX, ToolExecutor};
+pub use executor::{Refusal, ToolExecutor, classify, refuse};
 pub use license_verify_executor::{
     LicenseServerVerifier, LicenseVerdict, LicenseVerifier, LicenseVerifyExecutor,
     WASM_LICENSE_VERIFY_FLAG,

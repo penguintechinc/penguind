@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use penguin_sdk::Logger;
 
-use super::{RegistryError, ToolMetrics, ToolRegistry};
+use super::{HttpRequestExecutor, HttpRequestSetup, RegistryError, ToolMetrics, ToolRegistry};
 use crate::executors::{
     ConfigReadExecutor, DEFAULT_DOH_ENDPOINT, DohQueryExecutor, LoggerExecutor,
     MetricsPublishExecutor, ModuleGauges,
@@ -25,6 +25,9 @@ pub struct ModuleToolContext<'a> {
     pub doh_endpoint: Option<&'a str>,
     /// Optional call telemetry (shared across modules, registered once).
     pub metrics: Option<ToolMetrics>,
+    /// Wiring for the credential-attaching `http_request` tool; `None` leaves
+    /// it `NotImplemented` (the module declares no credentials).
+    pub http_request: Option<HttpRequestSetup>,
 }
 
 /// Builds a registry over the embedded definitions with `logger`,
@@ -46,6 +49,10 @@ pub fn build_module_registry(ctx: ModuleToolContext<'_>) -> Result<ToolRegistry,
     let doh = DohQueryExecutor::new(ctx.doh_endpoint.unwrap_or(DEFAULT_DOH_ENDPOINT))
         .map_err(RegistryError::Executor)?;
     registry.register(Arc::new(doh))?;
+    if let Some(setup) = ctx.http_request {
+        let http = HttpRequestExecutor::new(setup).map_err(RegistryError::Executor)?;
+        registry.register(Arc::new(http))?;
+    }
     Ok(registry)
 }
 
@@ -73,6 +80,7 @@ mod tests {
             gauges: prom,
             doh_endpoint: doh,
             metrics: None,
+            http_request: None,
         }
     }
 
@@ -92,8 +100,11 @@ mod tests {
                 .is_ok()
         );
         assert!(matches!(
-            reg.call("http_request", json!({"method":"GET","url":"x"}))
-                .await,
+            reg.call(
+                "http_request",
+                json!({"credential_ref":"r","method":"GET","path":"/x"})
+            )
+            .await,
             Err(penguin_sdk::tools::ToolError::NotImplemented(_))
         ));
     }
