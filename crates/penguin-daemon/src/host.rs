@@ -19,7 +19,7 @@ use std::sync::{Arc, OnceLock};
 use penguin_sdk::tools::{ToolError, ToolFuture};
 use penguin_sdk::{EventSink, HostServices, LicenseChecker, Logger, Metrics, SecretStore};
 use penguin_telemetry::Telemetry;
-use penguin_wasm_host::executors::ModuleGauges;
+use penguin_wasm_host::executors::{LicenseServerVerifier, LicenseVerifyExecutor, ModuleGauges};
 use penguin_wasm_host::tools::ToolMetrics;
 use penguin_wasm_host::{
     ModuleToolContext, ToolRegistry, WASM_MODULES_FLAG, build_module_registry,
@@ -62,6 +62,10 @@ struct ToolWiring {
     module: String,
     gauges: ModuleGauges,
     metrics: Option<ToolMetrics>,
+    /// The flag checker backing `license_verify`'s own feature flag.
+    license: Arc<dyn LicenseChecker>,
+    /// Private, per-module offline cache for `license_verify`.
+    license_cache_dir: PathBuf,
     registry: OnceLock<Result<Arc<ToolRegistry>, String>>,
 }
 
@@ -77,6 +81,8 @@ impl ToolWiring {
                     logger.clone(),
                     config,
                     self.metrics.clone(),
+                    self.license.clone(),
+                    self.license_cache_dir.clone(),
                 )
             })
             .clone()
@@ -91,8 +97,10 @@ pub(crate) fn build_tool_registry(
     logger: Arc<dyn Logger>,
     config: &[u8],
     metrics: Option<ToolMetrics>,
+    license: Arc<dyn LicenseChecker>,
+    license_cache_dir: PathBuf,
 ) -> Result<Arc<ToolRegistry>, String> {
-    build_module_registry(ModuleToolContext {
+    let mut registry = build_module_registry(ModuleToolContext {
         module,
         logger,
         config_yaml: config,
@@ -100,8 +108,15 @@ pub(crate) fn build_tool_registry(
         doh_endpoint: None,
         metrics,
     })
-    .map(Arc::new)
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    // `license_verify` reads the key from this module's config host-side and
+    // checks its own flag on every call (unseen = off).
+    let verifier = LicenseServerVerifier::new("", Some(license_cache_dir));
+    let exec = LicenseVerifyExecutor::new(config, license, Arc::new(verifier))?;
+    registry
+        .register(Arc::new(exec))
+        .map_err(|e| e.to_string())?;
+    Ok(Arc::new(registry))
 }
 
 impl HostServices for DaemonHost {
@@ -255,6 +270,8 @@ impl DaemonHostFactory {
             logger,
             &config,
             self.tool_metrics.clone(),
+            self.license.clone(),
+            self.state_dir.join(module).join("license-verify"),
         )
     }
 
@@ -275,12 +292,14 @@ impl HostFactory for DaemonHostFactory {
             secrets: self.secrets.store_for(module),
             license: self.license.clone(),
             metrics: self.telemetry.module_registerer(module),
-            data_dir,
+            data_dir: data_dir.clone(),
             events: self.events.clone(),
             tools: ToolWiring {
                 module: module.to_string(),
                 gauges: self.gauges.clone(),
                 metrics: self.tool_metrics.clone(),
+                license: self.license.clone(),
+                license_cache_dir: data_dir.join("license-verify"),
                 registry: OnceLock::new(),
             },
             config,
@@ -754,6 +773,19 @@ mod tests {
         ));
     }
 
+    /// `license_verify` is registered in the daemon registry but refuses while
+    /// `penguind.wasm-license-verify` is unseen, even with wasm modules on.
+    #[tokio::test]
+    async fn license_verify_is_registered_and_flag_gated() {
+        let (_c, _s, _t, host) = tool_factory(true, Some("license:\n  license_key: KEY-LEAK\n"));
+        let err = host
+            .call_tool("license_verify", json!({}))
+            .await
+            .expect_err("flag off refuses");
+        assert!(matches!(err, TE::Failed { .. }), "{err:?}");
+        assert!(!err.to_string().contains("KEY-LEAK"));
+    }
+
     #[tokio::test]
     async fn call_tool_reports_a_registry_build_failure_every_time() {
         // Unparsable YAML is tolerated by resolve_config only when it reads as
@@ -765,6 +797,8 @@ mod tests {
             module: "broken".into(),
             gauges: ModuleGauges::new(telemetry.registry().clone()),
             metrics: None,
+            license: Arc::new(FakeLicenseChecker),
+            license_cache_dir: std::env::temp_dir().join("unused-license-verify"),
             registry: OnceLock::new(),
         };
         let logger: Arc<dyn Logger> = Arc::new(penguin_telemetry::TracingLogger::new("broken"));

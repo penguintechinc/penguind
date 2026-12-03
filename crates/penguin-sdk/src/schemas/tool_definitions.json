@@ -88,16 +88,12 @@
     },
     {
       "id": "license_verify",
-      "description": "Verify module license keys.",
+      "description": "Verify the calling module's own license; the host reads the key from the module config and never returns it. Returns {valid, tier, features}.",
       "parameters": {
         "type": "object",
-        "properties": {
-          "license_key": { "type": "string" },
-          "module_id": { "type": "string" }
-        },
-        "required": ["license_key", "module_id"]
+        "properties": {}
       },
-      "return_type": "boolean"
+      "return_type": "object"
     },
     {
       "id": "jwt_decode",
