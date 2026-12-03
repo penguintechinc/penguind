@@ -42,8 +42,9 @@ struct AllowAll;
 
 impl LicenseChecker for AllowAll {
     /// Every feature is on.
-    fn feature_enabled(&self, _key: &str) -> bool {
-        true
+    fn feature_enabled(&self, key: &str) -> bool {
+        // Opt-out kill-switch keys stay off; every other flag is on.
+        !key.starts_with("penguind.disable-")
     }
     /// Free tier.
     fn tier(&self) -> String {
