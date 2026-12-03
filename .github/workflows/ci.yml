@@ -28,6 +28,9 @@ jobs:
         run: apt-get update && apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev jq
       - name: components
         run: rustup component add rustfmt clippy
+      - name: toolchain guard
+        # deny.toml ignores RUSTSEC-2026-0620, which is safe only on a stable rustc.
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE" && make check-stable-toolchain
       - name: fmt
         run: cargo fmt --all --check
       - name: clippy

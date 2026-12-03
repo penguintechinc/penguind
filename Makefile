@@ -124,6 +124,9 @@ lint: ## Formatting + clippy (warnings are errors)
 	$(CARGO) fmt --all --check
 	$(CARGO) clippy --workspace --all-targets --locked -- -D warnings
 
+check-stable-toolchain: ## Fail if any workflow/toolchain/Dockerfile or rustc is a nightly toolchain
+	./scripts/ci/check-stable-toolchain.sh
+
 format: ## Apply rustfmt
 	$(CARGO) fmt --all
 
