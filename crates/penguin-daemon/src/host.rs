@@ -13,6 +13,7 @@
 //! schema-validated config working without inventing an out-of-scope wiring
 //! module just to precompute a map this crate can build on demand instead.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -20,7 +21,7 @@ use penguin_sdk::tools::{ToolError, ToolFuture};
 use penguin_sdk::{EventSink, HostServices, LicenseChecker, Logger, Metrics, SecretStore};
 use penguin_telemetry::Telemetry;
 use penguin_wasm_host::executors::ModuleGauges;
-use penguin_wasm_host::tools::ToolMetrics;
+use penguin_wasm_host::tools::{CredentialSpec, HttpRequestSetup, ToolMetrics};
 use penguin_wasm_host::{
     ModuleToolContext, ToolRegistry, WASM_MODULES_FLAG, build_module_registry,
 };
@@ -62,6 +63,8 @@ struct ToolWiring {
     module: String,
     gauges: ModuleGauges,
     metrics: Option<ToolMetrics>,
+    secrets: Arc<dyn SecretStore>,
+    license: Arc<dyn LicenseChecker>,
     registry: OnceLock<Result<Arc<ToolRegistry>, String>>,
 }
 
@@ -77,6 +80,12 @@ impl ToolWiring {
                     logger.clone(),
                     config,
                     self.metrics.clone(),
+                    http_request_setup(
+                        &self.module,
+                        config,
+                        self.secrets.clone(),
+                        self.license.clone(),
+                    ),
                 )
             })
             .clone()
@@ -91,6 +100,7 @@ pub(crate) fn build_tool_registry(
     logger: Arc<dyn Logger>,
     config: &[u8],
     metrics: Option<ToolMetrics>,
+    http_request: Option<HttpRequestSetup>,
 ) -> Result<Arc<ToolRegistry>, String> {
     build_module_registry(ModuleToolContext {
         module,
@@ -99,9 +109,47 @@ pub(crate) fn build_tool_registry(
         gauges,
         doh_endpoint: None,
         metrics,
+        http_request,
     })
     .map(Arc::new)
     .map_err(|e| e.to_string())
+}
+
+/// Host-declared credential refs per built-in module (never guest-supplied).
+/// `waddlebot`: ref `hub` = base URL from `hub.base_url`, Community Access
+/// Token from the secret key `cat`.
+fn declared_credentials(module: &str) -> HashMap<String, CredentialSpec> {
+    match module {
+        "waddlebot" => HashMap::from([(
+            "hub".to_string(),
+            CredentialSpec {
+                base_url_config_key: "hub.base_url".to_string(),
+                secret_key: "cat".to_string(),
+            },
+        )]),
+        _ => HashMap::new(),
+    }
+}
+
+/// Builds the `http_request` wiring for `module`, or `None` when it declares
+/// no credentials. Egress is the declared base-URL hosts only (global
+/// addresses only; no loopback or private space).
+pub(crate) fn http_request_setup(
+    module: &str,
+    config: &[u8],
+    secrets: Arc<dyn SecretStore>,
+    license: Arc<dyn LicenseChecker>,
+) -> Option<HttpRequestSetup> {
+    let credentials = declared_credentials(module);
+    if credentials.is_empty() {
+        return None;
+    }
+    Some(HttpRequestSetup::with_declared_egress(
+        credentials,
+        config,
+        secrets,
+        license,
+    ))
 }
 
 impl HostServices for DaemonHost {
@@ -255,6 +303,12 @@ impl DaemonHostFactory {
             logger,
             &config,
             self.tool_metrics.clone(),
+            http_request_setup(
+                module,
+                &config,
+                self.secrets.store_for(module),
+                self.license.clone(),
+            ),
         )
     }
 
@@ -281,6 +335,8 @@ impl HostFactory for DaemonHostFactory {
                 module: module.to_string(),
                 gauges: self.gauges.clone(),
                 metrics: self.tool_metrics.clone(),
+                secrets: self.secrets.store_for(module),
+                license: self.license.clone(),
                 registry: OnceLock::new(),
             },
             config,
@@ -743,14 +799,52 @@ mod tests {
             Err(TE::InvalidArgs { .. })
         ));
         assert!(matches!(
-            host.call_tool("http_request", json!({"method":"GET","url":"u"}))
-                .await,
+            host.call_tool(
+                "http_request",
+                json!({"credential_ref":"r","method":"GET","path":"/u"})
+            )
+            .await,
             Err(TE::NotImplemented(_))
         ));
         assert!(matches!(
             host.call_tool("config_read", json!({"path":"absent"}))
                 .await,
             Err(TE::Failed { .. })
+        ));
+    }
+
+    #[test]
+    fn credential_declarations_are_host_side_and_per_module() {
+        let secrets = FakeSecretStoreProvider::default().store_for("waddlebot");
+        let lic: Arc<dyn LicenseChecker> = Arc::new(FlagLicense(true));
+        let cfg = b"hub:\n  base_url: https://hub.example/api\n";
+        let setup = http_request_setup("waddlebot", cfg, secrets.clone(), lic.clone())
+            .expect("waddlebot declares the hub credential");
+        assert_eq!(setup.credentials["hub"].secret_key, "cat");
+        assert_eq!(setup.credentials["hub"].base_url_config_key, "hub.base_url");
+        assert!(http_request_setup("squawk", cfg, secrets, lic).is_none());
+    }
+
+    #[tokio::test]
+    async fn http_request_without_its_flag_is_not_implemented_even_when_declared() {
+        // FlagLicense enables only `penguind.wasm-modules`, never the
+        // http_request flag, so the declared waddlebot credential is refused.
+        let f = DaemonHostFactory::new(
+            Arc::new(Telemetry::new("error").unwrap()),
+            Arc::new(ConfigStore::new(std::env::temp_dir())),
+            Arc::new(FakeSecretStoreProvider::default()),
+            Arc::new(FlagLicense(true)),
+            Arc::new(EventBroker::new(4)),
+            std::env::temp_dir(),
+        );
+        let wb = f.host_for("waddlebot", None);
+        assert!(matches!(
+            wb.call_tool(
+                "http_request",
+                json!({"credential_ref":"hub","method":"GET","path":"/communities/my"})
+            )
+            .await,
+            Err(TE::NotImplemented(_))
         ));
     }
 
@@ -765,6 +859,8 @@ mod tests {
             module: "broken".into(),
             gauges: ModuleGauges::new(telemetry.registry().clone()),
             metrics: None,
+            secrets: FakeSecretStoreProvider::default().store_for("broken"),
+            license: Arc::new(FlagLicense(true)),
             registry: OnceLock::new(),
         };
         let logger: Arc<dyn Logger> = Arc::new(penguin_telemetry::TracingLogger::new("broken"));

@@ -59,7 +59,7 @@ ABI details (import signature, result and error codes, guest memory layout, `MAX
 | squawk | `query`, `config`; `license` is wired but fails `NotImplemented` (no `license_verify` executor yet) | `forward.*`, `cache.*`, `time` |
 | tobogganing | `status` only | everything else |
 | waddleai | `status` only | everything else |
-| waddlebot | none | all (needs a host-side, credential-attaching `http_request` executor; follow-up) |
+| waddlebot | `status` (via credential-attaching `http_request`; flag `penguind.wasm-http-request`) | all others (not yet wired to `http_request`) |
 | gazer | none | all (same follow-up) |
 
 ### Tools (schema ids)
@@ -120,3 +120,9 @@ Required by `rules/client.md` Offline Mode. Document in README and UI when the d
 - `.PLAN` (local, gitignored) — roadmap source
 - `crates/penguin-wasm-host/src/lib.rs` — crate overview
 - `~/code/waddles/docs/connector-host-capability.md` — Waddles reference
+
+## `http_request` operational notes
+
+- Credential refs, base URLs and the egress policy are built once per module from the config present at first use. Changing `hub.base_url` (or any declared base-URL key) requires a daemon restart; there is no live reload.
+- The declared upstream must never reflect the `Authorization` header or token in a response. The host withholds a response containing the secret (exact, base64, percent-encoded, JSON-escaped, or any 8+ character fragment) as a defense in depth, not a substitute.
+- Each module run is capped by `ModuleLimits::max_tool_calls` (default 256) and every request has a 5 s timeout; the module reuses one HTTP client.

@@ -75,7 +75,8 @@ pub trait Resolver: Send + Sync {
     async fn resolve(&self, host: &str) -> std::io::Result<Vec<IpAddr>>;
 }
 
-struct SystemResolver;
+/// The system DNS resolver (shared with the `http_request` executor).
+pub(crate) struct SystemResolver;
 
 #[async_trait]
 impl Resolver for SystemResolver {

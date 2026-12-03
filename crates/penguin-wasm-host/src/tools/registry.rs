@@ -10,7 +10,7 @@ use penguin_sdk::tools::{TOOL_DEFINITIONS_JSON, ToolError};
 use serde_json::Value;
 use tracing::Instrument;
 
-use crate::executors::ToolExecutor;
+use crate::executors::{Refusal, ToolExecutor, classify};
 use crate::tools::ToolMetrics;
 
 /// Largest accepted serialized argument payload (matches the waddles tool-invoke cap).
@@ -262,9 +262,15 @@ impl ToolRegistry {
         let value = match tokio::time::timeout(self.timeout, run).await {
             Err(_) => return Err(ToolError::Timeout(name.to_string())),
             Ok(Err(reason)) => {
-                return Err(ToolError::Failed {
-                    tool: name.to_string(),
-                    reason,
+                return Err(match classify(reason) {
+                    (Some(Refusal::Forbidden), msg) => {
+                        ToolError::Forbidden(format!("{name}: {msg}"))
+                    }
+                    (Some(Refusal::Disabled), _) => ToolError::NotImplemented(name.to_string()),
+                    (None, reason) => ToolError::Failed {
+                        tool: name.to_string(),
+                        reason,
+                    },
                 });
             }
             Ok(Ok(value)) => value,

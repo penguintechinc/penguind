@@ -42,17 +42,21 @@
     },
     {
       "id": "http_request",
-      "description": "Perform an authenticated HTTP request (GET, POST, etc.) with JWT support.",
+      "description": "Credential-attaching HTTP request. The guest names a credential_ref its module declares; the host resolves the base URL and secret and attaches Authorization itself. The path is relative to the declared base URL.",
       "parameters": {
         "type": "object",
         "properties": {
+          "credential_ref": { "type": "string", "minLength": 1, "maxLength": 64 },
           "method": { "type": "string", "enum": ["GET", "POST", "PUT", "DELETE", "PATCH"] },
-          "url": { "type": "string" },
-          "headers": { "type": "object" },
-          "body": { "type": "object" },
-          "jwt_token": { "type": "string" }
+          "path": { "type": "string", "minLength": 1, "maxLength": 2048 },
+          "query": {
+            "type": "object",
+            "additionalProperties": { "type": ["string", "number", "boolean"] }
+          },
+          "body": {}
         },
-        "required": ["method", "url"]
+        "required": ["credential_ref", "method", "path"],
+        "additionalProperties": false
       },
       "return_type": "object"
     },
@@ -217,9 +221,9 @@
       ]
     },
     "waddlebot": {
-      "description": "Every waddlebot command calls the hub with the Community Access Token held in the daemon secret store; no host tool carries that credential, so all commands are native-only and fail loudly (Unsupported) on wasm.",
+      "description": "Waddlebot commands call the hub with the Community Access Token held in the daemon secret store. `status` runs on wasm through the credential-attaching http_request host tool (the host attaches the token); every other command is native-only and fails loudly (Unsupported) on wasm.",
       "commands": [
-        { "id": "status", "name": "status", "wasm": false, "host_tools": [] },
+        { "id": "status", "name": "status", "wasm": true, "host_tools": ["config_read", "http_request"] },
         { "id": "community.list", "name": "list", "wasm": false, "host_tools": [] },
         { "id": "community.use", "name": "use", "wasm": false, "host_tools": [] },
         { "id": "music.settings", "name": "settings", "wasm": false, "host_tools": [] },

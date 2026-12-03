@@ -522,6 +522,7 @@ async fn real_executors_metrics_publish_and_doh_not_implemented_gap_closed() {
         gauges: &penguin_wasm_host::executors::ModuleGauges::new(prom.clone()),
         doh_endpoint: Some("http://127.0.0.1:1/dns-query"),
         metrics: None,
+        http_request: None,
     })
     .expect("registry");
     let rt = WasmRuntime::new(Arc::new(reg), Flags::on()).expect("runtime");
@@ -559,6 +560,7 @@ async fn doh_attempt(name: &str, limits: ModuleLimits) -> (i32, bool) {
         gauges: &gauges,
         doh_endpoint: Some(&endpoint),
         metrics: None,
+        http_request: None,
     })
     .expect("registry");
     let rt = WasmRuntime::new(Arc::new(reg), Flags::on()).expect("runtime");
