@@ -56,7 +56,7 @@ ABI details (import signature, result and error codes, guest memory layout, `MAX
 
 | Module | Wasm-capable | Native-only |
 |---|---|---|
-| squawk | `query`, `config`; `license` is wired but fails `NotImplemented` (no `license_verify` executor yet) | `forward.*`, `cache.*`, `time` |
+| squawk | `query`, `config`; `license` (needs `penguind.wasm-license-verify`; flag off fails loud) | `forward.*`, `cache.*`, `time` |
 | tobogganing | `status` only | everything else |
 | waddleai | `status` only | everything else |
 | waddlebot | none | all (needs a host-side, credential-attaching `http_request` executor; follow-up) |
@@ -71,7 +71,7 @@ ABI details (import signature, result and error codes, guest memory layout, `MAX
 | `temp_dir` | No | Yes |
 | `jwt_decode` | No | Yes |
 | `metrics_publish` | Exporter | Not verified |
-| `license_verify` | License server on miss | Cached value only; not verified |
+| `license_verify` | License server (cache on outage) | Last-known cached grant; `penguind.wasm-license-verify`; host reads the key from module config, guest gets `{valid, tier, features}` only |
 | `doh_query`, `dns_forward`, `http_request` | Yes | No |
 | `wireguard_kernel_ctrl` | No (kernel netlink) | Not verified (local netlink) |
 | `wireguard_userspace_handshake` | Yes (peer endpoint) | No |

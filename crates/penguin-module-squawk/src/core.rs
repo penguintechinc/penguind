@@ -335,24 +335,22 @@ fn config<T: ToolCaller>(t: &T) -> Result<CommandOutput, CoreError> {
     })
 }
 
-/// `license`: reads the configured key, asks the host to verify it. Exit 0
-/// only when the host confirms validity.
+/// `license`: asks the host to verify this module's license. The host reads
+/// the key from the module config itself, so the guest never handles it. Exit
+/// 0 only when the host confirms validity.
 fn license<T: ToolCaller>(t: &T) -> Result<CommandOutput, CoreError> {
-    let key = call_json(t, "config_read", &json!({"path": "license.license_key"}))?["value"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
-    let valid = call_json(
-        t,
-        "license_verify",
-        &json!({"license_key": key, "module_id": "squawk"}),
-    )?
-    .as_bool()
-    .unwrap_or(false);
+    let verdict = call_json(t, "license_verify", &json!({}))?;
+    let valid = verdict["valid"].as_bool().unwrap_or(false);
     let status = if valid { "valid" } else { "invalid or expired" };
     Ok(CommandOutput {
         output: format!("License status: {status}"),
-        json: json!({"status": status, "valid": valid, "feature_key": "penguin.squawk"}),
+        json: json!({
+            "status": status,
+            "valid": valid,
+            "tier": verdict["tier"],
+            "features": verdict["features"],
+            "feature_key": "penguin.squawk",
+        }),
         exit_code: i32::from(!valid),
     })
 }
@@ -454,9 +452,11 @@ mod tests {
     #[test]
     fn license_exit_code_tracks_validity() {
         for (valid, code) in [(true, 0), (false, 1)] {
-            let t = Fake(Box::new(move |tool, _| match tool {
-                "config_read" => Ok(json!({"value": "KEY"})),
-                "license_verify" => Ok(json!(valid)),
+            let t = Fake(Box::new(move |tool, args| match tool {
+                "license_verify" => {
+                    assert_eq!(args, &json!({}), "no key or module id in request");
+                    Ok(json!({"valid": valid, "tier": "pro", "features": ["f"]}))
+                }
                 other => panic!("unexpected tool {other}"),
             }));
             let out = decode(dispatch(&t, "license", b"").expect("ok"));

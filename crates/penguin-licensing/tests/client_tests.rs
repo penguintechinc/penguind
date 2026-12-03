@@ -10,7 +10,7 @@ mod mock_server;
 use std::os::unix::fs::PermissionsExt;
 
 use mock_server::{MockResponse, MockServer};
-use penguin_licensing::{LicenseClient, LicenseClientOptions};
+use penguin_licensing::{LicenseClient, LicenseClientOptions, VerifyOutcome};
 use penguin_sdk::LicenseChecker;
 
 fn options(license_key: &str, base_url: &str, cache_dir: &std::path::Path) -> LicenseClientOptions {
@@ -91,10 +91,17 @@ fn tier_and_features_are_empty_with_no_cache() {
 /// it back purely synchronously.
 #[test]
 fn sync_methods_answer_from_a_preloaded_cache_without_a_runtime() {
+    const HASH: &str = "92488e1e3eeecdf99f3ed2ce59233efb4b4fb612d5655c0ce9ea52b5a502e655";
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         dir.path().join("license-cache.json"),
-        r#"{"tier":"professional","features":{"penguin.x":true,"penguin.y":false},"fetched_at":1700000000}"#,
+        format!(
+            r#"{{"tier":"professional","features":{{"penguin.x":true,"penguin.y":false}},"fetched_at":{now},"key_hash":"{HASH}"}}"#
+        ),
     )
     .expect("seed cache file");
 
@@ -344,4 +351,150 @@ async fn background_refresh_starts_and_stops_and_ticks_more_than_once() {
         "expected at least 2 background refreshes within 5s, got {}",
         server.call_count()
     );
+}
+
+/// `verify` on a good key reports the fresh tier and entitled features only.
+#[tokio::test]
+async fn verify_reports_fresh_entitlements() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = MockServer::start(vec![MockResponse::json(
+        200,
+        r#"{"tier":"professional","features":[{"name":"b.feat","entitled":true},{"name":"a.feat","entitled":true},{"name":"c.feat","entitled":false}]}"#,
+    )])
+    .await;
+    let client = LicenseClient::new(options("test_key", &server.base_url, dir.path()));
+    match client.verify().await {
+        VerifyOutcome::Valid {
+            tier,
+            features,
+            cached,
+        } => {
+            assert_eq!(tier, "professional");
+            assert_eq!(features, ["a.feat", "b.feat"]);
+            assert!(!cached);
+        }
+        other => panic!("expected Valid, got {other:?}"),
+    }
+}
+
+/// A server rejection (401/403) is `Rejected` and is never papered over by a
+/// previously cached entitlement.
+#[tokio::test]
+async fn verify_rejected_key_ignores_cache() {
+    for status in [401u16, 403] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ok = MockServer::start(vec![MockResponse::json(
+            200,
+            r#"{"tier":"enterprise","features":[]}"#,
+        )])
+        .await;
+        LicenseClient::new(options("k", &ok.base_url, dir.path()))
+            .refresh()
+            .await;
+        let bad =
+            MockServer::start(vec![MockResponse::json(status, r#"{"error":"expired"}"#)]).await;
+        let client = LicenseClient::new(options("k", &bad.base_url, dir.path()));
+        assert!(
+            matches!(client.verify().await, VerifyOutcome::Rejected),
+            "{status}"
+        );
+    }
+}
+
+/// An empty key or a 200 with no tier is `Rejected` without a network call
+/// for the empty key.
+#[tokio::test]
+async fn verify_empty_key_and_empty_tier_are_rejected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let client = LicenseClient::new(options("", "http://127.0.0.1:1", dir.path()));
+    assert!(matches!(client.verify().await, VerifyOutcome::Rejected));
+    let server = MockServer::start(vec![MockResponse::json(
+        200,
+        r#"{"tier":"","features":[]}"#,
+    )])
+    .await;
+    let client = LicenseClient::new(options("k", &server.base_url, dir.path()));
+    assert!(matches!(client.verify().await, VerifyOutcome::Rejected));
+}
+
+/// Server unreachable: last-known cache is served (flagged cached); with no
+/// cache the outcome is `Unverifiable`, never a panic.
+#[tokio::test]
+async fn verify_unreachable_uses_cache_or_is_unverifiable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dead = MockServer::unreachable_base_url().await;
+    let client = LicenseClient::new(options("k", &dead, dir.path()));
+    assert!(matches!(client.verify().await, VerifyOutcome::Unverifiable));
+    let ok = MockServer::start(vec![MockResponse::json(
+        200,
+        r#"{"tier":"enterprise","features":[{"name":"x","entitled":true}]}"#,
+    )])
+    .await;
+    LicenseClient::new(options("k", &ok.base_url, dir.path()))
+        .refresh()
+        .await;
+    let client = LicenseClient::new(options("k", &dead, dir.path()));
+    match client.verify().await {
+        VerifyOutcome::Valid {
+            tier,
+            features,
+            cached,
+        } => {
+            assert_eq!(
+                (tier.as_str(), features.as_slice(), cached),
+                ("enterprise", &["x".to_string()][..], true)
+            );
+        }
+        other => panic!("expected cached Valid, got {other:?}"),
+    }
+}
+
+/// 401 then outage: the rejection is persisted, so the cache can no longer
+/// serve the old grant.
+#[tokio::test]
+async fn verify_rejection_then_outage_is_not_valid() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ok = MockServer::start(vec![MockResponse::json(
+        200,
+        r#"{"tier":"enterprise","features":[]}"#,
+    )])
+    .await;
+    LicenseClient::new(options("k", &ok.base_url, dir.path()))
+        .refresh()
+        .await;
+    let bad = MockServer::start(vec![MockResponse::json(401, "{}")]).await;
+    assert!(matches!(
+        LicenseClient::new(options("k", &bad.base_url, dir.path()))
+            .verify()
+            .await,
+        VerifyOutcome::Rejected
+    ));
+    let dead = MockServer::unreachable_base_url().await;
+    assert!(matches!(
+        LicenseClient::new(options("k", &dead, dir.path()))
+            .verify()
+            .await,
+        VerifyOutcome::Unverifiable
+    ));
+}
+
+/// A rotated key never inherits the old key's cached grant.
+#[tokio::test]
+async fn verify_rotated_key_ignores_old_cache() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ok = MockServer::start(vec![MockResponse::json(
+        200,
+        r#"{"tier":"enterprise","features":[]}"#,
+    )])
+    .await;
+    LicenseClient::new(options("old", &ok.base_url, dir.path()))
+        .refresh()
+        .await;
+    let dead = MockServer::unreachable_base_url().await;
+    assert!(matches!(
+        LicenseClient::new(options("new", &dead, dir.path()))
+            .verify()
+            .await,
+        VerifyOutcome::Unverifiable
+    ));
 }

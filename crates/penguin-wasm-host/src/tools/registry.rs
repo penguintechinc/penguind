@@ -261,6 +261,9 @@ impl ToolRegistry {
         let run = executor.execute(args);
         let value = match tokio::time::timeout(self.timeout, run).await {
             Err(_) => return Err(ToolError::Timeout(name.to_string())),
+            Ok(Err(reason)) if reason.starts_with(crate::executors::DENIED_PREFIX) => {
+                return Err(ToolError::Forbidden(name.to_string()));
+            }
             Ok(Err(reason)) => {
                 return Err(ToolError::Failed {
                     tool: name.to_string(),

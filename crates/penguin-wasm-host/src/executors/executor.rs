@@ -14,3 +14,7 @@ pub trait ToolExecutor: Send + Sync {
     /// Runs the tool; the `Err` string is surfaced as `ToolError::Failed`.
     async fn execute(&self, args: Value) -> Result<Value, String>;
 }
+
+/// Prefix an executor puts on its `Err` string to say the caller is not
+/// permitted (the registry maps it to `ToolError::Forbidden`, ABI `E_FORBIDDEN`).
+pub const DENIED_PREFIX: &str = "denied: ";
