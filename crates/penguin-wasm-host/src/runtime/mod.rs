@@ -65,6 +65,10 @@ pub(crate) struct HostState {
 
 /// Epoch tick period; the ticker thread bumps the engine epoch at this rate.
 const EPOCH_TICK: Duration = Duration::from_millis(10);
+/// Minimum wall-clock budget for Cranelift compilation of a WASM module.
+/// Debug-mode test binaries compile Cranelift unoptimized, so parallel module
+/// tests can exceed [`DEFAULT_WALL`] during `Module::new` alone.
+const DEFAULT_COMPILE_WALL: Duration = Duration::from_secs(60);
 /// Extra wall time the async backstop waits after the epoch deadline, so a
 /// guest trapped by the epoch is reported before the outer timeout drops it.
 const BACKSTOP_GRACE: Duration = Duration::from_secs(1);
@@ -150,7 +154,9 @@ impl WasmRuntime {
                 max: abi::MAX_OUTPUT_BYTES,
             });
         }
-        let module = self.compile(wasm, limits.wall_timeout).await?;
+        let module = self
+            .compile(wasm, limits.wall_timeout.max(DEFAULT_COMPILE_WALL))
+            .await?;
         let mut linker: Linker<HostState> = Linker::new(&self.engine);
         linker
             .func_wrap_async(
