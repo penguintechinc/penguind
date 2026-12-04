@@ -25,16 +25,18 @@ permissions:
 
 jobs:
   wasm-host:
-    runs-on: ${{ fromJSON((github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || github.event_name == 'release' || github.base_ref == 'main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && '"ubuntu-24.04"' || '{"group":"dal2alpha"}') }}  # Runner Routing; fork PRs stay hosted
+    runs-on: ${{ fromJSON((github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || github.event_name == 'release' || github.base_ref == 'main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && '"ubuntu-24.04"' || '{"group":"dal2alpha","labels":["dal2-alpha-ci"]}') }}  # Runner Routing; fork PRs stay hosted
     container: rust:1.97-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
       - name: Install Rust (matches rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master @ 2c7215f132e9 (pinned 2026-11-30)
-        with:
-          toolchain: '1.97.0'
-          targets: wasm32-unknown-unknown
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add wasm32-unknown-unknown
+          rustc --version
 
       - name: protoc
         # penguin-proto's build script needs protoc + well-known types (see ci.yml).
@@ -60,7 +62,7 @@ jobs:
           cargo deny check advisories
 
   wasm-modules:
-    runs-on: ${{ fromJSON((github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || github.event_name == 'release' || github.base_ref == 'main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && '"ubuntu-24.04"' || '{"group":"dal2alpha"}') }}  # Runner Routing; fork PRs stay hosted
+    runs-on: ${{ fromJSON((github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || github.event_name == 'release' || github.base_ref == 'main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && '"ubuntu-24.04"' || '{"group":"dal2alpha","labels":["dal2-alpha-ci"]}') }}  # Runner Routing; fork PRs stay hosted
     container: rust:1.97-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97
     strategy:
       fail-fast: false
@@ -70,10 +72,12 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
       - name: Install Rust (matches rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master @ 2c7215f132e9 (pinned 2026-11-30)
-        with:
-          toolchain: '1.97.0'
-          targets: wasm32-unknown-unknown
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add wasm32-unknown-unknown
+          rustc --version
 
       - name: protoc
         run: apt-get update && apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev
