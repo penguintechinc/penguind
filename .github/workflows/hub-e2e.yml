@@ -38,12 +38,14 @@ jobs:
       - name: system packages
         # protoc for penguin-proto; dbus + gnome-keyring give pdcli a real Secret Service
         # keychain inside a private session (run.sh), never a plaintext token file.
+        shell: bash
         run: |
           set -euo pipefail
           apt-get update
           apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev \
             dbus gnome-keyring python3-pip
       - name: uv (hash-pinned)
+        shell: bash
         run: |
           set -euo pipefail
           python3 -m pip install --break-system-packages --require-hashes \

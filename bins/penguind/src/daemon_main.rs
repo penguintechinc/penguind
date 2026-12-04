@@ -287,13 +287,24 @@ async fn run_daemon() -> Result<(), DaemonBinError> {
     let keychain: Option<Arc<dyn penguin_sdk::SecretStore>> = match run_mode {
         penguin_hub_client::RunMode::Daemonset => None,
         penguin_hub_client::RunMode::Desktop | penguin_hub_client::RunMode::Server => {
-            match SecretsStore::open(SecretsConfig {
-                service_name: String::new(),
-                backend: SecretsBackend::PlatformOnly,
-            }) {
-                Ok(s) => Some(Arc::new(s.namespaced("hub-client"))),
-                Err(e) => {
+            // `SecretsStore::open(PlatformOnly)` probes D-Bus Secret Service via
+            // `zbus::blocking`, which panics if called directly on a tokio runtime
+            // thread ("Cannot start a runtime from within a runtime").
+            let opened = tokio::task::spawn_blocking(|| {
+                SecretsStore::open(SecretsConfig {
+                    service_name: String::new(),
+                    backend: SecretsBackend::PlatformOnly,
+                })
+            })
+            .await;
+            match opened {
+                Ok(Ok(s)) => Some(Arc::new(s.namespaced("hub-client"))),
+                Ok(Err(e)) => {
                     tracing::warn!(error = %e, "OS keychain unavailable for hub tokens");
+                    None
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "OS keychain probe task failed");
                     None
                 }
             }

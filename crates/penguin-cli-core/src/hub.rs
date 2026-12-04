@@ -1826,11 +1826,10 @@ mod tests {
     }
 
     #[test]
-    fn audit_path_is_flagged_as_outside_contract() {
+    fn audit_path_is_in_contract() {
         let (r, k) = req(&["audit"]);
         assert_eq!((r.path.as_str(), k), ("/api/v1/audit-events", Kind::Audit));
-        // Contract gap: no audit endpoint in v1.yaml yet; flip when added.
-        assert!(!in_spec(&r.path));
+        assert!(in_spec(&r.path));
     }
 
     #[test]
