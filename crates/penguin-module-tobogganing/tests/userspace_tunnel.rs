@@ -178,8 +178,20 @@ fn setup_peer_wireguard(client_public_key: &Key) -> (Key, NamedTempFile) {
     let peer_private_key = Key::generate();
     let peer_public_key = peer_private_key.public_key();
 
-    let mut key_file = NamedTempFile::new().expect("create temp key file");
+    // Place the temp key file under /etc/wireguard when writable (root/CI):
+    // host AppArmor profiles for `wg` may deny reading private keys from /tmp.
+    let mut key_file = std::fs::create_dir_all("/etc/wireguard")
+        .ok()
+        .and_then(|()| {
+            tempfile::Builder::new()
+                .prefix("wg-test-")
+                .suffix(".key")
+                .tempfile_in("/etc/wireguard")
+                .ok()
+        })
+        .unwrap_or_else(|| NamedTempFile::new().expect("create temp key file"));
     write!(key_file, "{peer_private_key}").expect("write peer private key");
+    key_file.flush().expect("flush peer private key");
     let key_path = key_file.path().to_str().expect("valid UTF-8 path");
 
     run(
