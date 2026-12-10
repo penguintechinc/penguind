@@ -16,10 +16,13 @@ for tool in cargo uv dbus-run-session gnome-keyring-daemon; do
   command -v "$tool" >/dev/null || { echo "hub-e2e: required tool '$tool' not found" >&2; exit 1; }
 done
 
-cargo build --locked -p pdcli -p penguin-daemon --example hub_e2e_agent
+cargo build --locked -p pdcli --bin pdcli
+cargo build --locked -p penguin-daemon --example hub_e2e_agent
 TARGET="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')"
 export HUB_E2E_PDCLI_BIN="$TARGET/debug/pdcli"
 export HUB_E2E_AGENT_BIN="$TARGET/debug/examples/hub_e2e_agent"
+test -x "$HUB_E2E_PDCLI_BIN" || { echo "hub-e2e: missing pdcli binary at $HUB_E2E_PDCLI_BIN" >&2; exit 1; }
+test -x "$HUB_E2E_AGENT_BIN" || { echo "hub-e2e: missing agent binary at $HUB_E2E_AGENT_BIN" >&2; exit 1; }
 
 [ -x "$VENV/bin/python" ] || uv venv -q -p 3.13 "$VENV"
 VIRTUAL_ENV="$VENV" uv pip install -q --require-hashes -r "$HUB/requirements.txt"
