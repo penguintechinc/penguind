@@ -12,6 +12,10 @@ workspace = true
 
 [dependencies]
 penguin-sdk.workspace = true
+penguin-wasm-guest = { path = "../penguin-wasm-guest" }
+# The daemon's license-server client (offline cache, graceful degradation);
+# the host verifier reuses it rather than reimplementing the protocol.
+penguin-licensing = { path = "../penguin-licensing" }
 wasmtime.workspace = true
 tokio.workspace = true
 async-trait.workspace = true
@@ -33,3 +37,4 @@ rustls.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 wat.workspace = true
+tempfile = "3"

@@ -27,7 +27,12 @@ jobs:
       - uses: ./.github/actions/setup-protoc
       - uses: ./.github/actions/setup-jq
       - name: components
-        run: rustup component add rustfmt clippy
+        run: |
+          rustup component add rustfmt clippy
+          rustup target add wasm32-unknown-unknown
+      - name: toolchain guard
+        # deny.toml ignores RUSTSEC-2026-0620, which is safe only on a stable rustc.
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE" && make check-stable-toolchain
       - name: fmt
         run: cargo fmt --all --check
       - name: clippy

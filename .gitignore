@@ -38,3 +38,6 @@ credentials.json
 # Reference material only: never built, never shipped, and removed once the
 # functionality is merged into the agent and feature parity is verified.
 /reference/
+
+# Standalone wasm test fixture build output.
+crates/penguin-wasm-host/tests/fixtures/guest-min/target/

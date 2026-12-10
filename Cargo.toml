@@ -53,6 +53,8 @@ penguin-module-tobogganing = { path = "crates/penguin-module-tobogganing" }
 # reports telemetry. Policy decisions stay server-side; see the crate's own
 # top-level doc.
 penguin-module-waddleai = { path = "crates/penguin-module-waddleai" }
+gazer-client = { path = "crates/gazer-client" }
+penguin-module-gazer = { path = "crates/penguin-module-gazer" }
 # The pure tray menu model, consumed by the penguin-tray platform shells (M7.3).
 penguin-tray-model = { path = "crates/penguin-tray-model" }
 # Desktop client (Phase 2a): IPC wrapper + keychain + OAuth glue for the Tauri shell.
@@ -323,7 +325,7 @@ jsonschema = "=0.47.0"
 # Minimal feature set (no component model/GC/profiling) keeps the lock diff small.
 # WAT text -> wasm for test fixtures only (dev-dependency).
 wat = "=1.263.0"
-wasmtime = { version = "=50.0.1", default-features = false, features = ["runtime", "cranelift", "async", "std"] }
+wasmtime = { version = "=50.0.2", default-features = false, features = ["runtime", "cranelift", "async", "std"] }
 
 # Mock HTTP server for testing session proxy's forwarding + refresh flows.
 wiremock = "0.6"

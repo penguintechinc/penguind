@@ -23,8 +23,8 @@ use wasmtime::{Caller, Config, Engine, Extern, Linker, Module, Store, Trap};
 use crate::error::WasmHostError;
 use crate::tools::ToolRegistry;
 
-pub use limits::ModuleLimits;
 use limits::StoreLimiter;
+pub use limits::{DnsAllowlist, ModuleLimits};
 
 /// PostHog flag gating the whole WASM module subsystem (unseen = OFF).
 pub const WASM_MODULES_FLAG: &str = "penguind.wasm-modules";
@@ -52,15 +52,23 @@ pub struct RunOutcome {
 pub(crate) struct HostState {
     registry: Arc<ToolRegistry>,
     allowed: Arc<HashSet<String>>,
+    allowed_dns: Arc<DnsAllowlist>,
     limiter: StoreLimiter,
     calls: Vec<CallRecord>,
     attempts: u64,
     rejected: u64,
     max_calls: u32,
+    /// This run's input, served verbatim by the built-in `invocation` tool.
+    /// Lives in the per-run store, so it can never leak between runs.
+    input: Arc<[u8]>,
 }
 
 /// Epoch tick period; the ticker thread bumps the engine epoch at this rate.
 const EPOCH_TICK: Duration = Duration::from_millis(10);
+/// Minimum wall-clock budget for Cranelift compilation of a WASM module.
+/// Debug-mode test binaries compile Cranelift unoptimized, so parallel module
+/// tests can exceed [`DEFAULT_WALL`] during `Module::new` alone.
+const DEFAULT_COMPILE_WALL: Duration = Duration::from_secs(60);
 /// Extra wall time the async backstop waits after the epoch deadline, so a
 /// guest trapped by the epoch is reported before the outer timeout drops it.
 const BACKSTOP_GRACE: Duration = Duration::from_secs(1);
@@ -118,6 +126,18 @@ impl WasmRuntime {
         wasm: &[u8],
         limits: ModuleLimits,
     ) -> Result<RunOutcome, WasmHostError> {
+        self.run_with_input(wasm, limits, &[]).await
+    }
+
+    /// Like [`WasmRuntime::run`], but hands the guest `input` through the
+    /// built-in `invocation` tool. Input over `MAX_OUTPUT_BYTES` (the most a
+    /// guest buffer can receive) is refused before anything is instantiated.
+    pub async fn run_with_input(
+        &self,
+        wasm: &[u8],
+        limits: ModuleLimits,
+        input: &[u8],
+    ) -> Result<RunOutcome, WasmHostError> {
         if !self.enabled() {
             return Err(WasmHostError::FlagDisabled(WASM_MODULES_FLAG));
         }
@@ -127,7 +147,16 @@ impl WasmRuntime {
                 max: limits.max_wasm_bytes,
             });
         }
-        let module = self.compile(wasm, limits.wall_timeout).await?;
+        self.registry.validate_allowlist(&limits.allowed_tools)?;
+        if input.len() > abi::MAX_OUTPUT_BYTES {
+            return Err(WasmHostError::InputTooLarge {
+                size: input.len(),
+                max: abi::MAX_OUTPUT_BYTES,
+            });
+        }
+        let module = self
+            .compile(wasm, limits.wall_timeout.max(DEFAULT_COMPILE_WALL))
+            .await?;
         let mut linker: Linker<HostState> = Linker::new(&self.engine);
         linker
             .func_wrap_async(
@@ -142,11 +171,13 @@ impl WasmRuntime {
         let state = HostState {
             registry: self.registry.clone(),
             allowed: Arc::new(limits.allowed_tools.clone()),
+            allowed_dns: Arc::new(limits.allowed_dns.clone()),
             limiter: StoreLimiter::new(limits.max_memory_bytes),
             calls: Vec::new(),
             attempts: 0,
             rejected: 0,
             max_calls: limits.max_tool_calls,
+            input: Arc::from(input),
         };
         let mut store = Store::new(&self.engine, state);
         store.limiter(|s| &mut s.limiter);
@@ -258,8 +289,14 @@ impl HostState {
     pub(crate) fn registry(&self) -> Arc<ToolRegistry> {
         self.registry.clone()
     }
+    pub(crate) fn input(&self) -> Arc<[u8]> {
+        self.input.clone()
+    }
     pub(crate) fn allowed(&self) -> Arc<HashSet<String>> {
         self.allowed.clone()
+    }
+    pub(crate) fn allowed_dns(&self) -> Arc<DnsAllowlist> {
+        self.allowed_dns.clone()
     }
     /// Appends a call record; the vector can never outgrow the call budget.
     pub(crate) fn record(&mut self, tool: String, code: i32) {

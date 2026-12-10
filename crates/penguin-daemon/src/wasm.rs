@@ -249,12 +249,29 @@ mod tests {
         let fams = telemetry.registry().gather();
         assert!(
             fams.iter()
-                .any(|f| f.name() == "penguind_module_my_mod_hits")
+                .any(|f| f.name() == "penguind_module_my_mod__hits")
         );
         assert!(
             fams.iter()
                 .any(|f| f.name() == "penguind_wasm_tool_calls_total")
         );
+    }
+
+    #[tokio::test]
+    async fn allowlist_naming_unknown_or_builtin_tool_is_a_typed_error() {
+        let (_c, _state, f, _t) = factory(true);
+        for bad in ["invocation", "no_such_tool"] {
+            let limits = ModuleLimits::default().allowing([bad]);
+            let err = f
+                .run_wasm_module("m", b"junk", limits)
+                .await
+                .expect_err("rejected");
+            assert!(
+                matches!(err, WasmRunError::Host(WasmHostError::Allowlist(_))),
+                "{err:?}"
+            );
+            assert!(err.to_string().contains(bad), "{err}");
+        }
     }
 
     #[tokio::test]

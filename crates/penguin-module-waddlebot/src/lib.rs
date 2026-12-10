@@ -12,18 +12,37 @@
 //! for the security model and [`bridge::BridgeAdapter`] for the seam a
 //! later, separate track (a dial-**out** OBS adapter) plugs into — that
 //! adapter itself is out of scope here.
+//!
+//! # Build targets
+//!
+//! [`core`] is target-neutral and also builds for `wasm32-unknown-unknown`;
+//! everything else is native-only. The wasm guest entry (`wasm.rs`) exists
+//! only with `--features wasm` on wasm32.
 
+pub mod core;
+
+#[cfg(not(target_arch = "wasm32"))]
 mod bridge;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod bridge_action;
+#[cfg(not(target_arch = "wasm32"))]
 mod commands;
+#[cfg(not(target_arch = "wasm32"))]
 mod config;
+#[cfg(not(target_arch = "wasm32"))]
 mod mask;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod metrics;
+#[cfg(not(target_arch = "wasm32"))]
 mod module;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod session_proxy;
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod testutil;
+#[cfg(all(feature = "wasm", target_arch = "wasm32"))]
+mod wasm;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub use module::{
     WaddlebotModule, factory, get_bridge_action_registry, get_session_proxy_registry,
 };

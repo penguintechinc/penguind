@@ -13,13 +13,15 @@
 //! schema-validated config working without inventing an out-of-scope wiring
 //! module just to precompute a map this crate can build on demand instead.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use penguin_sdk::tools::{ToolError, ToolFuture};
 use penguin_sdk::{EventSink, HostServices, LicenseChecker, Logger, Metrics, SecretStore};
 use penguin_telemetry::Telemetry;
-use penguin_wasm_host::tools::ToolMetrics;
+use penguin_wasm_host::executors::{LicenseServerVerifier, LicenseVerifyExecutor, ModuleGauges};
+use penguin_wasm_host::tools::{CredentialSpec, HttpRequestSetup, ToolMetrics};
 use penguin_wasm_host::{
     ModuleToolContext, ToolRegistry, WASM_MODULES_FLAG, build_module_registry,
 };
@@ -59,8 +61,13 @@ pub struct DaemonHost {
 /// many modules that never call a tool.
 struct ToolWiring {
     module: String,
-    telemetry: Arc<Telemetry>,
+    gauges: ModuleGauges,
     metrics: Option<ToolMetrics>,
+    /// The flag checker backing `license_verify`'s and `http_request`'s flags.
+    license: Arc<dyn LicenseChecker>,
+    /// Private, per-module offline cache for `license_verify`.
+    license_cache_dir: PathBuf,
+    secrets: Arc<dyn SecretStore>,
     registry: OnceLock<Result<Arc<ToolRegistry>, String>>,
 }
 
@@ -72,10 +79,18 @@ impl ToolWiring {
             .get_or_init(|| {
                 build_tool_registry(
                     &self.module,
-                    &self.telemetry,
+                    &self.gauges,
                     logger.clone(),
                     config,
                     self.metrics.clone(),
+                    self.license.clone(),
+                    self.license_cache_dir.clone(),
+                    http_request_setup(
+                        &self.module,
+                        config,
+                        self.secrets.clone(),
+                        self.license.clone(),
+                    ),
                 )
             })
             .clone()
@@ -84,23 +99,72 @@ impl ToolWiring {
 
 /// Builds the standard tool registry for `module` over the daemon's shared
 /// prometheus registry; used by both `call_tool` and the wasm module runner.
+#[allow(clippy::too_many_arguments)] // each arg is a distinct host-side wiring input
 pub(crate) fn build_tool_registry(
     module: &str,
-    telemetry: &Telemetry,
+    gauges: &ModuleGauges,
     logger: Arc<dyn Logger>,
     config: &[u8],
     metrics: Option<ToolMetrics>,
+    license: Arc<dyn LicenseChecker>,
+    license_cache_dir: PathBuf,
+    http_request: Option<HttpRequestSetup>,
 ) -> Result<Arc<ToolRegistry>, String> {
-    build_module_registry(ModuleToolContext {
+    let mut registry = build_module_registry(ModuleToolContext {
         module,
         logger,
         config_yaml: config,
-        prometheus: telemetry.registry(),
+        gauges,
         doh_endpoint: None,
         metrics,
+        http_request,
     })
-    .map(Arc::new)
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    // `license_verify` reads the key from this module's config host-side and
+    // checks its own flag on every call (unseen = off).
+    let verifier = LicenseServerVerifier::new("", Some(license_cache_dir));
+    let exec = LicenseVerifyExecutor::new(config, license, Arc::new(verifier))?;
+    registry
+        .register(Arc::new(exec))
+        .map_err(|e| e.to_string())?;
+    Ok(Arc::new(registry))
+}
+
+/// Host-declared credential refs per built-in module (never guest-supplied).
+/// `waddlebot`: ref `hub` = base URL from `hub.base_url`, Community Access
+/// Token from the secret key `cat`.
+fn declared_credentials(module: &str) -> HashMap<String, CredentialSpec> {
+    match module {
+        "waddlebot" => HashMap::from([(
+            "hub".to_string(),
+            CredentialSpec {
+                base_url_config_key: "hub.base_url".to_string(),
+                secret_key: "cat".to_string(),
+            },
+        )]),
+        _ => HashMap::new(),
+    }
+}
+
+/// Builds the `http_request` wiring for `module`, or `None` when it declares
+/// no credentials. Egress is the declared base-URL hosts only (global
+/// addresses only; no loopback or private space).
+pub(crate) fn http_request_setup(
+    module: &str,
+    config: &[u8],
+    secrets: Arc<dyn SecretStore>,
+    license: Arc<dyn LicenseChecker>,
+) -> Option<HttpRequestSetup> {
+    let credentials = declared_credentials(module);
+    if credentials.is_empty() {
+        return None;
+    }
+    Some(HttpRequestSetup::with_declared_egress(
+        credentials,
+        config,
+        secrets,
+        license,
+    ))
 }
 
 impl HostServices for DaemonHost {
@@ -201,6 +265,9 @@ pub struct DaemonHostFactory {
     events: Arc<dyn EventSink>,
     state_dir: PathBuf,
     tool_metrics: Option<ToolMetrics>,
+    /// Module gauge ledger shared by every run, so `metrics_publish` caps
+    /// hold per module rather than per run.
+    gauges: ModuleGauges,
 }
 
 impl DaemonHostFactory {
@@ -228,6 +295,7 @@ impl DaemonHostFactory {
         };
         DaemonHostFactory {
             tool_metrics,
+            gauges: ModuleGauges::new(telemetry.registry().clone()),
             telemetry,
             config_store: config,
             secrets,
@@ -246,10 +314,18 @@ impl DaemonHostFactory {
         let config = resolve_config(&self.config_store, module, None, logger.as_ref());
         build_tool_registry(
             module,
-            &self.telemetry,
+            &self.gauges,
             logger,
             &config,
             self.tool_metrics.clone(),
+            self.license.clone(),
+            self.state_dir.join(module).join("license-verify"),
+            http_request_setup(
+                module,
+                &config,
+                self.secrets.store_for(module),
+                self.license.clone(),
+            ),
         )
     }
 
@@ -270,12 +346,15 @@ impl HostFactory for DaemonHostFactory {
             secrets: self.secrets.store_for(module),
             license: self.license.clone(),
             metrics: self.telemetry.module_registerer(module),
-            data_dir,
+            data_dir: data_dir.clone(),
             events: self.events.clone(),
             tools: ToolWiring {
                 module: module.to_string(),
-                telemetry: self.telemetry.clone(),
+                gauges: self.gauges.clone(),
                 metrics: self.tool_metrics.clone(),
+                license: self.license.clone(),
+                license_cache_dir: data_dir.join("license-verify"),
+                secrets: self.secrets.store_for(module),
                 registry: OnceLock::new(),
             },
             config,
@@ -713,7 +792,7 @@ mod tests {
         let fams = telemetry.registry().gather();
         assert!(
             fams.iter()
-                .any(|f| f.name() == "penguind_module_tooly_requests")
+                .any(|f| f.name() == "penguind_module_tooly__requests")
         );
         let calls = fams
             .iter()
@@ -738,14 +817,65 @@ mod tests {
             Err(TE::InvalidArgs { .. })
         ));
         assert!(matches!(
-            host.call_tool("http_request", json!({"method":"GET","url":"u"}))
-                .await,
+            host.call_tool(
+                "http_request",
+                json!({"credential_ref":"r","method":"GET","path":"/u"})
+            )
+            .await,
             Err(TE::NotImplemented(_))
         ));
         assert!(matches!(
             host.call_tool("config_read", json!({"path":"absent"}))
                 .await,
             Err(TE::Failed { .. })
+        ));
+    }
+
+    /// `license_verify` is registered in the daemon registry but refuses while
+    /// `penguind.wasm-license-verify` is unseen, even with wasm modules on.
+    #[tokio::test]
+    async fn license_verify_is_registered_and_flag_gated() {
+        let (_c, _s, _t, host) = tool_factory(true, Some("license:\n  license_key: KEY-LEAK\n"));
+        let err = host
+            .call_tool("license_verify", json!({}))
+            .await
+            .expect_err("flag off refuses");
+        assert!(matches!(err, TE::NotImplemented(_)), "{err:?}");
+        assert!(!err.to_string().contains("KEY-LEAK"));
+    }
+
+    #[test]
+    fn credential_declarations_are_host_side_and_per_module() {
+        let secrets = FakeSecretStoreProvider::default().store_for("waddlebot");
+        let lic: Arc<dyn LicenseChecker> = Arc::new(FlagLicense(true));
+        let cfg = b"hub:\n  base_url: https://hub.example/api\n";
+        let setup = http_request_setup("waddlebot", cfg, secrets.clone(), lic.clone())
+            .expect("waddlebot declares the hub credential");
+        assert_eq!(setup.credentials["hub"].secret_key, "cat");
+        assert_eq!(setup.credentials["hub"].base_url_config_key, "hub.base_url");
+        assert!(http_request_setup("squawk", cfg, secrets, lic).is_none());
+    }
+
+    #[tokio::test]
+    async fn http_request_without_its_flag_is_not_implemented_even_when_declared() {
+        // FlagLicense enables only `penguind.wasm-modules`, never the
+        // http_request flag, so the declared waddlebot credential is refused.
+        let f = DaemonHostFactory::new(
+            Arc::new(Telemetry::new("error").unwrap()),
+            Arc::new(ConfigStore::new(std::env::temp_dir())),
+            Arc::new(FakeSecretStoreProvider::default()),
+            Arc::new(FlagLicense(true)),
+            Arc::new(EventBroker::new(4)),
+            std::env::temp_dir(),
+        );
+        let wb = f.host_for("waddlebot", None);
+        assert!(matches!(
+            wb.call_tool(
+                "http_request",
+                json!({"credential_ref":"hub","method":"GET","path":"/communities/my"})
+            )
+            .await,
+            Err(TE::NotImplemented(_))
         ));
     }
 
@@ -758,8 +888,11 @@ mod tests {
         let (_c, _s, telemetry, _host) = tool_factory(true, None);
         let wiring = ToolWiring {
             module: "broken".into(),
-            telemetry,
+            gauges: ModuleGauges::new(telemetry.registry().clone()),
             metrics: None,
+            license: Arc::new(FakeLicenseChecker),
+            license_cache_dir: std::env::temp_dir().join("unused-license-verify"),
+            secrets: FakeSecretStoreProvider::default().store_for("broken"),
             registry: OnceLock::new(),
         };
         let logger: Arc<dyn Logger> = Arc::new(penguin_telemetry::TracingLogger::new("broken"));

@@ -90,8 +90,9 @@ impl SecretStoreProvider for RealSecretsProvider {
 /// implementation never actually calls (its `license_feature` is empty).
 struct FakeLicenseChecker;
 impl LicenseChecker for FakeLicenseChecker {
-    fn feature_enabled(&self, _key: &str) -> bool {
-        true
+    fn feature_enabled(&self, key: &str) -> bool {
+        // Opt-out kill-switch flags (`*.disable-*`) default OFF.
+        !key.contains(".disable-")
     }
     fn tier(&self) -> String {
         "free".to_string()
