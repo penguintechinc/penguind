@@ -1,0 +1,22 @@
+[package]
+name = "guest-min"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+# Makes `run` call the host with an out-of-bounds pointer instead of logging.
+oob = []
+# `run` asks for the `big` tool, whose result exceeds the output buffer.
+bigres = []
+# `run` sends an oversize argument payload.
+bigargs = []
+
+[dependencies]
+penguin-wasm-guest = { path = "../../../../penguin-wasm-guest" }
+
+# Standalone: not a member of the penguind workspace.
+[workspace]
