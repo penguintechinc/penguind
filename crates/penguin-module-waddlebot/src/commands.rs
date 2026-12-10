@@ -33,6 +33,7 @@ use waddlebot_client::models::{
     Announcement, MusicSettings, MusicSettingsUpdate, NewAnnouncement, NewRadioStation,
 };
 
+use crate::core::{csv, json_requested, parse_id, pretty};
 use crate::mask::mask_secret;
 use crate::module::WaddlebotModule;
 
@@ -472,10 +473,6 @@ fn hub_error(context: &str, err: WaddlebotError) -> CommandResult {
     usage_result(format!("{context}: {err}"))
 }
 
-fn json_requested(flags: &HashMap<String, String>) -> bool {
-    flags.get("json").map(String::as_str) == Some("true")
-}
-
 /// Builds a successful [`CommandResult`]: `text` for the default human
 /// rendering, `value` (always serialised into `json`) for `--json`.
 fn success(as_json: bool, text: String, value: &impl Serialize) -> CommandResult {
@@ -490,25 +487,6 @@ fn success(as_json: bool, text: String, value: &impl Serialize) -> CommandResult
         json,
         exit_code: 0,
     }
-}
-
-/// Pretty-prints an opaque hub `Value` — used by every `workflow`/`loyalty`
-/// handler, where there is no fixed schema to summarise, so the JSON
-/// rendering *is* the human rendering regardless of `--json`.
-fn pretty(value: &Value) -> String {
-    serde_json::to_string_pretty(value).unwrap_or_default()
-}
-
-fn csv(raw: &str) -> Vec<String> {
-    raw.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .collect()
-}
-
-fn parse_id(raw: &str) -> Option<i64> {
-    raw.parse().ok()
 }
 
 // ── status ────────────────────────────────────────────────────────────
