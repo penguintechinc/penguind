@@ -198,26 +198,32 @@ def env() -> Iterator[Env]:
     sink.start()
     issuer = Issuer(pki)
     issuer.start()
-    certs = tmp / "minio-certs"
-    certs.mkdir()
-    shutil.copy(pki.cert_pem, certs / "public.crt")
-    shutil.copy(pki.key_pem, certs / "private.key")
-    (certs / "private.key").chmod(0o644)
-    certs.chmod(0o755)
     access, secret = "e2e" + secrets.token_hex(6), secrets.token_hex(20)
+    # Materialize the throwaway TLS cert/key inside the MinIO container instead of
+    # bind-mounting a container-local /tmp path, which is invisible to the host Docker
+    # daemon in Docker-out-of-Docker CI runners.
+    minio_script = (
+        "set -eu && mkdir -p /tmp/certs /tmp/data && "
+        'printf "%s" "$MINIO_CERT_PEM" > /tmp/certs/public.crt && '
+        'printf "%s" "$MINIO_KEY_PEM" > /tmp/certs/private.key && '
+        "chmod 600 /tmp/certs/private.key && "
+        "unset MINIO_CERT_PEM MINIO_KEY_PEM && "
+        "exec /opt/bitnami/minio/bin/minio server /tmp/data --certs-dir /tmp/certs"
+    )
     minio = (
         DockerContainer(MINIO_IMAGE)
-        .with_kwargs(entrypoint=["/opt/bitnami/minio/bin/minio"])
-        .with_command("server /tmp/data --certs-dir /certs")
+        .with_kwargs(entrypoint=["/bin/sh", "-c"])
+        .with_command([minio_script])
+        .with_env("MINIO_CERT_PEM", pki.cert_pem.read_text())
+        .with_env("MINIO_KEY_PEM", pki.key_pem.read_text())
         .with_env("MINIO_ROOT_USER", access)
         .with_env("MINIO_ROOT_PASSWORD", secret)
         # Built-in single-key KMS so the hub's mandatory SSE (AES256) works at rest.
         .with_env("MINIO_KMS_SECRET_KEY", f"e2e-key:{base64.b64encode(os.urandom(32)).decode()}")
-        .with_volume_mapping(str(certs), "/certs", "ro")
         .with_exposed_ports(9000)
     )
     with PostgresContainer(PG_IMAGE, driver="psycopg2") as pg, minio:
-        wait_for_logs(minio, "API:", timeout=60)
+        wait_for_logs(minio, "https://", timeout=60)
         s3_host = minio.get_container_host_ip()
         s3_endpoint = f"https://{s3_host}:{minio.get_exposed_port(9000)}"
         os.environ["AWS_CA_BUNDLE"] = str(pki.bundle)
