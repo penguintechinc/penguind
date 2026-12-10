@@ -193,131 +193,133 @@ def env() -> Iterator[Env]:
     """Bring up Postgres, MinIO, issuer, OTLP sink, the hub and the agent driver."""
     tmp = Path(tempfile.mkdtemp(prefix="hub-e2e-", dir=os.environ.get("HUB_E2E_WORK")))
     docker_host = DockerClient().host()
-    pki = Pki.create(tmp / "pki", ["127.0.0.1", "localhost", docker_host])
-    sink = OtlpSink()
-    sink.start()
-    issuer = Issuer(pki)
-    issuer.start()
-    access, secret = "e2e" + secrets.token_hex(6), secrets.token_hex(20)
-    # Materialize the throwaway TLS cert/key inside the MinIO container instead of
-    # bind-mounting a container-local /tmp path, which is invisible to the host Docker
-    # daemon in Docker-out-of-Docker CI runners.
-    minio_script = (
-        "set -eu && mkdir -p /tmp/certs /tmp/data && "
-        'printf "%s" "$MINIO_CERT_PEM" > /tmp/certs/public.crt && '
-        'printf "%s" "$MINIO_KEY_PEM" > /tmp/certs/private.key && '
-        "chmod 600 /tmp/certs/private.key && "
-        "unset MINIO_CERT_PEM MINIO_KEY_PEM && "
-        "exec /opt/bitnami/minio/bin/minio server /tmp/data --certs-dir /tmp/certs"
-    )
-    minio = (
-        DockerContainer(MINIO_IMAGE)
-        .with_kwargs(entrypoint=["/bin/sh", "-c"])
-        .with_command([minio_script])
-        .with_env("MINIO_CERT_PEM", pki.cert_pem.read_text())
-        .with_env("MINIO_KEY_PEM", pki.key_pem.read_text())
-        .with_env("MINIO_ROOT_USER", access)
-        .with_env("MINIO_ROOT_PASSWORD", secret)
-        # Built-in single-key KMS so the hub's mandatory SSE (AES256) works at rest.
-        .with_env("MINIO_KMS_SECRET_KEY", f"e2e-key:{base64.b64encode(os.urandom(32)).decode()}")
-        .with_exposed_ports(9000)
-    )
-    with PostgresContainer(PG_IMAGE, driver="psycopg2") as pg, minio:
-        wait_for_logs(minio, "https://", timeout=60)
-        s3_host = minio.get_container_host_ip()
-        s3_endpoint = f"https://{s3_host}:{minio.get_exposed_port(9000)}"
-        os.environ["AWS_CA_BUNDLE"] = str(pki.bundle)
-        s3 = boto3.client(
-            "s3",
-            endpoint_url=s3_endpoint,
-            aws_access_key_id=access,
-            aws_secret_access_key=secret,
-            region_name="us-east-1",
+    with PostgresContainer(PG_IMAGE, driver="psycopg2") as pg:
+        container_host = pg.get_container_host_ip()
+        pki = Pki.create(tmp / "pki", ["127.0.0.1", "localhost", docker_host, container_host])
+        sink = OtlpSink()
+        sink.start()
+        issuer = Issuer(pki)
+        issuer.start()
+        access, secret = "e2e" + secrets.token_hex(6), secrets.token_hex(20)
+        # Materialize the throwaway TLS cert/key inside the MinIO container instead of
+        # bind-mounting a container-local /tmp path, which is invisible to the host Docker
+        # daemon in Docker-out-of-Docker CI runners.
+        minio_script = (
+            "set -eu && mkdir -p /tmp/certs /tmp/data && "
+            'printf "%s" "$MINIO_CERT_PEM" > /tmp/certs/public.crt && '
+            'printf "%s" "$MINIO_KEY_PEM" > /tmp/certs/private.key && '
+            "chmod 600 /tmp/certs/private.key && "
+            "unset MINIO_CERT_PEM MINIO_KEY_PEM && "
+            "exec /opt/bitnami/minio/bin/minio server /tmp/data --certs-dir /tmp/certs"
         )
-        s3.create_bucket(Bucket=BUCKET)
-        pg_url = pg.get_connection_url()
-        cfg = Config(str(HUB_DIR / "alembic.ini"))
-        cfg.set_main_option("script_location", str(HUB_DIR / "migrations"))
-        cfg.attributes["url"] = pg_url
-        command.upgrade(cfg, "head")
-
-        agent = AgentDriver(os.environ["HUB_E2E_AGENT_BIN"])
-        signed = agent.call(cmd="sign", out=str(tmp / "module"), id=MODULE_ID, version="1.0.0")
-        tls_port, http_port = free_port(), free_port()
-        hub_env = {
-            **os.environ,
-            "PYTHONPATH": str(HUB_DIR),
-            "HUB_DATABASE_DSN": pg_url,
-            "BASE_URL": f"https://127.0.0.1:{tls_port}",
-            "OIDC_ISSUER_URL": issuer.issuer,
-            "OIDC_AUDIENCE": "hub-api-admin",
-            "HUB_AGENT_JWT_SECRET": secrets.token_urlsafe(48),
-            "HUB_S3_BUCKET": BUCKET,
-            "HUB_S3_ENDPOINT": s3_endpoint,
-            "HUB_S3_REGION": "us-east-1",
-            "AWS_ACCESS_KEY_ID": access,
-            "AWS_SECRET_ACCESS_KEY": secret,
-            "AWS_CA_BUNDLE": str(pki.bundle),
-            "SSL_CERT_FILE": str(pki.bundle),
-            "HUB_TRUSTED_PUBKEYS": pubkey_line(Path(signed["pubkey"])),
-            "HUB_SPIFFE_TRUST_DOMAIN": "penguintech.io",
-            "HUB_RATE_LIMIT_PER_MIN": "600",
-            "HUB_E2E_TLS_BIND": f"127.0.0.1:{tls_port}",
-            "HUB_E2E_HTTP_BIND": f"127.0.0.1:{http_port}",
-            "HUB_E2E_CERT": str(pki.cert_pem),
-            "HUB_E2E_KEY": str(pki.key_pem),
-            "OTEL_SERVICE_NAME": "hub-api-e2e",
-            "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
-            "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{sink.port}",
-            "OTEL_BLRP_SCHEDULE_DELAY": "500",
-            "OTEL_BSP_SCHEDULE_DELAY": "500",
-        }
-        pdcli_env = {**os.environ, "PDCLI_HUB_URL": f"http://127.0.0.1:{http_port}"}
-        e = Env(
-            tmp,
-            pki,
-            issuer,
-            sink,
-            pg_url,
-            s3,
-            s3_endpoint,
-            s3_host,
-            hub_env,
-            tls_port,
-            http_port,
-            agent,
-            os.environ["HUB_E2E_PDCLI_BIN"],
-            pdcli_env,
+        minio = (
+            DockerContainer(MINIO_IMAGE)
+            .with_kwargs(entrypoint=["/bin/sh", "-c"])
+            .with_command([minio_script])
+            .with_env("MINIO_CERT_PEM", pki.cert_pem.read_text())
+            .with_env("MINIO_KEY_PEM", pki.key_pem.read_text())
+            .with_env("MINIO_ROOT_USER", access)
+            .with_env("MINIO_ROOT_PASSWORD", secret)
+            # Built-in single-key KMS so the hub's mandatory SSE (AES256) works at rest.
+            .with_env("MINIO_KMS_SECRET_KEY", f"e2e-key:{base64.b64encode(os.urandom(32)).decode()}")
+            .with_exposed_ports(9000)
         )
-        e.ids.update(signed)
-        e.ids["tenant_a"] = str(uuid.uuid4())
-        e.ids["tenant_b"] = str(uuid.uuid4())
-        e.start_hub()
-        try:
-            yield e
-        finally:
-            if e.hub is not None:
-                e.kill_hub()
-            agent.close()
-            issuer.stop()
-            sink.stop()
-            SUMMARY.write_text(
-                json.dumps(
-                    {
-                        "checks_passed": CHECKS.passed,
-                        "checks_failed": CHECKS.failed,
-                        "otel": {
-                            "log_records": sink.log_records,
-                            "metric_points": sink.metric_points,
-                            "histogram_points": sink.histogram_points,
-                            "spans": sink.spans,
-                            "export_requests": sink.requests,
-                            "decode_errors": sink.errors,
-                        },
-                    }
-                )
+        with minio:
+            wait_for_logs(minio, "https://", timeout=60)
+            s3_host = minio.get_container_host_ip()
+            s3_endpoint = f"https://{s3_host}:{minio.get_exposed_port(9000)}"
+            os.environ["AWS_CA_BUNDLE"] = str(pki.bundle)
+            s3 = boto3.client(
+                "s3",
+                endpoint_url=s3_endpoint,
+                aws_access_key_id=access,
+                aws_secret_access_key=secret,
+                region_name="us-east-1",
             )
-            shutil.rmtree(tmp, ignore_errors=True)
+            s3.create_bucket(Bucket=BUCKET)
+            pg_url = pg.get_connection_url()
+            cfg = Config(str(HUB_DIR / "alembic.ini"))
+            cfg.set_main_option("script_location", str(HUB_DIR / "migrations"))
+            cfg.attributes["url"] = pg_url
+            command.upgrade(cfg, "head")
+
+            agent = AgentDriver(os.environ["HUB_E2E_AGENT_BIN"])
+            signed = agent.call(cmd="sign", out=str(tmp / "module"), id=MODULE_ID, version="1.0.0")
+            tls_port, http_port = free_port(), free_port()
+            hub_env = {
+                **os.environ,
+                "PYTHONPATH": str(HUB_DIR),
+                "HUB_DATABASE_DSN": pg_url,
+                "BASE_URL": f"https://127.0.0.1:{tls_port}",
+                "OIDC_ISSUER_URL": issuer.issuer,
+                "OIDC_AUDIENCE": "hub-api-admin",
+                "HUB_AGENT_JWT_SECRET": secrets.token_urlsafe(48),
+                "HUB_S3_BUCKET": BUCKET,
+                "HUB_S3_ENDPOINT": s3_endpoint,
+                "HUB_S3_REGION": "us-east-1",
+                "AWS_ACCESS_KEY_ID": access,
+                "AWS_SECRET_ACCESS_KEY": secret,
+                "AWS_CA_BUNDLE": str(pki.bundle),
+                "SSL_CERT_FILE": str(pki.bundle),
+                "HUB_TRUSTED_PUBKEYS": pubkey_line(Path(signed["pubkey"])),
+                "HUB_SPIFFE_TRUST_DOMAIN": "penguintech.io",
+                "HUB_RATE_LIMIT_PER_MIN": "600",
+                "HUB_E2E_TLS_BIND": f"127.0.0.1:{tls_port}",
+                "HUB_E2E_HTTP_BIND": f"127.0.0.1:{http_port}",
+                "HUB_E2E_CERT": str(pki.cert_pem),
+                "HUB_E2E_KEY": str(pki.key_pem),
+                "OTEL_SERVICE_NAME": "hub-api-e2e",
+                "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
+                "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{sink.port}",
+                "OTEL_BLRP_SCHEDULE_DELAY": "500",
+                "OTEL_BSP_SCHEDULE_DELAY": "500",
+            }
+            pdcli_env = {**os.environ, "PDCLI_HUB_URL": f"http://127.0.0.1:{http_port}"}
+            e = Env(
+                tmp,
+                pki,
+                issuer,
+                sink,
+                pg_url,
+                s3,
+                s3_endpoint,
+                s3_host,
+                hub_env,
+                tls_port,
+                http_port,
+                agent,
+                os.environ["HUB_E2E_PDCLI_BIN"],
+                pdcli_env,
+            )
+            e.ids.update(signed)
+            e.ids["tenant_a"] = str(uuid.uuid4())
+            e.ids["tenant_b"] = str(uuid.uuid4())
+            e.start_hub()
+            try:
+                yield e
+            finally:
+                if e.hub is not None:
+                    e.kill_hub()
+                agent.close()
+                issuer.stop()
+                sink.stop()
+                SUMMARY.write_text(
+                    json.dumps(
+                        {
+                            "checks_passed": CHECKS.passed,
+                            "checks_failed": CHECKS.failed,
+                            "otel": {
+                                "log_records": sink.log_records,
+                                "metric_points": sink.metric_points,
+                                "histogram_points": sink.histogram_points,
+                                "spans": sink.spans,
+                                "export_requests": sink.requests,
+                                "decode_errors": sink.errors,
+                            },
+                        }
+                    )
+                )
+                shutil.rmtree(tmp, ignore_errors=True)
 
 
 def _load(report: dict[str, Any]) -> list[dict[str, Any]]:
