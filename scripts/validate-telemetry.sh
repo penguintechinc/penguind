@@ -201,10 +201,11 @@ fi
 LICENSE_KEY_VALUE=""
 if [ "$MODE" = "on" ]; then
     LICENSE_KEY_VALUE="telemetry-gate-test-key"
+    LICENSE_KEY_HASH="$(printf '%s' "$LICENSE_KEY_VALUE" | sha256sum | awk '{print $1}')"
     LICENSE_DIR="$STATE_DIR/license"
     mkdir -p "$LICENSE_DIR"
     cat > "$LICENSE_DIR/license-cache.json" <<EOF
-{"tier":"enterprise","features":{"penguind.otel-telemetry":true},"fetched_at":$(date +%s)}
+{"tier":"enterprise","features":{"penguind.otel-telemetry":true},"fetched_at":$(date +%s),"key_hash":"$LICENSE_KEY_HASH"}
 EOF
     chmod 600 "$LICENSE_DIR/license-cache.json"
 fi

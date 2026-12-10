@@ -10,7 +10,14 @@ publish = false
 [lints]
 workspace = true
 
+[lib]
+# rlib for the native daemon/registry; cdylib is the wasm guest artifact
+# (`--features wasm --target wasm32-unknown-unknown`).
+crate-type = ["rlib", "cdylib"]
+
 [features]
+# Compiles the wasm guest entry point (`run`); meaningful on wasm32 only.
+wasm = []
 # Exposes the otherwise-private `wireguard` module as `pub` so the M6 gate
 # (`tests/wg_tunnel.rs`) can drive the real `KernelBackend` directly. Off by
 # default: production code, and every consumer of this crate, only ever sees
@@ -20,14 +27,22 @@ workspace = true
 integration-test = []
 
 [dependencies]
-async-trait.workspace = true
+# Target-neutral: everything `core` (the wasm-capable half) needs.
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
+# Guest ABI: `ToolCaller`, `AbiError`, and (wasm32) `export_run!`. Dependency-free.
+penguin-wasm-guest = { path = "../penguin-wasm-guest" }
+
+# Native-only: the daemon-hosted `Module`, HTTP client, WireGuard backends and
+# tokio. None of it builds for wasm32.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+async-trait.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 bytes.workspace = true
 libc.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 # YAML parsing of the module's own on-disk config — same crate
 # penguin-daemon's ConfigStore and penguin-module-squawk both use, so every
 # engine agrees on the YAML -> JSON bridge.
@@ -77,6 +92,16 @@ tempfile = "3"
 # actually validates a module's config against this schema in production) —
 # same rationale as `penguin-module-squawk`'s identical dev-dependency.
 jsonschema.workspace = true
+# `tests/ipc_roundtrip.rs` drives the real daemon stack over a real unix
+# control socket: service + supervisor + host factory + secrets + IPC.
+penguin-daemon.workspace = true
+penguin-ipc.workspace = true
+penguin-proto.workspace = true
+penguin-telemetry.workspace = true
+penguin-secrets.workspace = true
+tonic.workspace = true
+tokio-stream.workspace = true
+nix.workspace = true
 
 # `required-features` makes these targets invisible to every plain `cargo
 # build`/`cargo test`/`cargo clippy --all-targets` in the workspace (unit

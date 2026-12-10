@@ -534,6 +534,17 @@ async fn cmd_dispatch(
         return ExitCode::FAILURE;
     };
 
+    // Secret sources (`--stream-key-env`/`--stream-key-stdin`) are resolved
+    // here, client-side; the daemon only ever sees the resolved value.
+    if let Err(message) = penguin_cli_core::dispatch::resolve_secret_flags(
+        &mut request,
+        |var| std::env::var(var).ok(),
+        read_piped_stdin,
+    ) {
+        eprintln!("penguin: {message}");
+        return ExitCode::FAILURE;
+    }
+
     // A leaf command whose `CommandSpec` takes no literal positional
     // (`max_args: 0` — clap already rejected any stray shell token, see
     // `penguin_cli_core::tree::args_positional`) still gets a chance at a

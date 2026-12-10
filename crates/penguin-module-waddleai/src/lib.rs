@@ -39,19 +39,41 @@
 //! starts writing an allow/deny rule beyond an exact-match cache lookup
 //! against the server's own last-synced denylist, that decision belongs
 //! server-side instead — see [`module::WaddleAiModule::evaluate_hook_event`].
+//!
+//! # Build targets
+//!
+//! [`core`] is target-neutral and also builds for `wasm32-unknown-unknown`;
+//! everything else is native-only. The wasm guest entry (`wasm.rs`) exists
+//! only with `--features wasm` on wasm32.
 
+pub mod core;
+
+#[cfg(not(target_arch = "wasm32"))]
 mod cache;
+#[cfg(not(target_arch = "wasm32"))]
 mod client;
+#[cfg(not(target_arch = "wasm32"))]
 mod commands;
+#[cfg(not(target_arch = "wasm32"))]
 mod config;
+#[cfg(not(target_arch = "wasm32"))]
 mod error;
+#[cfg(not(target_arch = "wasm32"))]
 mod fsutil;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod hooks;
+#[cfg(not(target_arch = "wasm32"))]
 mod mask;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod metrics;
+#[cfg(not(target_arch = "wasm32"))]
 mod module;
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod testutil;
+#[cfg(not(target_arch = "wasm32"))]
 mod tls;
+#[cfg(all(feature = "wasm", target_arch = "wasm32"))]
+mod wasm;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub use module::{DecisionSource, HookOutcome, WaddleAiModule, factory};

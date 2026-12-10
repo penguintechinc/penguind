@@ -83,7 +83,7 @@ COVER_IGNORE_INT := $(COVER_EXCLUDE_ALWAYS)
 
 .PHONY: help setup build test test-unit test-integration test-integration-cover \
         lint format test-security smoke-test test-telemetry clean proto \
-        pre-commit parity docker-image docker-volumes tools install-hooks verify-hooks
+        pre-commit parity wasm-modules docker-image docker-volumes tools install-hooks verify-hooks
 
 help: ## Show available targets
 	@grep -hE '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) \
@@ -123,6 +123,9 @@ test-integration-cover: tools ## Combined unit+integration coverage (information
 lint: ## Formatting + clippy (warnings are errors)
 	$(CARGO) fmt --all --check
 	$(CARGO) clippy --workspace --all-targets --locked -- -D warnings
+
+check-stable-toolchain: ## Fail if any workflow/toolchain/Dockerfile or rustc is a nightly toolchain
+	./scripts/ci/check-stable-toolchain.sh
 
 format: ## Apply rustfmt
 	$(CARGO) fmt --all
@@ -177,6 +180,25 @@ pre-commit: lint test test-security ## Everything that must pass before a commit
 
 clean: ## Remove build artifacts
 	$(CARGO) clean
+
+WASM_MODULES := squawk tobogganing waddleai waddlebot gazer
+WASM_TARGET := wasm32-unknown-unknown
+
+wasm-modules: SHELL := /bin/bash
+wasm-modules: ## Build all five product-module wasm guests; fails unless exactly 5 artifacts exist
+	@set -euo pipefail; \
+	rustup target add $(WASM_TARGET); \
+	for m in $(WASM_MODULES); do \
+	  $(CARGO) build -p penguin-module-$$m --target $(WASM_TARGET) --features wasm --release --locked; \
+	done; \
+	dir="$${CARGO_TARGET_DIR:-target}/$(WASM_TARGET)/release"; \
+	for m in $(WASM_MODULES); do \
+	  test -s "$$dir/penguin_module_$$m.wasm" || { echo "missing wasm artifact for $$m" >&2; exit 1; }; \
+	done; \
+	n=$$(find "$$dir" -maxdepth 1 -name 'penguin_module_*.wasm' -size +0 | wc -l); \
+	find "$$dir" -maxdepth 1 -name 'penguin_module_*.wasm' -size +0 | sort; \
+	echo "wasm artifacts present: $$n"; \
+	test "$$n" -eq 5
 
 # libprotobuf-dev is required alongside protobuf-compiler: it supplies the
 # well-known types (google/protobuf/empty.proto) that the vendored go-plugin

@@ -26,7 +26,7 @@ use penguin_sdk::{CommandResult, CommandSpec, FlagSpec, FlagType, ModuleError};
 use squawk_client::doh::DnsResponse;
 use squawk_client::forwarder::Forwarder;
 
-use crate::mask::mask_secret;
+use crate::core;
 use crate::module::SquawkModule;
 
 /// Upper bound on a `query` command's DoH round trip. Matches Go's
@@ -191,10 +191,13 @@ async fn handle_query(
     flags: &HashMap<String, String>,
     args: &[String],
 ) -> Result<CommandResult, ModuleError> {
-    let Some(domain) = args.first() else {
-        return Ok(usage_result("Usage: squawk query <domain> [--type TYPE]"));
+    let (domain, record_type) = match core::parse_query(args, flags) {
+        Ok(core::QueryRequest {
+            domain,
+            record_type,
+        }) => (domain, record_type),
+        Err(usage) => return Ok(usage_result(usage)),
     };
-    let record_type = flags.get("type").map(String::as_str).unwrap_or("A");
 
     let cancel = CancellationToken::new();
     module.metrics().queries_total.inc();
@@ -206,10 +209,7 @@ async fn handle_query(
         Err(_elapsed) => return Ok(usage_result("Query failed: timed out")),
     };
 
-    let output = format!(
-        "{domain} {record_type}: {} answer(s)",
-        response.answer.len()
-    );
+    let output = core::query_summary(domain, record_type, response.answer.len());
     let json = serde_json::to_vec(&QueryOutput {
         domain,
         record_type,
@@ -309,12 +309,11 @@ async fn forward_stop(module: &SquawkModule) -> CommandResult {
 /// `license.user_token`) is masked before it can ever reach the terminal,
 /// a log, or a support ticket screenshot.
 fn handle_config(module: &SquawkModule) -> Result<CommandResult, ModuleError> {
-    let mut redacted = module.config().clone();
-    redacted.doh.auth_token = mask_secret(&redacted.doh.auth_token);
-    redacted.license.license_key = mask_secret(&redacted.license.license_key);
-    redacted.license.user_token = mask_secret(&redacted.license.user_token);
-
-    let json = serde_json::to_vec_pretty(&redacted)
+    let raw = serde_json::to_value(module.config())
+        .map_err(|err| ModuleError::new(format!("render config: {err}")))?;
+    let view = core::ConfigView::from_value(&raw)
+        .map_err(|err| ModuleError::new(format!("render config: {err}")))?;
+    let json = serde_json::to_vec_pretty(&view)
         .map_err(|err| ModuleError::new(format!("render config: {err}")))?;
     let output = String::from_utf8_lossy(&json).into_owned();
     Ok(CommandResult {

@@ -14,7 +14,7 @@ permissions:
 jobs:
   rust:
     runs-on: ubuntu-latest
-    container: rust:1.97-bookworm
+    container: rust:1.97-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: protoc
@@ -27,7 +27,12 @@ jobs:
         # it and rust:1.97-bookworm doesn't ship it either.
         run: apt-get update && apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev jq
       - name: components
-        run: rustup component add rustfmt clippy
+        run: |
+          rustup component add rustfmt clippy
+          rustup target add wasm32-unknown-unknown
+      - name: toolchain guard
+        # deny.toml ignores RUSTSEC-2026-0620, which is safe only on a stable rustc.
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE" && make check-stable-toolchain
       - name: fmt
         run: cargo fmt --all --check
       - name: clippy
@@ -61,12 +66,12 @@ jobs:
 
   supply-chain:
     runs-on: ubuntu-latest
-    container: rust:1.97-bookworm
+    container: rust:1.97-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: cargo-deny (licenses, bans, sources, advisories)
         run: |
-          cargo install cargo-deny --locked
+          cargo install cargo-deny --version 0.20.2 --locked
           cargo deny check
       - name: cargo-audit (RustSec advisories)
         run: |
