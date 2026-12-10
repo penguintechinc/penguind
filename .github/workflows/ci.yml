@@ -20,6 +20,10 @@ jobs:
   rust:
     runs-on: ${{ ((github.event_name == 'pull_request' && (github.base_ref == 'main' || github.event.pull_request.head.repo.full_name != github.repository)) || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))) || github.event_name == 'release') && 'ubuntu-latest' || fromJSON('{"group":"dal2alpha","labels":["dal2-alpha-ci"]}') }}
     container: rust:1.97-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97
+    env:
+      # Bound parallel rustc invocations (including nested wasm32 release builds
+      # inside penguin-wasm-host tests) so peak RSS stays within dal2-alpha-ci pod limits.
+      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # protoc: pinned sha-verified release zip (no apt/sudo; rootless-safe).
@@ -40,7 +44,9 @@ jobs:
       - name: build
         run: cargo build --workspace --locked
       - name: test
-        run: cargo test --workspace --locked
+        # Bound concurrent test threads so parallel WasmRuntime Cranelift JIT
+        # compilations do not OOMKill dal2-alpha-ci runner pods.
+        run: cargo test --workspace --locked -- --test-threads=2
       - name: smoke-test
         # Reuses this job's build (smoke-test depends on `build`); a separate
         # job would rebuild the whole workspace from scratch for no benefit.
