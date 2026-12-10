@@ -39,9 +39,11 @@ HUB_DIR = ROOT / "services" / "hub-api"
 PG_IMAGE = (
     "postgres:17.6-alpine@sha256:ef257d85f76e48da1c64832459b59fcaba1a4dac97bf5d7450c77753542eee94"
 )
+# Pinned on Docker Hub (bitnamilegacy/minio) because dal2-alpha-ci runner egress
+# allows docker.io but blocks cgr.dev DNS lookups.
 MINIO_IMAGE = (
-    "cgr.dev/chainguard/minio"
-    "@sha256:fb893e36fc369d41e92f678b17ec27378fa5bf0576aeef7ac15460c13629ab5a"
+    "bitnamilegacy/minio:2025.7.23-debian-12-r5"
+    "@sha256:6dabb4a2088c9a79908de3bc05f4586c23ad2182c8908e7e3acbf61c1467fb20"
 )
 BUCKET = "hub-modules"
 MODULE_ID = "e2e-demo"
@@ -205,7 +207,8 @@ def env() -> Iterator[Env]:
     access, secret = "e2e" + secrets.token_hex(6), secrets.token_hex(20)
     minio = (
         DockerContainer(MINIO_IMAGE)
-        .with_command("server /data --certs-dir /certs")
+        .with_kwargs(entrypoint=["/opt/bitnami/minio/bin/minio"])
+        .with_command("server /tmp/data --certs-dir /certs")
         .with_env("MINIO_ROOT_USER", access)
         .with_env("MINIO_ROOT_PASSWORD", secret)
         # Built-in single-key KMS so the hub's mandatory SSE (AES256) works at rest.
