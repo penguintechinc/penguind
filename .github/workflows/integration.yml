@@ -36,9 +36,12 @@ jobs:
     runs-on: ${{ ((github.event_name == 'pull_request' && (github.base_ref == 'main' || github.event.pull_request.head.repo.full_name != github.repository)) || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))) || github.event_name == 'release') && 'ubuntu-latest' || fromJSON('{"group":"dal2alpha","labels":["dal2-alpha-ci"]}') }}
     container:
       image: rust:1.97-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97
-      # NET_ADMIN only: wg_tunnel needs it for netns/WireGuard; with
-      # PENGUIN_REQUIRE_NET_ADMIN=1 an unmet precondition fails, never skips.
-      options: --cap-add NET_ADMIN
+      # Least-privilege flags for M6 WireGuard + netns integration tests:
+      # NET_ADMIN creates WireGuard/veth links, SYS_ADMIN + apparmor=unconfined
+      # lets `ip netns add` mount /run/netns, and /dev/net/tun backs the
+      # userspace boringtun backend. With PENGUIN_REQUIRE_NET_ADMIN=1 an unmet
+      # precondition fails, never skips.
+      options: --cap-add NET_ADMIN --cap-add SYS_ADMIN --device /dev/net/tun --security-opt apparmor=unconfined
     env:
       PENGUIN_INTEGRATION: "1"
       PENGUIN_REQUIRE_NET_ADMIN: "1"
