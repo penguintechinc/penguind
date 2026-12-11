@@ -45,6 +45,13 @@ jobs:
     env:
       PENGUIN_INTEGRATION: "1"
       PENGUIN_REQUIRE_NET_ADMIN: "1"
+      # Disable DWARF debuginfo and incremental cache in CI: 700+ crates
+      # (incl. wasmtime/cranelift) plus workspace test binaries otherwise
+      # blow past dal2-alpha-ci pod ephemeral storage and trigger eviction.
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-protoc
@@ -71,7 +78,7 @@ jobs:
         # module; keep this feature flag on regardless, so on any runner
         # that DOES have the module loaded, the gate actually exercises a
         # real tunnel instead of silently never building it.
-        run: cargo test --workspace --locked --features penguin-module-tobogganing/integration-test -- --ignored
+        run: cargo test --workspace --locked --features penguin-module-tobogganing/integration-test -- --ignored --test-threads=2
 
       # Parity dim 7 (perf) + metrics values-under-load belong in this
       # privileged tier, not plain parity CI — the forwarder QPS / daemon RSS
