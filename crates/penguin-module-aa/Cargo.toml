@@ -1,0 +1,60 @@
+[package]
+name = "penguin-module-aa"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = []
+wasm = []
+
+[lints]
+workspace = true
+
+[dependencies]
+# Target-neutral dependencies shared between native and wasm32 targets.
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+penguin-sdk.workspace = true
+
+async-trait.workspace = true
+base64.workspace = true
+dirs.workspace = true
+futures-util.workspace = true
+hex = "0.4"
+jsonwebtoken.workspace = true
+prometheus.workspace = true
+prost.workspace = true
+rcgen.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde-norway.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+time = { version = "0.3", features = ["formatting"] }
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
+tokio-util.workspace = true
+tonic = { workspace = true, features = ["transport", "tls-aws-lc", "tls-webpki-roots"] }
+tonic-prost.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid = { version = "1", features = ["v4"] }
+webpki-roots.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.build-dependencies]
+tonic-prost-build.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+jsonschema.workspace = true
+tempfile = "3"
