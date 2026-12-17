@@ -20,6 +20,9 @@ yanked = "deny"
 #     by zbus 5.x (ksni, secret-service/keyring, penguin-module-squawk) with no safe upgrade yet.
 #   - RUSTSEC-2026-0543 (chrono) — unmaintained advisory with no drop-in upgrade; pulled
 #     transitively by workspace crates.
+#   - RUSTSEC-2026-0620 (curve25519-dalek 4.1.3) — AVX-512 backend bug requires nightly
+#     rustc (unreachable on pinned stable 1.97.0) and x25519-dalek x-only multiplication
+#     is explicitly unaffected.
 ignore = [
     "RUSTSEC-2024-0370",
     "RUSTSEC-2024-0384",
@@ -28,6 +31,7 @@ ignore = [
     "RUSTSEC-2026-0371",
     "RUSTSEC-2026-0372",
     "RUSTSEC-2026-0543",
+    "RUSTSEC-2026-0620",
 ]
 
 [licenses]

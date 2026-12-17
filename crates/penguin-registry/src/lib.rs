@@ -35,6 +35,7 @@ pub fn builtin_modules() -> BTreeMap<String, Factory> {
         penguin_module_waddles_gateway::factory,
     );
     registry.insert("waddleai".to_string(), penguin_module_waddleai::factory);
+    registry.insert("aa".to_string(), penguin_module_aa::factory);
     registry
 }
 
@@ -134,6 +135,25 @@ mod tests {
             "the module itself (shim install/status/telemetry) must load with no license \
              server reachable; the WaddleAI product entitlement is checked server-side when a \
              forwarded hook event is evaluated, not at module load time"
+        );
+    }
+
+    #[test]
+    fn aa_is_registered_as_a_builtin() {
+        let registry = builtin_modules();
+        assert!(registry.contains_key("aa"));
+    }
+
+    #[test]
+    fn aa_factory_reports_opt_in_feature_flag_before_init() {
+        let registry = builtin_modules();
+        let factory = registry.get("aa").expect("aa registered");
+        let info = factory().info();
+        assert_eq!(info.name, "aa");
+        assert_eq!(info.version, "1.0.0");
+        assert_eq!(
+            info.license_feature, "penguind.aa",
+            "aa is an opt-in module gated behind the PostHog flag penguind.aa (default OFF)"
         );
     }
 }
