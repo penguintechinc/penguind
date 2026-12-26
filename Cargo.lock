@@ -3296,6 +3296,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "penguin-ai-sandbox"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "dirs 6.0.0",
+ "jsonschema",
+ "penguin-sdk",
+ "prometheus",
+ "rand 0.9.5",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "webpki-roots",
+ "wiremock",
+ "zeroize",
+]
+
+[[package]]
 name = "penguin-cli-core"
 version = "0.2.0"
 dependencies = [
@@ -3573,6 +3599,7 @@ dependencies = [
  "rand 0.9.5",
  "rcgen",
  "rustls",
+ "serde",
  "thiserror 2.0.18",
  "tokio",
  "tokio-rustls",
