@@ -10,6 +10,7 @@
 //! registering its [`Factory`] (one line in the built-in registry) or shipping
 //! a signed external plugin binary.
 
+pub mod broker;
 pub mod command;
 pub mod convert;
 pub mod error;
@@ -19,6 +20,7 @@ pub mod module;
 pub mod plugin;
 pub mod status;
 
+pub use broker::{BrokerRequest, BrokerResponse, SystemBroker, SystemCapability};
 pub use command::{CommandResult, CommandSpec, FlagSpec, FlagType};
 pub use error::{MetricsError, ModuleError, SecretError};
 pub use host::{
