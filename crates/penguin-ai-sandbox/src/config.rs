@@ -1,0 +1,246 @@
+//! Configuration and JSON Schema for `penguin-ai-sandbox`.
+//!
+//! Configuration is validated by `penguind` against [`CONFIG_SCHEMA`] before
+//! being passed into [`penguin_sdk::Module::init`].
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::AiSandboxError;
+use crate::plugins::McpIsolationMode;
+use crate::policy::LocalPolicyInput;
+
+/// Default poll interval advertised before the first WaddleAI sync (seconds).
+pub const DEFAULT_POLL_INTERVAL_S: u64 = 300;
+/// Default offline staleness ceiling (7 days, in seconds).
+pub const DEFAULT_MAX_STALE_S: u64 = 604_800;
+/// Default bounded on-disk audit queue capacity (events).
+pub const DEFAULT_AUDIT_QUEUE_CAPACITY: usize = 10_000;
+
+/// Operating mode for the AI sandbox module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxMode {
+    /// Enrolled machines run in managed mode; unenrolled machines run in
+    /// unmanaged mode using local policy files.
+    #[default]
+    Auto,
+    /// Require WaddleAI enrollment; refuse sandboxes until enrolled.
+    Managed,
+    /// Local-only mode using local policy/overlay files; never contacts WaddleAI.
+    Unmanaged,
+}
+
+/// Module configuration parsed from YAML/JSON provided via `HostServices::config`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModuleConfig {
+    /// Operating mode (`auto`, `managed`, or `unmanaged`).
+    pub mode: SandboxMode,
+    /// Base URL of the WaddleAI management server (e.g. `https://ai.penguintech.io`).
+    pub server_url: Option<String>,
+    /// Optional path to a local policy file used in unmanaged mode.
+    pub local_policy_path: Option<String>,
+    /// Optional list of local overlay YAML/JSON file paths.
+    pub local_overlays: Vec<String>,
+    /// Fallback poll interval in seconds before WaddleAI supplies `poll_interval_s`.
+    pub poll_interval_s: u64,
+    /// Fallback staleness ceiling in seconds before WaddleAI supplies `max_stale_s`.
+    pub max_stale_s: u64,
+    /// Maximum number of queued audit events persisted on disk.
+    pub audit_queue_capacity: usize,
+    /// Optional Unix socket path for system <-> user component IPC.
+    pub user_socket_path: Option<String>,
+    /// Optional PEM-encoded CA certificate path for self-hosted/test WaddleAI TLS.
+    pub tls_ca_pem_path: Option<String>,
+    /// Directory where `runsc`, helper binaries, and `g<agent>` wrappers are
+    /// installed (defaults to `<data_dir>/bin`).
+    pub runtime_bin_dir: Option<String>,
+    /// Optional directory containing pre-staged `gvisor.tar.bz2` (still
+    /// SHA256-verified before extraction).
+    pub runtime_asset_dir: Option<String>,
+    /// Automatically install pinned `runsc` on `start()` if missing.
+    pub auto_install_runtime: bool,
+    /// Enable the cross-platform plugin marketplace and dynamic harnesses.
+    pub plugins_enabled: bool,
+    /// Optional hub-api allowlist of permitted plugin names (`None` = any).
+    pub allowed_plugins: Option<Vec<String>>,
+    /// Harnesses disabled by hub-api policy.
+    pub disabled_harnesses: Vec<String>,
+    /// Default OS-native isolation mode for host MCP servers (`host` or `os`).
+    pub mcp_isolation_mode: McpIsolationMode,
+    /// Live policy hot-reload interval in seconds.
+    pub hot_reload_interval_s: u64,
+    /// Inline sandbox policy pushed by `penguind`'s `hub-api` via
+    /// `HostServices::config()`.
+    pub policy: Option<LocalPolicyInput>,
+}
+
+impl Default for ModuleConfig {
+    fn default() -> Self {
+        Self {
+            mode: SandboxMode::Auto,
+            server_url: None,
+            local_policy_path: None,
+            local_overlays: Vec::new(),
+            poll_interval_s: DEFAULT_POLL_INTERVAL_S,
+            max_stale_s: DEFAULT_MAX_STALE_S,
+            audit_queue_capacity: DEFAULT_AUDIT_QUEUE_CAPACITY,
+            user_socket_path: None,
+            tls_ca_pem_path: None,
+            runtime_bin_dir: None,
+            runtime_asset_dir: None,
+            auto_install_runtime: true,
+            plugins_enabled: true,
+            allowed_plugins: None,
+            disabled_harnesses: Vec::new(),
+            mcp_isolation_mode: McpIsolationMode::Host,
+            hot_reload_interval_s: 5,
+            policy: None,
+        }
+    }
+}
+
+impl ModuleConfig {
+    /// Parses configuration bytes (empty bytes yield [`ModuleConfig::default`]).
+    pub fn from_bytes(raw: &[u8]) -> Result<Self, AiSandboxError> {
+        if raw.is_empty() {
+            return Ok(Self::default());
+        }
+        let cfg: Self = serde_norway::from_slice(raw)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validates numeric bounds on the parsed configuration.
+    pub fn validate(&self) -> Result<(), AiSandboxError> {
+        if self.poll_interval_s == 0 {
+            return Err(AiSandboxError::Config(
+                "poll_interval_s must be at least 1".to_string(),
+            ));
+        }
+        if self.max_stale_s == 0 {
+            return Err(AiSandboxError::Config(
+                "max_stale_s must be at least 1".to_string(),
+            ));
+        }
+        if self.audit_queue_capacity == 0 {
+            return Err(AiSandboxError::Config(
+                "audit_queue_capacity must be at least 1".to_string(),
+            ));
+        }
+        if self.hot_reload_interval_s == 0 {
+            return Err(AiSandboxError::Config(
+                "hot_reload_interval_s must be at least 1".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// JSON Schema (draft 2020-12) for [`ModuleConfig`].
+pub const CONFIG_SCHEMA: &[u8] = br#"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "mode": {
+      "type": "string",
+      "enum": ["auto", "managed", "unmanaged"],
+      "default": "auto"
+    },
+    "server_url": {
+      "type": ["string", "null"]
+    },
+    "local_policy_path": {
+      "type": ["string", "null"]
+    },
+    "local_overlays": {
+      "type": "array",
+      "items": { "type": "string" },
+      "default": []
+    },
+    "poll_interval_s": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 300
+    },
+    "max_stale_s": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 604800
+    },
+    "audit_queue_capacity": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 10000
+    },
+    "user_socket_path": {
+      "type": ["string", "null"]
+    },
+    "tls_ca_pem_path": {
+      "type": ["string", "null"]
+    },
+    "runtime_bin_dir": {
+      "type": ["string", "null"]
+    },
+    "runtime_asset_dir": {
+      "type": ["string", "null"]
+    },
+    "auto_install_runtime": {
+      "type": "boolean",
+      "default": true
+    },
+    "plugins_enabled": {
+      "type": "boolean",
+      "default": true
+    },
+    "allowed_plugins": {
+      "type": ["array", "null"],
+      "items": { "type": "string" }
+    },
+    "disabled_harnesses": {
+      "type": "array",
+      "items": { "type": "string" },
+      "default": []
+    },
+    "mcp_isolation_mode": {
+      "type": "string",
+      "enum": ["host", "os"],
+      "default": "host"
+    },
+    "hot_reload_interval_s": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 5
+    },
+    "policy": {
+      "type": ["object", "null"]
+    }
+  }
+}"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schema_compiles_and_accepts_default_config() {
+        let schema_val: serde_json::Value =
+            serde_json::from_slice(CONFIG_SCHEMA).expect("valid schema json");
+        let validator = jsonschema::validator_for(&schema_val).expect("schema compiles");
+        let default_val = serde_json::to_value(ModuleConfig::default()).expect("serialize default");
+        assert!(validator.is_valid(&default_val));
+    }
+
+    #[test]
+    fn empty_bytes_yield_default() {
+        let cfg = ModuleConfig::from_bytes(b"").expect("empty config");
+        assert_eq!(cfg, ModuleConfig::default());
+    }
+
+    #[test]
+    fn zero_poll_interval_is_rejected() {
+        let err = ModuleConfig::from_bytes(b"poll_interval_s: 0\n").unwrap_err();
+        assert!(err.to_string().contains("poll_interval_s"));
+    }
+}
