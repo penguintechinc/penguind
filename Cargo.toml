@@ -228,7 +228,7 @@ semver = "1"
 # ships. Go only implemented tar+gzip, silently breaking Windows updates.
 tar = "0.4"
 flate2 = "1"
-zip = { version = "=9.5.0", default-features = false, features = ["deflate"] }
+zip = { version = "=9.10.1", default-features = false, features = ["deflate"] }
 # The Windows SCM runtime: penguind.exe must implement a service entry point to
 # run under the SCM at all (WiX only registers it). cfg(windows)-only in the bin.
 windows-service = "0.8"
