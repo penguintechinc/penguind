@@ -101,6 +101,8 @@ impl RecordingLogger {
 /// consults this, but every [`HostServices`] implementation needs one.
 pub struct FakeLicenseChecker {
     pub feature_enabled: bool,
+    /// Value for `penguind.disable-*` kill-switch keys (default off).
+    pub kill_switch: std::sync::atomic::AtomicBool,
     pub tier: String,
 }
 
@@ -108,13 +110,17 @@ impl Default for FakeLicenseChecker {
     fn default() -> FakeLicenseChecker {
         FakeLicenseChecker {
             feature_enabled: true,
+            kill_switch: std::sync::atomic::AtomicBool::new(false),
             tier: "professional".to_string(),
         }
     }
 }
 
 impl LicenseChecker for FakeLicenseChecker {
-    fn feature_enabled(&self, _key: &str) -> bool {
+    fn feature_enabled(&self, key: &str) -> bool {
+        if key.starts_with("penguind.disable-") {
+            return self.kill_switch.load(std::sync::atomic::Ordering::SeqCst);
+        }
         self.feature_enabled
     }
 
@@ -188,6 +194,15 @@ impl FakeHost {
             data_dir,
             events: Arc::new(FakeEventSink::default()),
         }
+    }
+}
+
+impl FakeHost {
+    /// Flips this module's `penguind.disable-*` kill-switch on or off, live.
+    pub fn set_kill_switch(&self, on: bool) {
+        self.license
+            .kill_switch
+            .store(on, std::sync::atomic::Ordering::SeqCst);
     }
 }
 

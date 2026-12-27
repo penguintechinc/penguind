@@ -54,6 +54,25 @@ pub struct LicenseClientOptions {
     pub cache_dir: Option<PathBuf>,
 }
 
+/// The result of [`LicenseClient::verify`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifyOutcome {
+    /// The key is entitled; `cached` is true when the server was unreachable
+    /// and the last-known entitlements were served.
+    Valid {
+        /// The license tier.
+        tier: String,
+        /// Entitled feature names, sorted.
+        features: Vec<String>,
+        /// Served from the offline cache rather than a fresh server answer.
+        cached: bool,
+    },
+    /// The server rejected the key (or it is empty / grants no tier).
+    Rejected,
+    /// The server could not be reached and nothing is cached.
+    Unverifiable,
+}
+
 /// In-memory license state: the answer [`LicenseChecker`] reads, and the
 /// same data mirrored to disk. Held behind one [`Mutex`] so a reader can
 /// never observe a tier from one fetch paired with features from another.
@@ -114,7 +133,7 @@ impl LicenseClient {
 
         let mut state = State::empty();
         if let Some(dir) = &options.cache_dir {
-            load_into(dir, &mut state);
+            load_into(dir, &options.license_key, &mut state);
         }
 
         LicenseClient {
@@ -151,6 +170,80 @@ impl LicenseClient {
         };
 
         self.update_cache(info);
+    }
+
+    /// Verifies the configured key against the server and reports the outcome
+    /// to a caller that must distinguish "rejected" from "could not ask".
+    ///
+    /// A 401/403 or an empty tier is [`VerifyOutcome::Rejected`] and clears the
+    /// in-memory entitlements (a cached grant never outlives a server
+    /// rejection). Any other failure (unreachable, 5xx, bad body) serves the
+    /// last-known cache as `Valid { cached: true }`, or `Unverifiable` when
+    /// there is none. Never panics and never exposes the key.
+    pub async fn verify(&self) -> VerifyOutcome {
+        if self.license_key.is_empty() {
+            return VerifyOutcome::Rejected;
+        }
+        match self.fetch().await {
+            Ok(info) if info.tier.is_empty() => {
+                self.clear_state();
+                VerifyOutcome::Rejected
+            }
+            Ok(info) => {
+                self.update_cache(info);
+                self.snapshot(false).unwrap_or(VerifyOutcome::Unverifiable)
+            }
+            Err(FetchError::Status(401 | 403, _)) => {
+                self.clear_state();
+                VerifyOutcome::Rejected
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "license verify could not reach the server; using cache");
+                self.snapshot(true).unwrap_or(VerifyOutcome::Unverifiable)
+            }
+        }
+    }
+
+    /// Current cached entitlements as a `Valid` outcome, `None` when empty.
+    fn snapshot(&self, cached: bool) -> Option<VerifyOutcome> {
+        let state = self.lock_state();
+        if state.tier.is_empty() {
+            return None;
+        }
+        let mut features: Vec<String> = state
+            .features
+            .iter()
+            .filter(|(_, on)| **on)
+            .map(|(name, _)| name.clone())
+            .collect();
+        features.sort();
+        Some(VerifyOutcome::Valid {
+            tier: state.tier.clone(),
+            features,
+            cached,
+        })
+    }
+
+    /// Drops the entitlements in memory and overwrites the on-disk cache with
+    /// an empty grant, so a server rejection is never undone by a later
+    /// outage serving the old cache.
+    fn clear_state(&self) {
+        {
+            let mut state = self.lock_state();
+            state.tier.clear();
+            state.features.clear();
+        }
+        if let Some(dir) = &self.cache_dir {
+            let file = CacheFile {
+                tier: String::new(),
+                features: HashMap::new(),
+                fetched_at: cache::unix_seconds(SystemTime::now()),
+                key_hash: cache::key_hash(&self.license_key),
+            };
+            if let Err(err) = cache::persist(dir, &file) {
+                tracing::debug!(error = %err, "failed to clear license cache");
+            }
+        }
     }
 
     /// Starts a background task that calls [`refresh`](Self::refresh)
@@ -238,6 +331,7 @@ impl LicenseClient {
             tier: info.tier,
             features,
             fetched_at: cache::unix_seconds(fetched_at),
+            key_hash: cache::key_hash(&self.license_key),
         };
         if let Err(err) = cache::persist(dir, &file) {
             tracing::debug!(error = %err, "failed to persist license cache");
@@ -279,8 +373,8 @@ impl LicenseChecker for LicenseClient {
 /// Loads `cache_dir`'s on-disk cache into `state`, if present and valid. A
 /// missing or corrupt cache leaves `state` at its zero value — never an
 /// error, matching the Go client's `loadCache`.
-fn load_into(cache_dir: &std::path::Path, state: &mut State) {
-    let Some(file) = cache::load(cache_dir) else {
+fn load_into(cache_dir: &std::path::Path, key: &str, state: &mut State) {
+    let Some(file) = cache::load(cache_dir, key) else {
         return;
     };
     state.tier = file.tier;

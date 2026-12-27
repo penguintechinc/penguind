@@ -18,24 +18,42 @@
 //! [`wireguard::kernel`] is a real, working implementation over
 //! `defguard_wireguard_rs`'s Linux netlink backend. [`wireguard::userspace`]
 //! is honest about what it does and does not do — see its module doc.
+//!
+//! # Build targets
+//!
+//! [`core`] is target-neutral and also builds for `wasm32-unknown-unknown`;
+//! everything else is native-only. The wasm guest entry (`wasm.rs`) exists
+//! only with `--features wasm` on wasm32.
 
+pub mod core;
+
+#[cfg(not(target_arch = "wasm32"))]
 mod auth;
+#[cfg(not(target_arch = "wasm32"))]
 mod commands;
+#[cfg(not(target_arch = "wasm32"))]
 mod config;
+#[cfg(not(target_arch = "wasm32"))]
 mod http;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod metrics;
+#[cfg(not(target_arch = "wasm32"))]
 mod module;
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod testutil;
+#[cfg(not(target_arch = "wasm32"))]
 mod vpn;
+#[cfg(all(feature = "wasm", target_arch = "wasm32"))]
+mod wasm;
 // Private in the shipped module — `WireGuardBackend`/`KernelBackend` are an
 // internal implementation detail of `vpn::VpnManager`. Made `pub` only under
 // `integration-test` (a cfg, not a runtime check) so `tests/wg_tunnel.rs`
 // can reach `KernelBackend` directly to prove it against a real kernel
 // tunnel; see that feature's doc in `Cargo.toml`.
-#[cfg(not(feature = "integration-test"))]
+#[cfg(all(not(feature = "integration-test"), not(target_arch = "wasm32")))]
 mod wireguard;
-#[cfg(feature = "integration-test")]
+#[cfg(all(feature = "integration-test", not(target_arch = "wasm32")))]
 pub mod wireguard;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub use module::{TobogganingModule, factory};

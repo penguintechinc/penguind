@@ -18,6 +18,7 @@ pub mod host;
 pub mod module;
 pub mod plugin;
 pub mod status;
+pub mod tools;
 
 pub use broker::{BrokerRequest, BrokerResponse, SystemBroker, SystemCapability};
 pub use command::{CommandResult, CommandSpec, FlagSpec, FlagType};

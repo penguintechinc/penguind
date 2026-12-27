@@ -7,17 +7,33 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[lib]
+# rlib for the native daemon/registry; cdylib is the wasm guest artifact
+# (`--features wasm --target wasm32-unknown-unknown`).
+crate-type = ["rlib", "cdylib"]
+
+[features]
+# Compiles the wasm guest entry point (`run`); meaningful on wasm32 only.
+wasm = []
+
 [lints]
 workspace = true
 
 [dependencies]
-async-trait.workspace = true
-thiserror.workspace = true
-tokio.workspace = true
-tokio-util.workspace = true
-tracing.workspace = true
+# Target-neutral: everything `core` (the wasm-capable half) needs.
 serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+# Guest ABI: `ToolCaller`, `AbiError`, and (wasm32) `export_run!`. Dependency-free.
+penguin-wasm-guest = { path = "../penguin-wasm-guest" }
+
+# Native-only: the daemon-hosted `Module` and everything that needs sockets,
+# clocks, tokio, or the (tonic/rustls-based) SDK. None of it builds for wasm32.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+async-trait.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
 # YAML parsing of the module's own on-disk config (the host hands `init`
 # already-schema-validated raw YAML bytes, not parsed JSON) — same crate
 # penguin-daemon's own ConfigStore uses, so both engines agree on the YAML
@@ -44,3 +60,13 @@ tempfile = "3"
 # runtime (the daemon's own `penguin-daemon::config::ConfigStore` is what
 # actually validates a module's config against this schema in production).
 jsonschema.workspace = true
+# `tests/ipc_roundtrip.rs` drives the real daemon stack over a real unix
+# control socket: service + supervisor + host factory + secrets + IPC.
+penguin-daemon.workspace = true
+penguin-ipc.workspace = true
+penguin-proto.workspace = true
+penguin-telemetry.workspace = true
+penguin-secrets.workspace = true
+tonic.workspace = true
+tokio-stream.workspace = true
+nix.workspace = true

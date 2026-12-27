@@ -1,0 +1,276 @@
+{
+  "version": "1.0.0",
+  "metadata": {
+    "description": "Universal Tool Registry for the penguin-sdk Wasm runtime.",
+    "capability_whitelist_policy": "Modules are restricted to tool IDs declared in their signed manifest.",
+    "network_whitelist_policy": "Outgoing traffic filtered against FQDN and CIDRs in the manifest."
+  },
+  "tools": [
+    {
+      "id": "invocation",
+      "builtin": true,
+      "description": "Built-in: returns this run's input bytes verbatim (host-served; needs no allowlist, license or egress).",
+      "parameters": { "type": "object" },
+      "return_type": "string"
+    },
+    {
+      "id": "doh_query",
+      "description": "Perform DNS over HTTPS queries.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string" },
+          "type": { "type": "string", "enum": ["A", "AAAA", "CNAME", "MX", "TXT", "SRV"] },
+          "query_type": { "type": "string", "description": "e.g., 'A', 'AAAA'" }
+        },
+        "required": ["name", "query_type"]
+      },
+      "return_type": "object"
+    },
+    {
+      "id": "dns_forward",
+      "description": "Forward DNS requests to a specific endpoint.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": { "type": "string" },
+          "endpoint": { "type": "string" }
+        },
+        "required": ["query", "endpoint"]
+      },
+      "return_type": "object"
+    },
+    {
+      "id": "http_request",
+      "description": "Credential-attaching HTTP request. The guest names a credential_ref its module declares; the host resolves the base URL and secret and attaches Authorization itself. The path is relative to the declared base URL.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "credential_ref": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "method": { "type": "string", "enum": ["GET", "POST", "PUT", "DELETE", "PATCH"] },
+          "path": { "type": "string", "minLength": 1, "maxLength": 2048 },
+          "query": {
+            "type": "object",
+            "additionalProperties": { "type": ["string", "number", "boolean"] }
+          },
+          "body": {}
+        },
+        "required": ["credential_ref", "method", "path"],
+        "additionalProperties": false
+      },
+      "return_type": "object"
+    },
+    {
+      "id": "wireguard_kernel_ctrl",
+      "description": "Interact with the WireGuard kernel module via netlink.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": { "type": "string", "description": "e.g., 'add_interface', 'set_interface'" },
+          "interface_name": { "type": "string" },
+          "private_key": { "type": "string" },
+          "public_key": { "type": "string" },
+          "allowed_ips": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["action", "interface_name"]
+      },
+      "return_type": "object"
+    },
+    {
+      "id": "wireguard_userspace_handshake",
+      "description": "Execute WireGuard userspace protocol handshakes.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "peer_public_key": { "type": "string" },
+          "endpoint": { "type": "string" },
+          "keepalive": { "type": "integer" }
+        },
+        "required": ["peer_public_key", "endpoint"]
+      },
+      "return_type": "object"
+    },
+    {
+      "id": "license_verify",
+      "description": "Verify the calling module's own license; the host reads the key from the module config and never returns it. Returns {valid, tier, features}.",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      },
+      "return_type": "object"
+    },
+    {
+      "id": "jwt_decode",
+      "description": "Decode and validate JWT claims.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "token": { "type": "string" }
+        },
+        "required": ["token"]
+      },
+      "return_type": "object"
+    },
+    {
+      "id": "config_read",
+      "description": "Read module configuration files.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": { "type": "string" }
+        },
+        "required": ["path"]
+      },
+      "return_type": "object"
+    },
+    {
+      "id": "metrics_publish",
+      "description": "Publish telemetry to Prometheus/Registry.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "metric_name": { "type": "string" },
+          "value": { "type": "number" },
+          "labels": { "type": "object" }
+        },
+        "required": ["metric_name", "value"]
+      },
+      "return_type": "void"
+    },
+    {
+      "id": "logger",
+      "description": "Access the system logging facility.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "level": { "type": "string", "enum": ["DEBUG", "INFO", "WARN", "ERROR"] },
+          "message": { "type": "string" },
+          "context": { "type": "object" }
+        },
+        "required": ["level", "message"]
+      },
+      "return_type": "void"
+    },
+    {
+      "id": "temp_dir",
+      "description": "Create or access a temporary storage directory.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": { "type": "string", "description": "Optional custom path" }
+        }
+      },
+      "return_type": "string"
+    }
+  ],
+  "modules": {
+    "squawk": {
+      "description": "Per-module command registry. `wasm: true` commands run in the wasm guest through the listed host tools; `wasm: false` are native-only and fail loudly (Unsupported) on wasm.",
+      "commands": [
+        { "id": "query", "name": "query", "wasm": true, "host_tools": ["doh_query"] },
+        { "id": "forward.status", "name": "status", "wasm": false, "host_tools": [] },
+        { "id": "forward.start", "name": "start", "wasm": false, "host_tools": [] },
+        { "id": "forward.stop", "name": "stop", "wasm": false, "host_tools": [] },
+        { "id": "config", "name": "config", "wasm": true, "host_tools": ["config_read"] },
+        { "id": "cache.stats", "name": "stats", "wasm": false, "host_tools": [] },
+        { "id": "cache.flush", "name": "flush", "wasm": false, "host_tools": [] },
+        { "id": "license", "name": "license", "wasm": true, "host_tools": ["config_read", "license_verify"] },
+        { "id": "time", "name": "time", "wasm": false, "host_tools": [] }
+      ]
+    },
+    "gazer": {
+      "description": "Every gazer command makes an authenticated Waddles hub call with a secret token the guest cannot hold; all are native-only and fail loudly (Unsupported) on wasm.",
+      "commands": [
+        { "id": "status", "name": "status", "wasm": false, "host_tools": [] },
+        { "id": "config.show", "name": "show", "wasm": false, "host_tools": [] },
+        { "id": "config.create", "name": "create", "wasm": false, "host_tools": [] },
+        { "id": "config.update", "name": "update", "wasm": false, "host_tools": [] },
+        { "id": "config.delete", "name": "delete", "wasm": false, "host_tools": [] },
+        { "id": "config.rotate-key", "name": "rotate-key", "wasm": false, "host_tools": [] },
+        { "id": "destination.list", "name": "list", "wasm": false, "host_tools": [] },
+        { "id": "destination.add", "name": "add", "wasm": false, "host_tools": [] },
+        { "id": "destination.update", "name": "update", "wasm": false, "host_tools": [] },
+        { "id": "destination.remove", "name": "remove", "wasm": false, "host_tools": [] },
+        { "id": "destination.force-cut", "name": "force-cut", "wasm": false, "host_tools": [] },
+        { "id": "stream.status", "name": "status", "wasm": false, "host_tools": [] },
+        { "id": "stream.start", "name": "start", "wasm": false, "host_tools": [] },
+        { "id": "stream.stop", "name": "stop", "wasm": false, "host_tools": [] },
+        { "id": "stream.live", "name": "live", "wasm": false, "host_tools": [] },
+        { "id": "room.list", "name": "list", "wasm": false, "host_tools": [] },
+        { "id": "room.show", "name": "show", "wasm": false, "host_tools": [] },
+        { "id": "room.create", "name": "create", "wasm": false, "host_tools": [] },
+        { "id": "room.update", "name": "update", "wasm": false, "host_tools": [] },
+        { "id": "room.delete", "name": "delete", "wasm": false, "host_tools": [] },
+        { "id": "room.lock", "name": "lock", "wasm": false, "host_tools": [] },
+        { "id": "room.unlock", "name": "unlock", "wasm": false, "host_tools": [] },
+        { "id": "room.participants", "name": "participants", "wasm": false, "host_tools": [] },
+        { "id": "room.kick", "name": "kick", "wasm": false, "host_tools": [] },
+        { "id": "room.mute", "name": "mute", "wasm": false, "host_tools": [] },
+        { "id": "room.unmute", "name": "unmute", "wasm": false, "host_tools": [] },
+        { "id": "room.mute-all", "name": "mute-all", "wasm": false, "host_tools": [] },
+        { "id": "hand.list", "name": "list", "wasm": false, "host_tools": [] },
+        { "id": "hand.ack", "name": "ack", "wasm": false, "host_tools": [] },
+        { "id": "hand.lower", "name": "lower", "wasm": false, "host_tools": [] },
+        { "id": "hand.reset", "name": "reset", "wasm": false, "host_tools": [] },
+        { "id": "town-hall.show", "name": "show", "wasm": false, "host_tools": [] },
+        { "id": "town-hall.ensure", "name": "ensure", "wasm": false, "host_tools": [] }
+      ]
+    },
+    "waddlebot": {
+      "description": "Waddlebot commands call the hub with the Community Access Token held in the daemon secret store. `status` runs on wasm through the credential-attaching http_request host tool (the host attaches the token); every other command is native-only and fails loudly (Unsupported) on wasm.",
+      "commands": [
+        { "id": "status", "name": "status", "wasm": true, "host_tools": ["config_read", "http_request"] },
+        { "id": "community.list", "name": "list", "wasm": false, "host_tools": [] },
+        { "id": "community.use", "name": "use", "wasm": false, "host_tools": [] },
+        { "id": "music.settings", "name": "settings", "wasm": false, "host_tools": [] },
+        { "id": "music.provider.list", "name": "list", "wasm": false, "host_tools": [] },
+        { "id": "music.provider.disconnect", "name": "disconnect", "wasm": false, "host_tools": [] },
+        { "id": "music.station.list", "name": "list", "wasm": false, "host_tools": [] },
+        { "id": "music.station.add", "name": "add", "wasm": false, "host_tools": [] },
+        { "id": "music.station.remove", "name": "remove", "wasm": false, "host_tools": [] },
+        { "id": "browser-sources.list", "name": "list", "wasm": false, "host_tools": [] },
+        { "id": "browser-sources.regenerate", "name": "regenerate", "wasm": false, "host_tools": [] },
+        { "id": "token.list", "name": "list", "wasm": false, "host_tools": [] },
+        { "id": "token.scopes", "name": "scopes", "wasm": false, "host_tools": [] },
+        { "id": "token.create", "name": "create", "wasm": false, "host_tools": [] },
+        { "id": "token.revoke", "name": "revoke", "wasm": false, "host_tools": [] },
+        { "id": "token.rotate", "name": "rotate", "wasm": false, "host_tools": [] },
+        { "id": "announce.list", "name": "list", "wasm": false, "host_tools": [] },
+        { "id": "announce.show", "name": "show", "wasm": false, "host_tools": [] },
+        { "id": "announce.create", "name": "create", "wasm": false, "host_tools": [] },
+        { "id": "announce.publish", "name": "publish", "wasm": false, "host_tools": [] },
+        { "id": "workflow.list", "name": "list", "wasm": false, "host_tools": [] },
+        { "id": "workflow.show", "name": "show", "wasm": false, "host_tools": [] },
+        { "id": "workflow.create", "name": "create", "wasm": false, "host_tools": [] },
+        { "id": "workflow.update", "name": "update", "wasm": false, "host_tools": [] },
+        { "id": "workflow.delete", "name": "delete", "wasm": false, "host_tools": [] },
+        { "id": "loyalty.config", "name": "config", "wasm": false, "host_tools": [] },
+        { "id": "loyalty.adjust", "name": "adjust", "wasm": false, "host_tools": [] }
+      ]
+    },
+    "tobogganing": {
+      "description": "Tunnel state (token, interface) lives in the native daemon process, so connect/disconnect/rotate are native-only. `status` runs in the guest as a stateless, config-derived view.",
+      "commands": [
+        { "id": "connect", "name": "connect", "wasm": false, "host_tools": [] },
+        { "id": "disconnect", "name": "disconnect", "wasm": false, "host_tools": [] },
+        { "id": "status", "name": "status", "wasm": true, "host_tools": ["config_read"] },
+        { "id": "rotate", "name": "rotate", "wasm": false, "host_tools": [] }
+      ]
+    },
+    "waddleai": {
+      "description": "Per-module command registry. `wasm: true` commands run in the wasm guest through the listed host tools; `wasm: false` are native-only and fail loudly (Unsupported) on wasm. waddleai: only the config-derived `status` runs on wasm; key storage, hook-shim files, the denylist cache and hook evaluation need secrets/filesystem/clock with no host tool id.",
+      "commands": [
+        { "id": "status", "name": "status", "wasm": true, "host_tools": ["config_read"] },
+        { "id": "key.set", "name": "set", "wasm": false, "host_tools": [] },
+        { "id": "key.status", "name": "status", "wasm": false, "host_tools": [] },
+        { "id": "hooks.list", "name": "list", "wasm": false, "host_tools": [] },
+        { "id": "hooks.install", "name": "install", "wasm": false, "host_tools": [] },
+        { "id": "hooks.uninstall", "name": "uninstall", "wasm": false, "host_tools": [] },
+        { "id": "denylist.sync", "name": "sync", "wasm": false, "host_tools": [] },
+        { "id": "denylist.status", "name": "status", "wasm": false, "host_tools": [] },
+        { "id": "hook.pre-tool-use", "name": "pre-tool-use", "wasm": false, "host_tools": [] },
+        { "id": "hook.post-tool-use", "name": "post-tool-use", "wasm": false, "host_tools": [] }
+      ]
+    }
+  }
+}

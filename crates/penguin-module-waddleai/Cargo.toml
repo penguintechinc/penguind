@@ -10,28 +10,44 @@ publish = false
 [lints]
 workspace = true
 
+[lib]
+# rlib for the native daemon/registry; cdylib is the wasm guest artifact
+# (`--features wasm --target wasm32-unknown-unknown`).
+crate-type = ["rlib", "cdylib"]
+
+[features]
+# Compiles the wasm guest entry point (`run`); meaningful on wasm32 only.
+wasm = []
+
 [dependencies]
+# Target-neutral: everything `core` (the wasm-capable half) needs.
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+# Guest ABI: `ToolCaller`, `AbiError`, and (wasm32) `export_run!`. Dependency-free.
+penguin-wasm-guest = { path = "../penguin-wasm-guest" }
+
+# Native-only: the daemon-hosted `Module`, HTTP client, filesystem and clock
+# users. None of it builds for wasm32.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # The Module contract this crate implements (`Module`, `HostServices`,
 # `SecretStore`, ...).
 penguin-sdk.workspace = true
 
 async-trait.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
 # CancellationToken for the background denylist-sync task's shutdown on
 # `stop` — same pattern squawk's forwarder and waddlebot's bridge use.
 tokio-util.workspace = true
-tracing.workspace = true
 # Registers this module's collectors into the shared daemon registry via
 # `penguin_sdk::Metrics`.
 prometheus.workspace = true
 
-serde.workspace = true
 # YAML parsing of the module's own on-disk config — same crate
 # penguin-daemon's ConfigStore and every other built-in module use, so all
 # engines agree on the YAML -> JSON bridge.
 serde-norway.workspace = true
-serde_json.workspace = true
 
 # WaddleAI server HTTP client (health probe, denylist fetch, hook-event
 # forwarding). Default features off — see the workspace dependency's own
@@ -59,3 +75,13 @@ jsonschema.workspace = true
 # Rustls crypto provider initialization for the reqwest client built in
 # tests — same requirement as waddlebot-client's own tests.
 rustls.workspace = true
+# `tests/ipc_roundtrip.rs` drives the real daemon stack over a real unix
+# control socket: service + supervisor + host factory + secrets + IPC.
+penguin-daemon.workspace = true
+penguin-ipc.workspace = true
+penguin-proto.workspace = true
+penguin-telemetry.workspace = true
+penguin-secrets.workspace = true
+tonic.workspace = true
+tokio-stream.workspace = true
+nix.workspace = true
