@@ -56,7 +56,7 @@ tempfile = "3"
 # over a freshly-built, non-reproducible Go binary needs a crate that can
 # actually sign. Same author/wire format as `minisign-verify`; pinned exact
 # like every other risk-bearing (crypto) crate in this workspace.
-minisign = "=0.9.1"
+minisign = "=0.11.0"
 # SHA256 for the same test fixture's manifest — pinned to the exact version
 # `penguin-extplugin` itself already uses, for one cryptographically
 # verified digest implementation across the two crates.

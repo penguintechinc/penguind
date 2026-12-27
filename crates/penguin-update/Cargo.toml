@@ -39,7 +39,7 @@ semver.workspace = true
 # as `penguin-extplugin`'s own `verify.rs` (see that crate's doc comment for
 # why signing never happens in production code). Not a workspace dependency
 # (extplugin declares it the same direct way), so pinned here identically.
-minisign-verify = "=0.2.5"
+minisign-verify = "=0.3.2"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -55,4 +55,4 @@ tokio.workspace = true
 # same crate (see that crate's Cargo.toml comment) — `minisign-verify` above
 # is verify-only by design, so it cannot produce a signature for the
 # tamper-rejection tests. Same exact pin.
-minisign = "=0.9.1"
+minisign = "=0.11.0"

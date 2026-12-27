@@ -63,8 +63,8 @@ ksni = "0.3"
 # at a mismatched version or fight Cargo's unification; using
 # `tray_icon::menu::*` avoids the problem entirely.
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-tray-icon = "0.24"
-tao = "0.30"
+tray-icon = "0.26"
+tao = "0.37"
 
 [dev-dependencies]
 # Test-only scratch socket paths for `connection`'s own dial test — same

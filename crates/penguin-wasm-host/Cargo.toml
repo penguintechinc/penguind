@@ -27,7 +27,7 @@ jsonschema.workspace = true
 prometheus.workspace = true
 tracing.workspace = true
 sha2.workspace = true
-minisign-verify = "=0.2.5"
+minisign-verify = "=0.3.2"
 reqwest.workspace = true
 url.workspace = true
 # reqwest is built with `rustls-no-provider`: the aws-lc-rs provider must be

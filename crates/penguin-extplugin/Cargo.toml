@@ -21,7 +21,7 @@ sha2 = "=0.11.0"
 # Verify-only Minisign signature checking against pinned publisher keys.
 # Signing stays in CI (this crate never needs a private key). Risk-bearing,
 # pinned exact.
-minisign-verify = "=0.2.5"
+minisign-verify = "=0.3.2"
 
 [dev-dependencies]
 tempfile = "3"

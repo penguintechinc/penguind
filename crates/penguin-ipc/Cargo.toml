@@ -24,7 +24,7 @@ nix.workspace = true
 # The named-pipe listener builds a SECURITY_ATTRIBUTES from the SDDL string,
 # which is what go-winio does internally.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",

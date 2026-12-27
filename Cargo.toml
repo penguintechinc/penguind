@@ -70,10 +70,10 @@ penguin-wasm-host = { path = "crates/penguin-wasm-host" }
 
 # gRPC / protobuf. Wire-compatibility with the Go daemon and go-plugin is the
 # whole point of the rewrite, so these are pinned exactly.
-tonic = "=0.14.6"
-tonic-prost = "=0.14.6"
-prost = "=0.14.4"
-tonic-prost-build = "=0.14.6"
+tonic = "=0.14.11"
+tonic-prost = "=0.14.11"
+prost = "=0.14.6"
+tonic-prost-build = "=0.14.11"
 
 # Contract plumbing.
 async-trait = "0.1"
@@ -100,13 +100,13 @@ tokio-util = { version = "0.7", features = ["rt"] }
 # Zero-copy byte buffers for packet forwarding in the userspace WireGuard backend.
 bytes = "1.8"
 # gRPC health service the go-plugin host and the daemon both expose.
-tonic-health = "=0.14.6"
+tonic-health = "=0.14.11"
 # Restart-backoff jitter. The exact Go formula is ported by hand rather than
 # using a backoff crate, because those use different jitter maths.
-rand = "0.9"
+rand = "0.10"
 # Cross-platform single-instance file lock (flock on Unix, LockFileEx on
 # Windows) — one crate instead of two cfg-gated modules.
-fs4 = "0.13"
+fs4 = "1.1"
 
 # CLI parsing. penguind's service subcommands are a fixed set (derive reads
 # best); the `penguin` CLI builds its tree at runtime from the daemon's
@@ -143,11 +143,11 @@ base64 = "0.23"
 # SHA256 hashing for obs-websocket v5 auth handshake. Pure Rust, no C dependency.
 # Used only by penguin-module-waddlebot's obs-adapter for the initial auth challenge,
 # not in any per-packet hot path.
-sha2 = "0.10"
+sha2 = "0.11"
 # WebSocket client for obs-adapter's outbound integration. Default features OFF
 # to avoid pulling in rustls/ring (loopback-only connection, plaintext ws://,
 # so no TLS needed). "connect" feature enables connect_async for client connections.
-tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }
 # Async stream utilities for obs-adapter's WebSocket message loop (StreamExt trait).
 futures-util = "0.3"
 # URL parser for the obs-adapter's loopback-only guard. A substring match on the
@@ -169,7 +169,7 @@ hyper-util = { version = "0.1", default-features = false, features = [
 # Unix user/group resolution. getgrouplist(3) is NSS-aware, matching the Go
 # os/user (cgo) behaviour on LDAP/sssd hosts — a plain /etc/group parse would
 # silently diverge there.
-nix = { version = "0.30", features = ["user", "fs"] }
+nix = { version = "0.31", features = ["user", "fs"] }
 # Low-level Unix system calls (ioctl, open, etc.) for TUN device creation in
 # the userspace WireGuard backend.
 libc = "0.2"
@@ -179,7 +179,7 @@ libc = "0.2"
 # (`~/.claude/settings.json`, `~/.gemini/config/hooks.json`, VS Code's user
 # settings). Already used by `desktop/src-tauri` (excluded from this
 # workspace) for the same purpose.
-dirs = "6.0.0"
+dirs = "7.0.0"
 
 # OS keychain backends (Windows Credential Manager, macOS Keychain, Linux
 # Secret Service). Unlike Go's 99designs/keyring this crate has NO encrypted
@@ -213,7 +213,7 @@ webpki-roots = "1"
 # We drive the verbs through this but write our OWN hardened systemd unit
 # (include_str! of packaging/systemd/penguind.service), not the crate's
 # generated one — the Go build's two install paths diverged on exactly that.
-service-manager = "0.7"
+service-manager = "0.11"
 # Self-update: swap the running binary in place after minisign verification.
 # minisign-verify + reqwest are already in the graph (extplugin / license).
 self-replace = "1"
@@ -228,7 +228,7 @@ semver = "1"
 # ships. Go only implemented tar+gzip, silently breaking Windows updates.
 tar = "0.4"
 flate2 = "1"
-zip = { version = "=9.5.0", default-features = false, features = ["deflate"] }
+zip = { version = "=9.10.1", default-features = false, features = ["deflate"] }
 # The Windows SCM runtime: penguind.exe must implement a service entry point to
 # run under the SCM at all (WiX only registers it). cfg(windows)-only in the bin.
 windows-service = "0.8"
@@ -249,12 +249,12 @@ axum = { version = "0.8", default-features = false, features = [
 # Windows); boringtun is the userspace fallback for hosts without kernel
 # WireGuard. Go had both paths stubbed — its Configure was a no-op returning
 # nil — so these are being wired up for the first time, not ported.
-defguard_wireguard_rs = "0.10.0"
+defguard_wireguard_rs = "0.12.7"
 boringtun = "0.7.1"
 # Reading a JWT's expiry WITHOUT verifying its signature: the token is issued to
 # us and stored by us, so we are reading our own claim to schedule a refresh,
 # not authenticating anything.
-jsonwebtoken = { version = "10.4.0", features = ["aws_lc_rs"] }
+jsonwebtoken = { version = "12.0.0", features = ["aws_lc_rs"] }
 # URL encoding for OAuth state parameters and callback URLs.
 urlencoding = "2"
 
@@ -289,14 +289,14 @@ tracing-subscriber = { version = "0.3", features = ["fmt", "json", "env-filter"]
 # reqwest exporter paths on the same aws-lc-rs crypto provider + webpki-roots
 # trust store already used elsewhere in this workspace (penguin-licensing),
 # so `cargo tree -i ring` stays empty.
-opentelemetry = "=0.33.0"
-opentelemetry_sdk = { version = "=0.33.0", default-features = false, features = [
+opentelemetry = "=0.33.1"
+opentelemetry_sdk = { version = "=0.33.1", default-features = false, features = [
     "rt-tokio",
     "trace",
     "metrics",
     "logs",
 ] }
-opentelemetry-otlp = { version = "=0.33.0", default-features = false, features = [
+opentelemetry-otlp = { version = "=0.33.1", default-features = false, features = [
     "grpc-tonic",
     "http-proto",
     "reqwest-client",
@@ -314,7 +314,7 @@ tracing-opentelemetry = "=0.34.0"
 # sites) into OTel LogRecords, so the OTel logs pipeline needs no separate
 # logging call convention — the same events that already reach stdout/the
 # LogRing also reach OTLP when the pipeline is enabled.
-opentelemetry-appender-tracing = "=0.33.0"
+opentelemetry-appender-tracing = "=0.33.1"
 
 # Config store: YAML parse + JSON-Schema validation. serde-norway is the
 # maintained fork of the archived serde_yaml; jsonschema is pinned exactly
@@ -322,14 +322,14 @@ opentelemetry-appender-tracing = "=0.33.0"
 serde = { version = "1", features = ["derive"] }
 serde-norway = { package = "serde_norway", version = "0.9.42" }
 serde_json = "1"
-jsonschema = "=0.47.0"
+jsonschema = "=0.49.4"
 
 # WASM runtime for `penguin-wasm-host`. Exact pin to the latest STABLE release
 # (50.0.1, 2026-10-29); 51.0.0-rc.1 is a release candidate and is not used.
 # Minimal feature set (no component model/GC/profiling) keeps the lock diff small.
 # WAT text -> wasm for test fixtures only (dev-dependency).
-wat = "=1.263.0"
-wasmtime = { version = "=50.0.4", default-features = false, features = ["runtime", "cranelift", "async", "std"] }
+wat = "=1.264.0"
+wasmtime = { version = "=51.0.2", default-features = false, features = ["runtime", "cranelift", "async", "std"] }
 
 # Mock HTTP server for testing session proxy's forwarding + refresh flows.
 wiremock = "0.6"
