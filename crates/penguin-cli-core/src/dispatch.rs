@@ -75,6 +75,40 @@ pub fn resolve_dispatch(
     })
 }
 
+/// Resolves `--stream-key-env <VAR>` / `--stream-key-stdin` on the CLI side.
+/// The secret is moved into the dedicated `stream-key-value` flag so the daemon
+/// never reads its own environment or stdin on a request's behalf.
+pub fn resolve_secret_flags(
+    request: &mut pb::DispatchRequest,
+    env: impl Fn(&str) -> Option<String>,
+    stdin: impl FnOnce() -> Option<String>,
+) -> Result<(), String> {
+    let var = request
+        .flags
+        .remove("stream-key-env")
+        .filter(|v| !v.is_empty());
+    let use_stdin = request
+        .flags
+        .remove("stream-key-stdin")
+        .is_some_and(|v| v == "true");
+    request.flags.remove("stream-key-value");
+    let value = match (var, use_stdin) {
+        (None, false) => return Ok(()),
+        (Some(_), true) => {
+            return Err("specify only one of --stream-key-env or --stream-key-stdin".into());
+        }
+        (Some(var), false) => env(&var)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| format!("environment variable '{var}' is not set or is empty"))?,
+        (None, true) => stdin()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| "stdin stream key was empty or not piped".to_string())?,
+    };
+    request.flags.insert("stream-key-value".to_string(), value);
+    Ok(())
+}
+
 /// Substitutes piped stdin content for a command's positional argument when
 /// none was parsed from the shell invocation — the mechanism that lets a
 /// leaf command whose `CommandSpec` declares `max_args: 0` (so clap rejects
@@ -343,5 +377,42 @@ mod tests {
                 exit_code: 5
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod secret_flag_tests {
+    use super::*;
+
+    fn req(flags: &[(&str, &str)]) -> pb::DispatchRequest {
+        pb::DispatchRequest {
+            flags: flags
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn env_source_moves_value_into_dedicated_flag() {
+        let mut r = req(&[("stream-key-env", "K")]);
+        resolve_secret_flags(&mut r, |_| Some("sek".into()), || None).unwrap();
+        assert_eq!(
+            r.flags.get("stream-key-value").map(String::as_str),
+            Some("sek")
+        );
+        assert!(!r.flags.contains_key("stream-key-env"));
+    }
+
+    #[test]
+    fn stdin_source_is_trimmed_and_both_sources_rejected() {
+        let mut r = req(&[("stream-key-stdin", "true")]);
+        resolve_secret_flags(&mut r, |_| None, || Some("sek\n".into())).unwrap();
+        assert_eq!(r.flags["stream-key-value"], "sek");
+        let mut both = req(&[("stream-key-stdin", "true"), ("stream-key-env", "K")]);
+        assert!(resolve_secret_flags(&mut both, |_| None, || None).is_err());
+        let mut unset = req(&[("stream-key-env", "K")]);
+        assert!(resolve_secret_flags(&mut unset, |_| None, || None).is_err());
     }
 }

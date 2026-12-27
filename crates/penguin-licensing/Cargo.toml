@@ -26,6 +26,8 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
+# Binds the on-disk cache to the license key (hash only; no raw key on disk).
+sha2.workspace = true
 
 [dev-dependencies]
 # tempfile is already present in Cargo.lock (pulled in transitively by

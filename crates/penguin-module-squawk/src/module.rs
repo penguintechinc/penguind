@@ -28,6 +28,18 @@ use crate::config::{DEFAULT_CACHE_MAX_ENTRIES, ModuleConfig};
 use crate::metrics::SquawkMetrics;
 use crate::sysresolver::SysResolver;
 
+/// Opt-out kill-switch flag: when ON the squawk module refuses to init or
+/// dispatch. Unseen/OFF (incl. an unreachable flag service, which keeps the
+/// last-known cached value) leaves the module working.
+pub const DISABLE_FLAG: &str = "penguind.disable-squawk";
+
+/// Fail-loud refusal used when [`DISABLE_FLAG`] is on.
+fn disabled_error() -> ModuleError {
+    ModuleError::new(format!(
+        "squawk is disabled: kill-switch flag '{DISABLE_FLAG}' is on"
+    ))
+}
+
 /// The IP squawk points the host's system resolver at when `system_dns.manage`
 /// is enabled. Ported verbatim from the Go module, which hard-codes this
 /// same address in `Start` — out of scope for this milestone's listed
@@ -156,6 +168,13 @@ impl Module for SquawkModule {
     /// (if enabled) the forwarder, and registers all five metrics. Never
     /// begins background work — that is [`Module::start`]'s job.
     async fn init(&self, host: Arc<dyn HostServices>) -> Result<(), ModuleError> {
+        if host.license().feature_enabled(DISABLE_FLAG) {
+            host.logger().warn(
+                "squawk refused to initialise: kill-switch flag is on",
+                &[("flag", DISABLE_FLAG)],
+            );
+            return Err(disabled_error());
+        }
         let logger = host.logger();
 
         let resolver = SysResolver::new(host.data_dir());
@@ -422,6 +441,11 @@ impl Module for SquawkModule {
         flags: &HashMap<String, String>,
         args: &[String],
     ) -> Result<CommandResult, ModuleError> {
+        if let Some(host) = self.host.get()
+            && host.license().feature_enabled(DISABLE_FLAG)
+        {
+            return Err(disabled_error());
+        }
         commands::dispatch(self, path, flags, args).await
     }
 
@@ -740,5 +764,50 @@ mod tests {
     fn accessors_panic_before_init() {
         let module = SquawkModule::new();
         let _ = module.config();
+    }
+
+    fn kill_switch_host(dir: &tempfile::TempDir) -> Arc<FakeHost> {
+        let mut host = FakeHost::new(dir.path().to_path_buf());
+        host.config = Vec::new();
+        Arc::new(host)
+    }
+
+    #[tokio::test]
+    async fn kill_switch_unseen_module_inits_and_dispatches() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = kill_switch_host(&dir);
+        let module = SquawkModule::new();
+        module
+            .init(host)
+            .await
+            .expect("init works with flag unseen");
+        if let Err(err) = module.dispatch(&[], &HashMap::new(), &[]).await {
+            assert!(!err.to_string().contains(DISABLE_FLAG), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn kill_switch_on_refuses_init() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = kill_switch_host(&dir);
+        host.set_kill_switch(true);
+        let module = SquawkModule::new();
+        let err = module.init(host).await.unwrap_err();
+        assert!(err.to_string().contains(DISABLE_FLAG), "{err}");
+        assert!(err.to_string().contains("disabled"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn kill_switch_on_refuses_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = kill_switch_host(&dir);
+        let module = SquawkModule::new();
+        module.init(host.clone()).await.expect("init works");
+        host.set_kill_switch(true);
+        let err = module
+            .dispatch(&[], &HashMap::new(), &[])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(DISABLE_FLAG), "{err}");
     }
 }

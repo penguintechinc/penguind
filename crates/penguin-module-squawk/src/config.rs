@@ -250,6 +250,15 @@ pub const CONFIG_SCHEMA: &str = r#"{
 
 #[cfg(test)]
 mod tests {
+    /// Drift guard: the shared allowlist view covers exactly the native config
+    /// struct's fields (a new `ModuleConfig` field must be added to `core::ConfigView`).
+    #[test]
+    fn config_view_covers_every_module_config_field() {
+        let raw = serde_json::to_value(ModuleConfig::default()).expect("ser");
+        let view = crate::core::ConfigView::from_value(&raw).expect("view");
+        assert_eq!(serde_json::to_value(&view).expect("ser"), raw);
+    }
+
     use super::*;
 
     #[test]

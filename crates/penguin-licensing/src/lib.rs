@@ -27,4 +27,5 @@ mod client;
 
 pub use client::{
     DEFAULT_BASE_URL, DEFAULT_PRODUCT, LicenseClient, LicenseClientOptions, RefreshHandle,
+    VerifyOutcome,
 };

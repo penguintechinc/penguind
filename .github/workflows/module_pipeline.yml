@@ -1,0 +1,107 @@
+# WASM module pipeline: builds and tests the wasm tool-call host
+# (crates/penguin-wasm-host), builds each product module as a
+# wasm32-unknown-unknown guest (the host provides only penguin.* imports, no
+# WASI) and runs its host test, and checks RustSec advisories. Actions
+# pinned to commit SHAs; no github.event.* is interpolated into any run: step.
+name: module-pipeline
+
+on:
+  pull_request:
+    paths:
+      - "crates/penguin-wasm-host/**"
+      - "crates/penguin-wasm-guest/**"
+      - "crates/penguin-module-*/**"
+      - "crates/penguin-sdk/**"
+      - "modules/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "deny.toml"
+      - ".github/workflows/module_pipeline.yml"
+  push:
+    branches: [main, "release/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  wasm-host:
+    runs-on: ${{ fromJSON((github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || github.event_name == 'release' || github.base_ref == 'main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && '"ubuntu-24.04"' || '{"group":"dal2alpha","labels":["dal2-alpha-ci"]}') }}  # Runner Routing; fork PRs stay hosted
+    container: rust:1.97-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Install Rust (matches rust-toolchain.toml)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add wasm32-unknown-unknown
+          rustc --version
+
+      - name: protoc
+        # penguin-proto's build script needs protoc + well-known types (see ci.yml).
+        run: apt-get update && apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev
+
+      - name: Build penguin-wasm-host
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build -p penguin-wasm-host --locked
+
+      - name: Test penguin-wasm-host
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test -p penguin-wasm-host --locked
+
+      - name: cargo-deny advisories
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo install cargo-deny --version 0.20.2 --locked
+          cargo deny check advisories
+
+  wasm-modules:
+    runs-on: ${{ fromJSON((github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || github.event_name == 'release' || github.base_ref == 'main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && '"ubuntu-24.04"' || '{"group":"dal2alpha","labels":["dal2-alpha-ci"]}') }}  # Runner Routing; fork PRs stay hosted
+    container: rust:1.97-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [squawk, tobogganing, waddleai, waddlebot, gazer]
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Install Rust (matches rust-toolchain.toml)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add wasm32-unknown-unknown
+          rustc --version
+
+      - name: protoc
+        run: apt-get update && apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev
+
+      - name: Build wasm guest
+        env:
+          MODULE: ${{ matrix.module }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build -p "penguin-module-${MODULE}" --target wasm32-unknown-unknown --features wasm --release --locked
+
+      - name: Host test for module
+        env:
+          MODULE: ${{ matrix.module }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test -p penguin-wasm-host --test "module_${MODULE}" --locked
+
+      - name: Module crate tests
+        env:
+          MODULE: ${{ matrix.module }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test -p "penguin-module-${MODULE}" --locked

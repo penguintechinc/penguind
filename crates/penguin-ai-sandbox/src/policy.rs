@@ -1,0 +1,1121 @@
+//! Policy model, managed-mode merge/validation, SSRF IP guard, and endpoint/path
+//! evaluation for `penguin-ai-sandbox`.
+//!
+//! Implements the exact contract from WaddleAI's `ai-sandbox-machine-api.md`
+//! and `2026-12-24-ai-sandbox-design.md`.
+
+use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::error::AiSandboxError;
+
+/// Maximum length of a sandbox ID (`[a-z0-9][a-z0-9._-]{0,127}`).
+pub const MAX_SANDBOX_ID_LEN: usize = 128;
+/// Required length of a lowercase hex SHA-256 `applied_etag`.
+pub const ETAG_HEX_LEN: usize = 64;
+
+/// Effective sandbox policy returned by WaddleAI `/api/v1/ai-sandbox/agent/sync`
+/// or compiled from local files in unmanaged mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectivePolicy {
+    /// Policy schema version (always `1`).
+    pub version: u32,
+    /// Outbound network allow-list.
+    pub network: NetworkPolicy,
+    /// Filesystem mount/access policy.
+    pub filesystem: FilesystemPolicy,
+    /// Environment variable pass-through policy.
+    pub env: EnvPolicy,
+    /// Allowed credential names (never secret values).
+    pub credentials: Vec<String>,
+    /// Allowed MCP server names.
+    pub mcp_servers: Vec<String>,
+    /// Compute resource ceilings.
+    pub resources: ResourceLimits,
+    /// Mandatory gVisor hardening controls.
+    pub gvisor: GvisorControls,
+}
+
+impl Default for EffectivePolicy {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            network: NetworkPolicy::default(),
+            filesystem: FilesystemPolicy::default(),
+            env: EnvPolicy::default(),
+            credentials: Vec::new(),
+            mcp_servers: Vec::new(),
+            resources: ResourceLimits::default(),
+            gvisor: GvisorControls::default(),
+        }
+    }
+}
+
+/// Network egress policy.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct NetworkPolicy {
+    /// Ordered list of allowed outbound endpoints (`allow_private: false`
+    /// entries appear before `allow_private: true` entries).
+    pub endpoints: Vec<EndpointRule>,
+}
+
+/// One outbound network endpoint rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndpointRule {
+    /// Exact hostname or wildcard `*.domain`.
+    pub host: String,
+    /// Destination TCP port (`1..=65535`).
+    pub port: u16,
+    /// Allowed binary paths; empty means any binary.
+    #[serde(default)]
+    pub binaries: Vec<String>,
+    /// Whether this rule may resolve to a private/non-routable IP address.
+    #[serde(default)]
+    pub allow_private: bool,
+}
+
+/// Filesystem access rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilesystemPolicy {
+    /// Read-only paths.
+    #[serde(default)]
+    pub read_only: Vec<String>,
+    /// Read-write paths.
+    #[serde(default)]
+    pub read_write: Vec<String>,
+    /// Always-denied paths (takes precedence over `read_only` and `read_write`).
+    #[serde(default)]
+    pub deny: Vec<String>,
+    /// Always `true` in effective policy; protects `.git/hooks` read-only.
+    #[serde(default = "default_true")]
+    pub protect_git_hooks: bool,
+}
+
+impl Default for FilesystemPolicy {
+    fn default() -> Self {
+        Self {
+            read_only: Vec::new(),
+            read_write: Vec::new(),
+            deny: Vec::new(),
+            protect_git_hooks: true,
+        }
+    }
+}
+
+/// Environment variable pass-through policy.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct EnvPolicy {
+    /// Variable names forwarded into the sandbox.
+    #[serde(default)]
+    pub pass_through: Vec<String>,
+}
+
+/// Sandbox resource ceilings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceLimits {
+    /// CPU count ceiling.
+    pub cpus: u32,
+    /// Memory ceiling in MiB.
+    pub mem_mib: u64,
+    /// Maximum number of processes/PIDs.
+    pub pids_max: u32,
+    /// Maximum open file descriptors.
+    pub nofile: u64,
+}
+
+impl Default for ResourceLimits {
+    fn default() -> Self {
+        Self {
+            cpus: 4,
+            mem_mib: 4096,
+            pids_max: 1024,
+            nofile: 65536,
+        }
+    }
+}
+
+/// Mandatory gVisor safety switches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GvisorControls {
+    /// Enforce TLS ClientHello SNI matching the `CONNECT` host on port 443.
+    #[serde(default = "default_true")]
+    pub enforce_tls_sni: bool,
+    /// Enforce `/proc` binary attribution matching endpoint `binaries`.
+    #[serde(default = "default_true")]
+    pub enforce_binary_identity: bool,
+    /// Enable guest Landlock ABI v3 inside `runsc`.
+    #[serde(default = "default_true")]
+    pub guest_landlock: bool,
+}
+
+impl Default for GvisorControls {
+    fn default() -> Self {
+        Self {
+            enforce_tls_sni: true,
+            enforce_binary_identity: true,
+            guest_landlock: true,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Local policy or overlay document parsed from YAML/JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalPolicyInput {
+    /// Optional schema version (must be `1` if present).
+    pub version: Option<u32>,
+    /// Optional network section.
+    pub network: Option<LocalNetworkInput>,
+    /// Optional filesystem section.
+    pub filesystem: Option<LocalFilesystemInput>,
+    /// Optional env section.
+    pub env: Option<EnvPolicy>,
+    /// Optional credential names.
+    pub credentials: Option<Vec<String>>,
+    /// Optional MCP server names.
+    pub mcp_servers: Option<Vec<String>>,
+    /// Optional resource limits.
+    pub resources: Option<LocalResourceInput>,
+}
+
+/// Network section of a local policy/overlay.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalNetworkInput {
+    /// Optional endpoint list.
+    pub endpoints: Option<Vec<EndpointRule>>,
+}
+
+/// Filesystem section of a local policy/overlay.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalFilesystemInput {
+    /// Optional read-only paths.
+    pub read_only: Option<Vec<String>>,
+    /// Optional read-write paths.
+    pub read_write: Option<Vec<String>>,
+    /// Additional denied paths (unioned in managed mode).
+    pub deny: Option<Vec<String>>,
+}
+
+/// Resource ceilings in a local policy/overlay.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalResourceInput {
+    /// Optional CPU limit.
+    pub cpus: Option<u32>,
+    /// Optional memory limit in MiB.
+    pub mem_mib: Option<u64>,
+    /// Optional PIDs limit.
+    pub pids_max: Option<u32>,
+    /// Optional open-file limit.
+    pub nofile: Option<u64>,
+}
+
+/// Checks a raw YAML/JSON overlay string for constructs that managed mode
+/// rejects (`replace: true`, `null` deletions, `remove_*` keys, unknown keys).
+///
+/// Returns a list of human-readable violation messages (empty = valid).
+pub fn check_overlay_for_managed(raw: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let parsed: Value = match serde_norway::from_str(raw) {
+        Ok(v) => v,
+        Err(err) => {
+            violations.push(format!("invalid YAML/JSON syntax: {err}"));
+            return violations;
+        }
+    };
+
+    collect_overlay_violations(&parsed, "", &mut violations);
+
+    if violations.is_empty()
+        && let Err(err) = serde_json::from_value::<LocalPolicyInput>(parsed)
+    {
+        violations.push(format!("unsupported overlay field: {err}"));
+    }
+
+    violations
+}
+
+fn collect_overlay_violations(val: &Value, path: &str, out: &mut Vec<String>) {
+    if let Value::Object(map) = val {
+        for (k, v) in map {
+            let full = if path.is_empty() {
+                k.clone()
+            } else {
+                format!("{path}.{k}")
+            };
+            if k == "replace" && v == &Value::Bool(true) {
+                out.push(format!("{full}: replace=true is forbidden in managed mode"));
+            } else if k.starts_with("remove_") {
+                out.push(format!(
+                    "{full}: remove_* keys are forbidden in managed mode"
+                ));
+            } else if v.is_null() {
+                out.push(format!(
+                    "{full}: null deletion is forbidden in managed mode"
+                ));
+            } else {
+                collect_overlay_violations(v, &full, out);
+            }
+        }
+    } else if let Value::Array(arr) = val {
+        for (idx, item) in arr.iter().enumerate() {
+            let full = format!("{path}[{idx}]");
+            collect_overlay_violations(item, &full, out);
+        }
+    }
+}
+
+/// Parses and validates a local overlay for managed mode, then tightens
+/// `managed` using only restrictions present in the overlay.
+pub fn apply_managed_overlay(
+    managed: &EffectivePolicy,
+    raw_overlay: &str,
+) -> Result<EffectivePolicy, AiSandboxError> {
+    let violations = check_overlay_for_managed(raw_overlay);
+    if !violations.is_empty() {
+        return Err(AiSandboxError::Policy(violations.join("; ")));
+    }
+    let overlay: LocalPolicyInput = serde_norway::from_str(raw_overlay)?;
+    if let Some(ver) = overlay.version
+        && ver != 1
+    {
+        return Err(AiSandboxError::Policy(format!(
+            "unsupported policy version {ver}, expected 1"
+        )));
+    }
+
+    let mut out = managed.clone();
+
+    if let Some(net) = &overlay.network
+        && let Some(eps) = &net.endpoints
+    {
+        out.network.endpoints = intersect_endpoints(&out.network.endpoints, eps);
+    }
+
+    if let Some(fs) = &overlay.filesystem {
+        if let Some(ro) = &fs.read_only {
+            out.filesystem.read_only = intersect_strings(&out.filesystem.read_only, ro);
+        }
+        if let Some(rw) = &fs.read_write {
+            out.filesystem.read_write = intersect_strings(&out.filesystem.read_write, rw);
+        }
+        if let Some(deny) = &fs.deny {
+            let mut set: BTreeSet<String> = out.filesystem.deny.iter().cloned().collect();
+            for d in deny {
+                set.insert(d.clone());
+            }
+            out.filesystem.deny = set.into_iter().collect();
+        }
+    }
+
+    if let Some(env) = &overlay.env {
+        out.env.pass_through = intersect_strings(&out.env.pass_through, &env.pass_through);
+    }
+
+    if let Some(creds) = &overlay.credentials {
+        let allowed: BTreeSet<&str> = out.credentials.iter().map(String::as_str).collect();
+        for c in creds {
+            if !allowed.contains(c.as_str()) {
+                return Err(AiSandboxError::Policy(format!(
+                    "credential '{c}' is not permitted by managed policy"
+                )));
+            }
+        }
+        out.credentials = intersect_strings(&out.credentials, creds);
+    }
+
+    if let Some(mcps) = &overlay.mcp_servers {
+        let allowed: BTreeSet<&str> = out.mcp_servers.iter().map(String::as_str).collect();
+        for m in mcps {
+            if !allowed.contains(m.as_str()) {
+                return Err(AiSandboxError::Policy(format!(
+                    "mcp_server '{m}' is not permitted by managed policy"
+                )));
+            }
+        }
+        out.mcp_servers = intersect_strings(&out.mcp_servers, mcps);
+    }
+
+    if let Some(res) = &overlay.resources {
+        if let Some(c) = res.cpus {
+            out.resources.cpus = out.resources.cpus.min(c);
+        }
+        if let Some(m) = res.mem_mib {
+            out.resources.mem_mib = out.resources.mem_mib.min(m);
+        }
+        if let Some(p) = res.pids_max {
+            out.resources.pids_max = out.resources.pids_max.min(p);
+        }
+        if let Some(n) = res.nofile {
+            out.resources.nofile = out.resources.nofile.min(n);
+        }
+    }
+
+    Ok(out)
+}
+
+/// Compiles an [`EffectivePolicy`] from a local policy file in unmanaged mode.
+pub fn compile_unmanaged_policy(raw: &str) -> Result<EffectivePolicy, AiSandboxError> {
+    let input: LocalPolicyInput = serde_norway::from_str(raw)?;
+    if let Some(ver) = input.version
+        && ver != 1
+    {
+        return Err(AiSandboxError::Policy(format!(
+            "unsupported policy version {ver}, expected 1"
+        )));
+    }
+    let mut out = EffectivePolicy::default();
+    if let Some(net) = input.network
+        && let Some(mut eps) = net.endpoints
+    {
+        // Keep allow_private=false before allow_private=true per contract.
+        eps.sort_by_key(|e| e.allow_private);
+        out.network.endpoints = eps;
+    }
+    if let Some(fs) = input.filesystem {
+        if let Some(ro) = fs.read_only {
+            out.filesystem.read_only = ro;
+        }
+        if let Some(rw) = fs.read_write {
+            out.filesystem.read_write = rw;
+        }
+        if let Some(deny) = fs.deny {
+            out.filesystem.deny = deny;
+        }
+    }
+    if let Some(env) = input.env {
+        out.env = env;
+    }
+    if let Some(creds) = input.credentials {
+        out.credentials = creds;
+    }
+    if let Some(mcps) = input.mcp_servers {
+        out.mcp_servers = mcps;
+    }
+    if let Some(res) = input.resources {
+        if let Some(c) = res.cpus {
+            out.resources.cpus = c;
+        }
+        if let Some(m) = res.mem_mib {
+            out.resources.mem_mib = m;
+        }
+        if let Some(p) = res.pids_max {
+            out.resources.pids_max = p;
+        }
+        if let Some(n) = res.nofile {
+            out.resources.nofile = n;
+        }
+    }
+    Ok(out)
+}
+
+fn intersect_strings(a: &[String], b: &[String]) -> Vec<String> {
+    let b_set: BTreeSet<&str> = b.iter().map(String::as_str).collect();
+    let mut out: BTreeSet<String> = BTreeSet::new();
+    for item in a {
+        if b_set.contains(item.as_str()) {
+            out.insert(item.clone());
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn intersect_endpoints(a: &[EndpointRule], b: &[EndpointRule]) -> Vec<EndpointRule> {
+    let mut out = Vec::new();
+    for ea in a {
+        for eb in b {
+            if ea.host.eq_ignore_ascii_case(&eb.host) && ea.port == eb.port {
+                let binaries = match (ea.binaries.is_empty(), eb.binaries.is_empty()) {
+                    (true, true) => Vec::new(),
+                    (true, false) => eb.binaries.clone(),
+                    (false, true) => ea.binaries.clone(),
+                    (false, false) => {
+                        let inter = intersect_strings(&ea.binaries, &eb.binaries);
+                        if inter.is_empty() {
+                            continue;
+                        }
+                        inter
+                    }
+                };
+                out.push(EndpointRule {
+                    host: ea.host.clone(),
+                    port: ea.port,
+                    binaries,
+                    allow_private: ea.allow_private && eb.allow_private,
+                });
+            }
+        }
+    }
+    out.sort_by_key(|e| e.allow_private);
+    out
+}
+
+/// Outcome of an outbound egress check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EgressDecision {
+    /// Whether the connection is permitted.
+    pub allowed: bool,
+    /// Human-readable reason for audit logs.
+    pub reason: String,
+    /// Matched rule description (`host:port`), if any.
+    pub matched_rule: Option<String>,
+}
+
+/// Evaluates whether `(host, port, resolved_ip, binary_path)` is allowed by `policy`.
+///
+/// Enforces the exact rules from `ai-sandbox-machine-api.md`:
+/// - An entry matches when `host` matches, `port` is equal, and `binaries` is
+///   empty or contains `binary_path`.
+/// - A connection with no matching entry is refused.
+/// - A connection to a private/non-routable IP is allowed only if **every**
+///   matching entry has `allow_private: true`.
+pub fn check_egress(
+    policy: &EffectivePolicy,
+    host: &str,
+    port: u16,
+    resolved_ip: IpAddr,
+    binary_path: Option<&str>,
+) -> EgressDecision {
+    let mut matched: Vec<&EndpointRule> = Vec::new();
+    for rule in &policy.network.endpoints {
+        if rule.port != port {
+            continue;
+        }
+        if !host_matches(&rule.host, host) {
+            continue;
+        }
+        if !rule.binaries.is_empty() {
+            match binary_path {
+                Some(bin) if rule.binaries.iter().any(|b| b == bin) => {}
+                _ => continue,
+            }
+        }
+        matched.push(rule);
+    }
+
+    if matched.is_empty() {
+        return EgressDecision {
+            allowed: false,
+            reason: "no_matching_endpoint_rule".to_string(),
+            matched_rule: None,
+        };
+    }
+
+    let rule_label = format!("{}:{}", matched[0].host, matched[0].port);
+
+    if is_private_ip(resolved_ip) && !matched.iter().all(|r| r.allow_private) {
+        return EgressDecision {
+            allowed: false,
+            reason: "private_ip_blocked".to_string(),
+            matched_rule: Some(rule_label),
+        };
+    }
+
+    EgressDecision {
+        allowed: true,
+        reason: "allowed".to_string(),
+        matched_rule: Some(rule_label),
+    }
+}
+
+/// Matches an exact hostname or `*.domain` wildcard.
+///
+/// `*.example.com` matches `a.example.com` and `b.c.example.com`, but NOT
+/// `example.com` itself.
+pub fn host_matches(pattern: &str, host: &str) -> bool {
+    let pat = pattern.trim_end_matches('.').to_ascii_lowercase();
+    let target = host.trim_end_matches('.').to_ascii_lowercase();
+    if let Some(suffix) = pat.strip_prefix("*.") {
+        if target.len() <= suffix.len() + 1 {
+            return false;
+        }
+        target.ends_with(suffix) && target.as_bytes()[target.len() - suffix.len() - 1] == b'.'
+    } else {
+        pat == target
+    }
+}
+
+/// Returns `true` if `ip` is any private, loopback, link-local, documentation,
+/// multicast, reserved, or non-globally-routable address listed in
+/// `ai-sandbox-machine-api.md`.
+pub fn is_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_private_ipv4(v4),
+        IpAddr::V6(v6) => is_private_ipv6(v6),
+    }
+}
+
+fn is_private_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    let u = u32::from(ip);
+    // 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8
+    if o[0] == 0 || o[0] == 10 || o[0] == 127 {
+        return true;
+    }
+    // 100.64.0.0/10 (CGNAT)
+    if o[0] == 100 && (64..=127).contains(&o[1]) {
+        return true;
+    }
+    // 169.254.0.0/16 (link-local / cloud metadata)
+    if o[0] == 169 && o[1] == 254 {
+        return true;
+    }
+    // 172.16.0.0/12
+    if o[0] == 172 && (16..=31).contains(&o[1]) {
+        return true;
+    }
+    // 192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24, 192.168.0.0/16
+    if o[0] == 192
+        && ((o[1] == 0 && (o[2] == 0 || o[2] == 2)) || (o[1] == 88 && o[2] == 99) || o[1] == 168)
+    {
+        return true;
+    }
+    // 198.18.0.0/15, 198.51.100.0/24
+    if o[0] == 198 && ((18..=19).contains(&o[1]) || (o[1] == 51 && o[2] == 100)) {
+        return true;
+    }
+    // 203.0.113.0/24
+    if o[0] == 203 && o[1] == 0 && o[2] == 113 {
+        return true;
+    }
+    // 224.0.0.0 and above (multicast + reserved)
+    if u >= 0xE000_0000 {
+        return true;
+    }
+    false
+}
+
+fn is_private_ipv6(ip: Ipv6Addr) -> bool {
+    let seg = ip.segments();
+    let u = u128::from(ip);
+    // :: (unspecified) and ::1 (loopback)
+    if u <= 1 {
+        return true;
+    }
+    // IPv4-mapped ::ffff:0:0/96
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_private_ipv4(v4);
+    }
+    // IPv4-compatible ::/96
+    if seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0 {
+        let v4 = Ipv4Addr::new(
+            (seg[6] >> 8) as u8,
+            seg[6] as u8,
+            (seg[7] >> 8) as u8,
+            seg[7] as u8,
+        );
+        return is_private_ipv4(v4);
+    }
+    // NAT64 64:ff9b::/96 (private if embedded IPv4 is private)
+    if seg[0] == 0x0064
+        && seg[1] == 0xff9b
+        && seg[2] == 0
+        && seg[3] == 0
+        && seg[4] == 0
+        && seg[5] == 0
+    {
+        let v4 = Ipv4Addr::new(
+            (seg[6] >> 8) as u8,
+            seg[6] as u8,
+            (seg[7] >> 8) as u8,
+            seg[7] as u8,
+        );
+        return is_private_ipv4(v4);
+    }
+    // 64:ff9b:1::/48
+    if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001 {
+        return true;
+    }
+    // fc00::/7 (ULA)
+    if (seg[0] & 0xfe00) == 0xfc00 {
+        return true;
+    }
+    // fe80::/10 (link-local) and fec0::/10 (site-local)
+    if (seg[0] & 0xffc0) == 0xfe80 || (seg[0] & 0xffc0) == 0xfec0 {
+        return true;
+    }
+    // ff00::/8 (multicast)
+    if (seg[0] & 0xff00) == 0xff00 {
+        return true;
+    }
+    // 100::/64 (discard)
+    if seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 {
+        return true;
+    }
+    // 2001::/23 (IETF protocol assignments)
+    if seg[0] == 0x2001 && (seg[1] & 0xfe00) == 0 {
+        return true;
+    }
+    // 2001:db8::/32 (documentation)
+    if seg[0] == 0x2001 && seg[1] == 0x0db8 {
+        return true;
+    }
+    // 2002::/16 (6to4)
+    if seg[0] == 0x2002 {
+        return true;
+    }
+    // 3fff::/20 (documentation)
+    if seg[0] == 0x3fff && (seg[1] & 0xf000) == 0 {
+        return true;
+    }
+    false
+}
+
+/// Filesystem access decision for a candidate path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FsAccess {
+    /// Explicitly denied.
+    Deny,
+    /// Read-only access.
+    ReadOnly,
+    /// Read-write access.
+    ReadWrite,
+    /// Not covered by any rule (default deny).
+    None,
+}
+
+/// Resolves filesystem access for `target_path`:
+/// - `deny` always wins.
+/// - Between `read_only` and `read_write`, the deepest matching path wins.
+/// - On equal depth, `read_only` wins.
+/// - `/` does not cover `~/...` paths (unexpanded `~/` is its own root).
+pub fn resolve_fs_access(
+    policy: &EffectivePolicy,
+    target_path: &str,
+    home_dir: Option<&str>,
+) -> FsAccess {
+    let target = normalize_policy_path(target_path, home_dir);
+
+    for deny in &policy.filesystem.deny {
+        let d = normalize_policy_path(deny, home_dir);
+        if path_covers(&d, &target) {
+            return FsAccess::Deny;
+        }
+    }
+
+    let mut best_ro: Option<usize> = None;
+    for ro in &policy.filesystem.read_only {
+        let p = normalize_policy_path(ro, home_dir);
+        if path_covers(&p, &target) {
+            let depth = path_depth(&p);
+            if best_ro.is_none_or(|d| depth > d) {
+                best_ro = Some(depth);
+            }
+        }
+    }
+
+    let mut best_rw: Option<usize> = None;
+    for rw in &policy.filesystem.read_write {
+        let p = normalize_policy_path(rw, home_dir);
+        if path_covers(&p, &target) {
+            let depth = path_depth(&p);
+            if best_rw.is_none_or(|d| depth > d) {
+                best_rw = Some(depth);
+            }
+        }
+    }
+
+    match (best_ro, best_rw) {
+        (Some(ro_d), Some(rw_d)) => {
+            if rw_d > ro_d {
+                FsAccess::ReadWrite
+            } else {
+                FsAccess::ReadOnly
+            }
+        }
+        (Some(_), None) => FsAccess::ReadOnly,
+        (None, Some(_)) => FsAccess::ReadWrite,
+        (None, None) => FsAccess::None,
+    }
+}
+
+fn normalize_policy_path(raw: &str, home_dir: Option<&str>) -> String {
+    let expanded = if let Some(home) = home_dir {
+        if raw == "~" {
+            home.to_string()
+        } else if let Some(rest) = raw.strip_prefix("~/") {
+            format!("{}/{}", home.trim_end_matches('/'), rest)
+        } else {
+            raw.to_string()
+        }
+    } else {
+        raw.to_string()
+    };
+    if expanded.len() > 1 {
+        expanded.trim_end_matches('/').to_string()
+    } else {
+        expanded
+    }
+}
+
+fn path_covers(prefix: &str, target: &str) -> bool {
+    if prefix.starts_with("~/") != target.starts_with("~/") {
+        // Unexpanded `~/` is distinct from `/`.
+        if prefix == "/" && target.starts_with("~/") {
+            return false;
+        }
+    }
+    if prefix == "/" {
+        return target.starts_with('/');
+    }
+    if target == prefix {
+        return true;
+    }
+    target
+        .strip_prefix(prefix)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn path_depth(path: &str) -> usize {
+    if path == "/" {
+        return 0;
+    }
+    path.split('/').filter(|s| !s.is_empty()).count()
+}
+
+/// Validates a sandbox ID against `^[a-z0-9][a-z0-9._-]{0,127}$`.
+pub fn validate_sandbox_id(id: &str) -> bool {
+    if id.is_empty() || id.len() > MAX_SANDBOX_ID_LEN {
+        return false;
+    }
+    let bytes = id.as_bytes();
+    if !matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9') {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+}
+
+/// Validates a 64-character lowercase hexadecimal SHA-256 ETag.
+pub fn validate_etag_hex(etag: &str) -> bool {
+    etag.len() == ETAG_HEX_LEN && etag.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Returns `true` if `c` is an unsafe control/invisible/bidi character per
+/// `ai-sandbox-machine-api.md` (ZWJ `U+200D` and ZWNJ `U+200C` are allowed).
+pub fn is_unsafe_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200B}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{061C}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+/// Replaces unsafe characters with `?` and truncates to `max_chars` (appending
+/// `…` when truncated).
+pub fn sanitize_unsafe_chars(input: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let cleaned: String = input
+        .chars()
+        .map(|c| if is_unsafe_char(c) { '?' } else { c })
+        .collect();
+    let count = cleaned.chars().count();
+    if count <= max_chars {
+        return cleaned;
+    }
+    let mut out: String = cleaned.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Validates strict text (`name`, `platform`, `module_version`, `agent`):
+/// trimmed, 1..=255 chars, no unsafe chars, and not composed solely of
+/// joiners/whitespace.
+pub fn validate_strict_text(raw: &str) -> Result<String, AiSandboxError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 255 {
+        return Err(AiSandboxError::Policy(
+            "text must be between 1 and 255 characters".to_string(),
+        ));
+    }
+    if trimmed.chars().any(is_unsafe_char) {
+        return Err(AiSandboxError::Policy(
+            "text contains unsafe control or formatting characters".to_string(),
+        ));
+    }
+    if trimmed
+        .chars()
+        .all(|c| c.is_whitespace() || c == '\u{200C}' || c == '\u{200D}')
+    {
+        return Err(AiSandboxError::Policy(
+            "text must not consist solely of joiners or whitespace".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Generates a random lowercase canonical UUID v4 string (`8-4-4-4-12`).
+pub fn new_uuid_v4() -> String {
+    let mut b = [0u8; 16];
+    rand::rng().fill_bytes(&mut b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
+    )
+}
+
+/// Formats a [`SystemTime`] as ISO-8601 UTC with `Z` suffix (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_utc_z(t: SystemTime) -> String {
+    let secs = t
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+/// Returns the current UTC timestamp formatted with `Z`.
+pub fn now_utc_z() -> String {
+    format_utc_z(SystemTime::now())
+}
+
+/// Parses an ISO-8601 timestamp with `Z` or `±hh:mm` offset into UNIX epoch seconds.
+pub fn parse_iso8601_utc_secs(s: &str) -> Option<i64> {
+    let (dt, offset_secs) = if let Some(stripped) = s.strip_suffix('Z') {
+        (stripped, 0i64)
+    } else if s.len() >= 6 {
+        let split = s.len() - 6;
+        let sign = match s.as_bytes()[split] {
+            b'+' => 1i64,
+            b'-' => -1i64,
+            _ => return None,
+        };
+        let off = &s[split + 1..];
+        if off.as_bytes().get(2) != Some(&b':') {
+            return None;
+        }
+        let oh: i64 = off[..2].parse().ok()?;
+        let om: i64 = off[3..5].parse().ok()?;
+        if oh > 23 || om > 59 {
+            return None;
+        }
+        (&s[..split], sign * (oh * 3600 + om * 60))
+    } else {
+        return None;
+    };
+
+    let (date_part, time_part) = dt.split_once('T')?;
+    let mut dp = date_part.split('-');
+    let y: i64 = dp.next()?.parse().ok()?;
+    let m: u32 = dp.next()?.parse().ok()?;
+    let d: u32 = dp.next()?.parse().ok()?;
+    if dp.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+
+    let time_no_frac = time_part.split('.').next()?;
+    let mut tp = time_no_frac.split(':');
+    let hh: i64 = tp.next()?.parse().ok()?;
+    let mm: i64 = tp.next()?.parse().ok()?;
+    let ss: i64 = tp.next()?.parse().ok()?;
+    if tp.next().is_some() || hh > 23 || mm > 59 || ss > 59 {
+        return None;
+    }
+
+    let days = days_from_civil(y, m, d);
+    Some(days * 86_400 + hh * 3600 + mm * 60 + ss - offset_secs)
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + i64::from(m <= 2);
+    (y, m as u32, d as u32)
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = m as u64;
+    let d = d as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wildcard_host_matching_requires_subdomain() {
+        assert!(host_matches("*.example.com", "a.example.com"));
+        assert!(host_matches("*.example.com", "b.c.example.com"));
+        assert!(!host_matches("*.example.com", "example.com"));
+        assert!(host_matches("api.github.com", "API.GITHUB.COM"));
+    }
+
+    #[test]
+    fn private_ip_covers_all_spec_ranges() {
+        let privates = [
+            "0.0.0.1",
+            "10.0.0.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "192.0.0.1",
+            "192.0.2.1",
+            "192.88.99.1",
+            "192.168.1.1",
+            "198.18.0.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "::",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "fec0::1",
+            "ff02::1",
+            "100::1",
+            "2001:2::1",
+            "2001:db8::1",
+            "2002::1",
+            "3fff::1",
+            "64:ff9b:1::1",
+            "::ffff:127.0.0.1",
+            "64:ff9b::10.0.0.1",
+        ];
+        for s in privates {
+            let ip: IpAddr = s.parse().unwrap();
+            assert!(is_private_ip(ip), "{s} must be private");
+        }
+        let publics = ["1.1.1.1", "8.8.8.8", "140.82.121.4", "2606:4700:4700::1111"];
+        for s in publics {
+            let ip: IpAddr = s.parse().unwrap();
+            assert!(!is_private_ip(ip), "{s} must be public");
+        }
+    }
+
+    #[test]
+    fn egress_blocks_private_ip_unless_all_matching_rules_allow_private() {
+        let mut policy = EffectivePolicy::default();
+        policy.network.endpoints = vec![
+            EndpointRule {
+                host: "svc.internal".to_string(),
+                port: 443,
+                binaries: vec![],
+                allow_private: false,
+            },
+            EndpointRule {
+                host: "svc.internal".to_string(),
+                port: 443,
+                binaries: vec!["/usr/bin/curl".to_string()],
+                allow_private: true,
+            },
+        ];
+        let ip: IpAddr = "10.0.0.5".parse().unwrap();
+        let d = check_egress(&policy, "svc.internal", 443, ip, Some("/usr/bin/curl"));
+        assert!(!d.allowed);
+        assert_eq!(d.reason, "private_ip_blocked");
+    }
+
+    #[test]
+    fn filesystem_resolution_respects_deny_depth_and_ro_tiebreak() {
+        let mut policy = EffectivePolicy::default();
+        policy.filesystem.read_only = vec!["/opt".to_string(), "/opt/shared".to_string()];
+        policy.filesystem.read_write = vec!["/opt/work".to_string(), "/opt/shared".to_string()];
+        policy.filesystem.deny = vec!["/opt/work/secret".to_string()];
+
+        assert_eq!(
+            resolve_fs_access(&policy, "/opt/work/secret/key", None),
+            FsAccess::Deny
+        );
+        assert_eq!(
+            resolve_fs_access(&policy, "/opt/work/file", None),
+            FsAccess::ReadWrite
+        );
+        assert_eq!(
+            resolve_fs_access(&policy, "/opt/shared/file", None),
+            FsAccess::ReadOnly
+        );
+        assert_eq!(
+            resolve_fs_access(&policy, "/etc/passwd", None),
+            FsAccess::None
+        );
+    }
+
+    #[test]
+    fn managed_overlay_rejects_replace_remove_null_and_widening() {
+        let bad_replace = "replace: true\n";
+        assert!(!check_overlay_for_managed(bad_replace).is_empty());
+
+        let bad_remove = "filesystem:\n  remove_deny: [\"/etc\"]\n";
+        assert!(!check_overlay_for_managed(bad_remove).is_empty());
+
+        let bad_null = "credentials: null\n";
+        assert!(!check_overlay_for_managed(bad_null).is_empty());
+
+        let base = EffectivePolicy {
+            credentials: vec!["github-readonly".to_string()],
+            ..Default::default()
+        };
+        let widen = "credentials: [\"github-readonly\", \"admin-key\"]\n";
+        assert!(apply_managed_overlay(&base, widen).is_err());
+    }
+
+    #[test]
+    fn strict_text_and_timestamp_roundtrip() {
+        assert!(validate_strict_text("\u{200D}\u{200C} ").is_err());
+        assert!(validate_strict_text("host-01\u{200D}a").is_ok());
+        assert!(validate_sandbox_id("sbx-01.test_1"));
+        assert!(!validate_sandbox_id("-bad"));
+        let ts = "2026-12-25T10:00:00Z";
+        let secs = parse_iso8601_utc_secs(ts).unwrap();
+        assert_eq!(
+            format_utc_z(UNIX_EPOCH + std::time::Duration::from_secs(secs as u64)),
+            ts
+        );
+    }
+}
