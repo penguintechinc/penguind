@@ -114,9 +114,13 @@ jobs:
           powershell.exe -NoProfile -Command 'Expand-Archive -LiteralPath protoc.zip -DestinationPath "$env:RUNNER_TEMP\protoc" -Force'
           echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
 
-      - name: cargo check (penguind, pdcli)
+      - name: cargo check (penguin-ipc, pdcli)
+        # Note: `penguind` currently pulls in Linux/Unix-only crates
+        # (`penguin-goplugin-host`, `penguin-module-waddles-gateway`,
+        # `penguin-module-tobogganing`); check `penguin-ipc` and `pdcli` here
+        # to verify the Windows IPC boundary and CLI build.
         shell: bash
-        run: cargo check --target x86_64-pc-windows-msvc -p penguind -p pdcli --locked
+        run: cargo check --target x86_64-pc-windows-msvc -p penguin-ipc -p pdcli --locked
 
       - name: cargo clippy (penguin-ipc, warnings = errors)
         shell: bash
