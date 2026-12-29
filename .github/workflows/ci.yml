@@ -15,6 +15,14 @@ jobs:
   rust:
     runs-on: ubuntu-latest
     container: rust:1.97-bookworm
+    env:
+      # Disable DWARF debuginfo and incremental cache in CI: 700+ crates
+      # plus workspace test binaries otherwise blow past runner ephemeral
+      # storage and trigger eviction.
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_BUILD_JOBS: "4"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: protoc
@@ -35,7 +43,8 @@ jobs:
       - name: build
         run: cargo build --workspace --locked
       - name: test
-        run: cargo test --workspace --locked
+        # Bound concurrent test threads to keep peak RSS within runner pod limits.
+        run: cargo test --workspace --locked -- --test-threads=2
       - name: smoke-test
         # Reuses this job's build (smoke-test depends on `build`); a separate
         # job would rebuild the whole workspace from scratch for no benefit.
