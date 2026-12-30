@@ -107,10 +107,7 @@ pub fn runtime_target_for(os: &str, arch: &str) -> Result<RuntimeTarget, AiSandb
             sha256: SHA256_GVISOR_LINUX_ARM64,
             filename: "gvisor.tar.bz2",
         }),
-        ("macos", "aarch64") | ("macos", "x86_64") => Ok(RuntimeTarget::MacOs {
-            repo: SENTRYDARWIN_REPO,
-            commit: SENTRYDARWIN_COMMIT,
-        }),
+        ("macos", _) => Err(macos_refusal()),
         ("windows", _) => Ok(RuntimeTarget::WindowsUnsupported {
             recommendation: WINDOWS_WSL_RECOMMENDATION,
         }),
@@ -157,19 +154,15 @@ pub fn inspect_runtime(bin_dir: &Path) -> RuntimeInstallStatus {
 pub fn inspect_runtime_for(bin_dir: &Path, os: &str) -> RuntimeInstallStatus {
     match os {
         "macos" => {
+            // Never reported installed: there is no pinned hash to verify against.
             let bin = bin_dir.join("sentrydarwin");
-            let installed = bin.is_file();
             RuntimeInstallStatus {
-                installed,
+                installed: false,
                 binary_name: "sentrydarwin".to_string(),
                 binary_path: bin.display().to_string(),
                 version_ref: format!("mrene/gvisor@{SENTRYDARWIN_COMMIT}"),
-                sha256: if installed {
-                    file_sha256(&bin).ok()
-                } else {
-                    None
-                },
-                note: None,
+                sha256: None,
+                note: Some(macos_refusal().to_string()),
             }
         }
         "windows" => RuntimeInstallStatus {
@@ -180,22 +173,125 @@ pub fn inspect_runtime_for(bin_dir: &Path, os: &str) -> RuntimeInstallStatus {
             sha256: None,
             note: Some(WINDOWS_WSL_RECOMMENDATION.to_string()),
         },
-        _ => {
-            let bin = bin_dir.join("runsc");
-            let installed = bin.is_file();
-            RuntimeInstallStatus {
-                installed,
+        _ => match current_linux_pin() {
+            Some(sha) => inspect_linux_runtime(bin_dir, GVISOR_LINUX_RELEASE, sha),
+            None => RuntimeInstallStatus {
+                installed: false,
                 binary_name: "runsc".to_string(),
-                binary_path: bin.display().to_string(),
+                binary_path: bin_dir.join("runsc").display().to_string(),
                 version_ref: GVISOR_LINUX_RELEASE.to_string(),
-                sha256: if installed {
-                    file_sha256(&bin).ok()
-                } else {
-                    None
-                },
-                note: None,
+                sha256: None,
+                note: Some("no pinned gVisor archive for this architecture".to_string()),
+            },
+        },
+    }
+}
+
+/// The in-module pinned archive digest for the running architecture.
+fn current_linux_pin() -> Option<&'static str> {
+    match std::env::consts::ARCH {
+        "x86_64" => Some(SHA256_GVISOR_LINUX_AMD64),
+        "aarch64" => Some(SHA256_GVISOR_LINUX_ARM64),
+        _ => None,
+    }
+}
+
+fn macos_refusal() -> AiSandboxError {
+    AiSandboxError::Config(
+        "macOS gVisor runtime (sentrydarwin) is refused: this build has no pinned binary hash \
+         for it, and a checksum stored beside the binary is not trusted"
+            .to_string(),
+    )
+}
+
+/// Name of the manifest that records the verified runtime files. It is written
+/// last, after every binary is in place, so an interrupted install reads as
+/// "not installed".
+const RUNTIME_MANIFEST: &str = "runtime-manifest.json";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct RuntimeManifest {
+    release: String,
+    archive_sha256: String,
+    /// Relative path under the bin dir to lowercase hex SHA-256.
+    files: std::collections::BTreeMap<String, String>,
+}
+
+/// Hashes every runtime file that a Linux install owns.
+fn linux_runtime_files(
+    bin_dir: &Path,
+) -> Result<std::collections::BTreeMap<String, String>, AiSandboxError> {
+    let mut files = std::collections::BTreeMap::new();
+    files.insert("runsc".to_string(), file_sha256(&bin_dir.join("runsc"))?);
+    let helpers = bin_dir.join("gvisor-bin");
+    if helpers.is_dir() {
+        for entry in fs::read_dir(&helpers)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                files.insert(format!("gvisor-bin/{name}"), file_sha256(&entry.path())?);
             }
         }
+    }
+    Ok(files)
+}
+
+/// Records the release, the verified archive digest and every file hash.
+pub fn write_runtime_manifest(
+    bin_dir: &Path,
+    release: &str,
+    archive_sha256: &str,
+) -> Result<(), AiSandboxError> {
+    let manifest = RuntimeManifest {
+        release: release.to_string(),
+        archive_sha256: archive_sha256.to_string(),
+        files: linux_runtime_files(bin_dir)?,
+    };
+    let bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|e| AiSandboxError::Config(format!("runtime manifest encode failed: {e}")))?;
+    crate::store::write_atomic_private(&bin_dir.join(RUNTIME_MANIFEST), &bytes)
+}
+
+/// Checks the manifest against the expected release and archive digest, and
+/// re-hashes every file. Any mismatch, missing file or unrecorded extra fails.
+pub fn verify_linux_runtime(
+    bin_dir: &Path,
+    release: &str,
+    archive_sha256: &str,
+) -> Result<(), AiSandboxError> {
+    let bytes = fs::read(bin_dir.join(RUNTIME_MANIFEST))
+        .map_err(|_| AiSandboxError::Config("runtime manifest missing".to_string()))?;
+    let manifest: RuntimeManifest = serde_json::from_slice(&bytes)
+        .map_err(|_| AiSandboxError::Config("runtime manifest unreadable".to_string()))?;
+    if manifest.release != release || manifest.archive_sha256 != archive_sha256 {
+        return Err(AiSandboxError::Config(
+            "runtime manifest does not match the pinned release".to_string(),
+        ));
+    }
+    if linux_runtime_files(bin_dir)? != manifest.files {
+        return Err(AiSandboxError::Config(
+            "runtime files do not match the manifest".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Reports a Linux runtime as installed only when `verify_linux_runtime` passes.
+pub fn inspect_linux_runtime(
+    bin_dir: &Path,
+    release: &str,
+    archive_sha256: &str,
+) -> RuntimeInstallStatus {
+    let bin = bin_dir.join("runsc");
+    let verified = verify_linux_runtime(bin_dir, release, archive_sha256);
+    let note = verified.as_ref().err().map(|e| e.to_string());
+    RuntimeInstallStatus {
+        installed: verified.is_ok(),
+        binary_name: "runsc".to_string(),
+        binary_path: bin.display().to_string(),
+        version_ref: release.to_string(),
+        sha256: file_sha256(&bin).ok(),
+        note,
     }
 }
 
@@ -224,9 +320,13 @@ pub async fn install_gvisor_runtime(
             filename,
             ..
         } => {
-            let dest = bin_dir.join("runsc");
-            if dest.is_file() && !force {
-                return Ok(inspect_runtime_for(bin_dir, "linux"));
+            // Skip only a runtime that verifies against the manifest and pin;
+            // a present-but-unverified runsc is replaced (upgrade or repair).
+            if !force {
+                let status = inspect_runtime_for(bin_dir, "linux");
+                if status.installed {
+                    return Ok(status);
+                }
             }
             fs::create_dir_all(bin_dir)?;
             let work_dir = create_temp_subdir(bin_dir, "gvisor-install")?;
@@ -244,28 +344,8 @@ pub async fn install_gvisor_runtime(
             res?;
             Ok(inspect_runtime_for(bin_dir, "linux"))
         }
-        RuntimeTarget::MacOs { repo, commit } => {
-            let dest = bin_dir.join("sentrydarwin");
-            if dest.is_file() && !force {
-                return Ok(inspect_runtime_for(bin_dir, "macos"));
-            }
-            fs::create_dir_all(bin_dir)?;
-            let bin_dir_owned = bin_dir.to_path_buf();
-            let repo_str = (*repo).to_string();
-            let commit_str = (*commit).to_string();
-            let asset_dir_owned = asset_dir.map(Path::to_path_buf);
-            tokio::task::spawn_blocking(move || {
-                install_macos_inner(
-                    &bin_dir_owned,
-                    &repo_str,
-                    &commit_str,
-                    asset_dir_owned.as_deref(),
-                )
-            })
-            .await
-            .map_err(|e| AiSandboxError::Config(format!("macos installer task failed: {e}")))??;
-            Ok(inspect_runtime_for(bin_dir, "macos"))
-        }
+        // No pinned hash for sentrydarwin: refuse before touching the disk.
+        RuntimeTarget::MacOs { .. } => Err(macos_refusal()),
     }
 }
 
@@ -307,6 +387,9 @@ async fn install_linux_inner(
     let work_dir_owned = work_dir.to_path_buf();
     tokio::task::spawn_blocking(move || -> Result<(), AiSandboxError> {
         verify_sha256(&archive_path_for_sha, &expected_sha)?;
+        // Drop the old manifest first: an interrupted install must read as
+        // "not installed", never as a mix of old and new files.
+        let _ = fs::remove_file(bin_dir_owned.join(RUNTIME_MANIFEST));
 
         let extract_dir = work_dir_owned.join("extract");
         fs::create_dir_all(&extract_dir)?;
@@ -330,9 +413,14 @@ async fn install_linux_inner(
         })?;
         atomic_install_exec(&extracted_runsc, &bin_dir_owned.join("runsc"))?;
 
+        // Replace the helper directory wholesale so files from an older
+        // release cannot survive an upgrade unrecorded.
+        let helper_dst = bin_dir_owned.join("gvisor-bin");
+        if helper_dst.exists() {
+            fs::remove_dir_all(&helper_dst)?;
+        }
         let helper_src = extract_dir.join("gvisor-bin");
         if helper_src.is_dir() {
-            let helper_dst = bin_dir_owned.join("gvisor-bin");
             fs::create_dir_all(&helper_dst)?;
             for entry in fs::read_dir(&helper_src)? {
                 let entry = entry?;
@@ -344,160 +432,11 @@ async fn install_linux_inner(
                 }
             }
         }
-        Ok(())
+        write_runtime_manifest(&bin_dir_owned, GVISOR_LINUX_RELEASE, &expected_sha)
     })
     .await
     .map_err(|e| AiSandboxError::Config(format!("linux installer task failed: {e}")))??;
 
-    Ok(())
-}
-
-fn install_macos_inner(
-    bin_dir: &Path,
-    repo: &str,
-    commit: &str,
-    asset_dir: Option<&Path>,
-) -> Result<(), AiSandboxError> {
-    if let Some(dir) = asset_dir {
-        let offline_bin = dir.join("sentrydarwin");
-        if offline_bin.is_file() {
-            let sha_file = dir.join("sentrydarwin.sha256");
-            let expected = fs::read_to_string(&sha_file).map_err(|e| {
-                AiSandboxError::Config(format!(
-                    "offline sentrydarwin requires {}: {e}",
-                    sha_file.display()
-                ))
-            })?;
-            let expected_hex = expected.split_whitespace().next().unwrap_or("");
-            if expected_hex.is_empty() {
-                return Err(AiSandboxError::Config(format!(
-                    "empty checksum file {}",
-                    sha_file.display()
-                )));
-            }
-            verify_sha256(&offline_bin, expected_hex)?;
-            return atomic_install_exec(&offline_bin, &bin_dir.join("sentrydarwin"));
-        }
-    }
-
-    let hv_out = Command::new("sysctl")
-        .args(["-n", "kern.hv_support"])
-        .output()
-        .map_err(|e| AiSandboxError::Config(format!("failed to check kern.hv_support: {e}")))?;
-    if String::from_utf8_lossy(&hv_out.stdout).trim() != "1" {
-        return Err(AiSandboxError::Config(
-            "Apple Hypervisor.framework (kern.hv_support=1) is required on macOS".to_string(),
-        ));
-    }
-
-    let src_dir = create_temp_subdir(bin_dir, "mrene-gvisor-src")?;
-    let res = build_sentrydarwin_from_git(bin_dir, &src_dir, repo, commit);
-    let _ = fs::remove_dir_all(&src_dir);
-    res
-}
-
-fn build_sentrydarwin_from_git(
-    bin_dir: &Path,
-    src_dir: &Path,
-    repo: &str,
-    commit: &str,
-) -> Result<(), AiSandboxError> {
-    run_checked(
-        Command::new("git")
-            .args(["clone", "--filter=blob:none", "--no-checkout", repo])
-            .arg(src_dir),
-        "git clone mrene/gvisor",
-    )?;
-    run_checked(
-        Command::new("git")
-            .current_dir(src_dir)
-            .args(["fetch", "--depth", "1", "origin", commit]),
-        "git fetch pinned mrene/gvisor commit",
-    )?;
-    run_checked(
-        Command::new("git")
-            .current_dir(src_dir)
-            .args(["checkout", "--detach", commit]),
-        "git checkout pinned mrene/gvisor commit",
-    )?;
-
-    let head_out = Command::new("git")
-        .current_dir(src_dir)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .map_err(|e| AiSandboxError::Config(format!("git rev-parse HEAD failed: {e}")))?;
-    let actual_head = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
-    if actual_head != commit {
-        return Err(AiSandboxError::Config(format!(
-            "mrene/gvisor commit mismatch: got {actual_head}, expected {commit}"
-        )));
-    }
-
-    let built_bin = if command_exists("nix") {
-        run_checked(
-            Command::new("nix")
-                .current_dir(src_dir)
-                .args(["build", ".#sentrydarwin"]),
-            "nix build .#sentrydarwin",
-        )?;
-        src_dir.join("result/bin/sentrydarwin")
-    } else if command_exists("bazel") {
-        run_checked(
-            Command::new("bazel").current_dir(src_dir).args([
-                "build",
-                "--config=hvf",
-                "//cmd/sentrydarwin",
-            ]),
-            "bazel build //cmd/sentrydarwin",
-        )?;
-        src_dir.join("bazel-bin/cmd/sentrydarwin/sentrydarwin_/sentrydarwin")
-    } else {
-        return Err(AiSandboxError::Config(
-            "neither nix nor bazel found to build mrene/gvisor sentrydarwin".to_string(),
-        ));
-    };
-
-    if !built_bin.is_file() {
-        return Err(AiSandboxError::Config(format!(
-            "built sentrydarwin binary not found at {}",
-            built_bin.display()
-        )));
-    }
-
-    let dest = bin_dir.join("sentrydarwin");
-    atomic_install_exec(&built_bin, &dest)?;
-
-    let entitlements = src_dir.join("cmd/sentrydarwin/entitlements.plist");
-    if entitlements.is_file() && command_exists("codesign") {
-        run_checked(
-            Command::new("codesign")
-                .arg("--entitlements")
-                .arg(&entitlements)
-                .args(["-f", "--sign", "-"])
-                .arg(&dest),
-            "codesign sentrydarwin",
-        )?;
-    }
-
-    Ok(())
-}
-
-fn command_exists(name: &str) -> bool {
-    Command::new("which")
-        .arg(name)
-        .output()
-        .is_ok_and(|o| o.status.success())
-}
-
-fn run_checked(cmd: &mut Command, label: &str) -> Result<(), AiSandboxError> {
-    let status = cmd
-        .status()
-        .map_err(|e| AiSandboxError::Config(format!("{label} failed to launch: {e}")))?;
-    if !status.success() {
-        return Err(AiSandboxError::Config(format!(
-            "{label} exited with status {status}"
-        )));
-    }
     Ok(())
 }
 
@@ -679,13 +618,9 @@ mod tests {
             other => panic!("unexpected target: {other:?}"),
         }
 
-        match runtime_target_for("macos", "aarch64").unwrap() {
-            RuntimeTarget::MacOs { repo, commit } => {
-                assert_eq!(repo, SENTRYDARWIN_REPO);
-                assert_eq!(commit, SENTRYDARWIN_COMMIT);
-            }
-            other => panic!("unexpected target: {other:?}"),
-        }
+        // macOS has no pinned binary hash, so it is refused (not a target).
+        assert!(runtime_target_for("macos", "aarch64").is_err());
+        assert!(runtime_target_for("macos", "x86_64").is_err());
 
         match runtime_target_for("windows", "x86_64").unwrap() {
             RuntimeTarget::WindowsUnsupported { recommendation } => {
@@ -705,8 +640,11 @@ mod tests {
         assert!(err.to_string().contains("WSL2"));
     }
 
+    /// macOS has no pinned binary hash in this build, so the runtime is refused
+    /// outright. A sidecar `sentrydarwin.sha256` in the asset directory is
+    /// written by the same party as the binary and must never be trusted.
     #[tokio::test]
-    async fn macos_offline_sentrydarwin_verifies_sha256_and_installs() {
+    async fn macos_runtime_is_refused_and_a_matching_sidecar_is_not_trusted() {
         let tmp = TempDir::new().unwrap();
         let asset_dir = tmp.path().join("assets");
         let bin_dir = tmp.path().join("bin");
@@ -720,16 +658,70 @@ mod tests {
         )
         .unwrap();
 
-        let target = runtime_target_for("macos", "aarch64").unwrap();
-        let st = install_gvisor_runtime(&bin_dir, &target, Some(&asset_dir), false)
-            .await
-            .unwrap();
-        assert!(st.installed);
-        assert_eq!(st.binary_name, "sentrydarwin");
-        assert!(bin_dir.join("sentrydarwin").is_file());
+        for arch in ["aarch64", "x86_64"] {
+            let err = runtime_target_for("macos", arch).unwrap_err().to_string();
+            assert!(err.contains("no pinned binary hash"), "{arch}: {err}");
+        }
 
-        uninstall_runtime(&bin_dir).unwrap();
+        let target = RuntimeTarget::MacOs {
+            repo: SENTRYDARWIN_REPO,
+            commit: SENTRYDARWIN_COMMIT,
+        };
+        let err = install_gvisor_runtime(&bin_dir, &target, Some(&asset_dir), true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no pinned binary hash"), "{err}");
         assert!(!bin_dir.join("sentrydarwin").exists());
+        assert!(!inspect_runtime_for(&bin_dir, "macos").installed);
+    }
+
+    fn fake_linux_install(bin_dir: &Path) {
+        fs::create_dir_all(bin_dir.join("gvisor-bin")).unwrap();
+        fs::write(bin_dir.join("runsc"), b"runsc-bytes").unwrap();
+        fs::write(bin_dir.join("gvisor-bin/helper"), b"helper-bytes").unwrap();
+    }
+
+    #[test]
+    fn linux_runtime_is_installed_only_while_manifest_and_hashes_match() {
+        let tmp = TempDir::new().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        fake_linux_install(&bin_dir);
+        let (release, sha) = (GVISOR_LINUX_RELEASE, "aa".repeat(32));
+
+        // No manifest: never installed, even though the files exist.
+        assert!(verify_linux_runtime(&bin_dir, release, &sha).is_err());
+
+        write_runtime_manifest(&bin_dir, release, &sha).unwrap();
+        assert!(verify_linux_runtime(&bin_dir, release, &sha).is_ok());
+
+        // Tampered binary.
+        fs::write(bin_dir.join("runsc"), b"evil").unwrap();
+        assert!(verify_linux_runtime(&bin_dir, release, &sha).is_err());
+        fake_linux_install(&bin_dir);
+        write_runtime_manifest(&bin_dir, release, &sha).unwrap();
+        assert!(verify_linux_runtime(&bin_dir, release, &sha).is_ok());
+
+        // Unrecorded extra helper.
+        fs::write(bin_dir.join("gvisor-bin/extra"), b"x").unwrap();
+        assert!(verify_linux_runtime(&bin_dir, release, &sha).is_err());
+        fs::remove_file(bin_dir.join("gvisor-bin/extra")).unwrap();
+        assert!(verify_linux_runtime(&bin_dir, release, &sha).is_ok());
+
+        // Wrong release or archive identity.
+        assert!(verify_linux_runtime(&bin_dir, "release-old", &sha).is_err());
+        assert!(verify_linux_runtime(&bin_dir, release, &"bb".repeat(32)).is_err());
+    }
+
+    #[test]
+    fn status_reports_linux_installed_only_for_the_pinned_archive() {
+        let tmp = TempDir::new().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        fake_linux_install(&bin_dir);
+        // A manifest recording an archive that is not the in-module pin is not
+        // an installed runtime, whatever the files say.
+        write_runtime_manifest(&bin_dir, GVISOR_LINUX_RELEASE, "cc".repeat(32).as_str()).unwrap();
+        assert!(!inspect_runtime_for(&bin_dir, "linux").installed);
     }
 
     #[cfg(unix)]
@@ -822,13 +814,17 @@ mod tests {
         let good_target = RuntimeTarget::Linux {
             release: GVISOR_LINUX_RELEASE,
             url: format!("{}/gvisor.tar.bz2", server.uri()),
-            sha256: Box::leak(expected_sha.into_boxed_str()),
+            sha256: Box::leak(expected_sha.clone().into_boxed_str()),
             filename: "gvisor.tar.bz2",
         };
-        let status = install_gvisor_runtime(&bin_dir, &good_target, None, false)
+        install_gvisor_runtime(&bin_dir, &good_target, None, false)
             .await
             .unwrap();
-        assert!(status.installed);
+        // The manifest records the verified archive digest. This test archive
+        // is not the in-module pin, so the status path must not report it as
+        // installed, while the manifest check itself passes.
+        assert!(inspect_linux_runtime(&bin_dir, GVISOR_LINUX_RELEASE, &expected_sha).installed);
+        assert!(!inspect_runtime_for(&bin_dir, "linux").installed);
         assert!(bin_dir.join("runsc").is_file());
         assert!(bin_dir.join("gvisor-bin/helper").is_file());
 
