@@ -2,19 +2,16 @@
 //!
 //! This file is not compiled or verified on Linux CI — `#[cfg(windows)]` on
 //! its `pub mod` declaration in `lib.rs` excludes it entirely from a Linux
-//! build. It is verified by the Windows job introduced in M7.
+//! build. It is compiled and checked by the `windows-verify` CI job
+//! (`.github/workflows/ci.yml`), which runs on every PR on a real
+//! `windows-latest` runner — the only thing that actually proves this file
+//! builds, since Linux CI cannot cross-compile it (no MSVC toolchain).
 //!
-//! DEPENDENCY GAP: this file needs `hyper_util::rt::TokioIo` to adapt a
-//! plain Tokio `AsyncRead + AsyncWrite` named-pipe client into what tonic's
+//! This file needs `hyper_util::rt::TokioIo` to adapt a plain Tokio
+//! `AsyncRead + AsyncWrite` named-pipe client into what tonic's
 //! `Endpoint::connect_with_connector` requires (`hyper::rt::Read + Write`).
-//! `hyper-util` is not currently a declared `cfg(windows)` dependency of
-//! this crate (only `windows-sys` is, for `listen_windows`) — per this
-//! crate's constraints the author of this file may not add dependencies, so
-//! it is written against the API `hyper-util` (with its `tokio` feature)
-//! provides and flagged here rather than silently added to `Cargo.toml`.
-//! Add `hyper-util = { version = "...", features = ["tokio"] }` to the
-//! `cfg(windows)` dependency block before the M7 Windows job attempts to
-//! build this.
+//! `hyper-util` is declared as a `cfg(windows)` dependency of this crate
+//! alongside `windows-sys` (see `Cargo.toml`) for exactly that reason.
 
 use std::future::Future;
 use std::pin::Pin;

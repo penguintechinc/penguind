@@ -6,7 +6,7 @@
 # is visible in review rather than implied by silence.
 #
 # Usage: check-dockerfile-rootless.sh <Dockerfile>...   (invoked by pre-commit)
-set -uo pipefail
+set -euo pipefail
 
 status=0
 
@@ -27,7 +27,13 @@ for file in "$@"; do
     # Requiring the trailing colon plus a non-empty reason means an exception
     # has to be written deliberately, and heredoc payloads do not match by
     # accident. A bypass is also never silent — see the notice below.
-    exception="$(grep -nE '^[[:space:]]*#[[:space:]]*ROOT EXCEPTION \(approved\):[[:space:]]*[^[:space:]]' "$file" | head -1)"
+    # `|| true` is required, not optional, now that -e is set: grep's "no
+    # match" exit (1) is the normal, expected case for most files, and under
+    # `set -e` an unguarded failing command inside `var=$(...)` aborts the
+    # whole script right here — silently skipping every remaining check and
+    # every remaining file in "$@". The actual gate is the `-n "$exception"`
+    # test below, not this grep's own exit code.
+    exception="$(grep -nE '^[[:space:]]*#[[:space:]]*ROOT EXCEPTION \(approved\):[[:space:]]*[^[:space:]]' "$file" | head -1 || true)"
     if [[ -n "$exception" ]]; then
         echo "$file: rootless check BYPASSED by approved exception"
         echo "  ${exception}"
@@ -45,7 +51,11 @@ for file in "$@"; do
 
     # The effective user is whatever the last USER instruction sets. Strip any
     # group suffix ("appuser:appgroup") before deciding.
-    last_user="$(grep -iE '^[[:space:]]*USER[[:space:]]+' "$file" | tail -1 | awk '{print $2}')"
+    # Same `|| true` reasoning as above: a Dockerfile with no USER
+    # instruction at all is this check's primary failure case, and that is
+    # precisely when this grep "fails" (no match) — it must not abort the
+    # script before the `-z "$last_user"` branch below can report it.
+    last_user="$(grep -iE '^[[:space:]]*USER[[:space:]]+' "$file" | tail -1 | awk '{print $2}' || true)"
     last_user="${last_user%%:*}"
 
     if [[ -z "$last_user" ]]; then

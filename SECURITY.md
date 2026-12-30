@@ -39,6 +39,30 @@ process and we want to know about it.
 Security fixes land on the current release line. The previous minor version
 receives fixes for high and critical severity issues; older lines do not.
 
+### End-of-Life Policy (Calendar Dates)
+
+The table above is version-based and shifts as new minor lines ship. To give
+users a concrete planning horizon (including under the EU Cyber Resilience
+Act's support-period disclosure expectations), each minor line also carries
+a calendar EOL:
+
+- Each minor release line (`0.X`) receives security fixes for a minimum of
+  **12 months from its first release date**.
+- The previous minor line continues to receive high/critical-severity fixes
+  for **3 months after a new minor line ships** (an overlap window, not an
+  extension of the 12-month clock above), to give users time to upgrade.
+- The EOL date for each minor line is published in this file as that line
+  ships; no line is EOL before its published date.
+
+| Version | First Released | EOL |
+|---|---|---|
+| 0.2.x | Unreleased — no tag/GitHub release cut yet for the Rust line | TBD, set on first `0.2.0` release |
+
+**This duration (12 months / 3-month overlap) is a starting policy, not a
+contractual commitment** — it is set here so a window exists at all; the
+maintainer should revisit and may adjust it before the first tagged Rust
+release, after which changing it affects real published commitments.
+
 ## Safe Harbour
 
 We will not pursue legal action against researchers who act in good faith:

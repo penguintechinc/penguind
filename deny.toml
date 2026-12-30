@@ -23,6 +23,9 @@ yanked = "deny"
 #   - RUSTSEC-2026-0620 (curve25519-dalek 4.1.3) — AVX-512 backend bug requires nightly
 #     rustc (unreachable on pinned stable 1.97.0) and x25519-dalek x-only multiplication
 #     is explicitly unaffected.
+#   - RUSTSEC-2026-0717 (tao 0.30.8) — Linux/BSD XOpenDisplay null-ptr deref; `tao` is
+#     gated via `cfg(any(target_os = "macos", target_os = "windows"))` in
+#     bins/penguin-tray/Cargo.toml and is never compiled on Linux or BSD.
 ignore = [
     "RUSTSEC-2024-0370",
     "RUSTSEC-2024-0384",
@@ -32,6 +35,7 @@ ignore = [
     "RUSTSEC-2026-0372",
     "RUSTSEC-2026-0543",
     "RUSTSEC-2026-0620",
+    "RUSTSEC-2026-0717",
 ]
 
 [licenses]

@@ -15,6 +15,7 @@ pub mod convert;
 pub mod error;
 pub mod host;
 pub mod module;
+#[cfg(unix)]
 pub mod plugin;
 pub mod status;
 
