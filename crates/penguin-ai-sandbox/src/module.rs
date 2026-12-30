@@ -3283,8 +3283,9 @@ policy:
     #[cfg(unix)]
     #[tokio::test]
     async fn an_unreachable_socket_makes_the_module_unhealthy() {
-        // A TempDir is mode 0700.
+        use std::os::unix::fs::PermissionsExt;
         let dir = TempDir::new().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let config = format!("allowed_uids: [{}]\n", test_owner_uid() + 1);
         let health = started(&dir, &config).await.health().await;
         assert_eq!(health.level, HealthLevel::Unhealthy);
