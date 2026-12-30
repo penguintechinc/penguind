@@ -230,8 +230,16 @@ pub async fn install_gvisor_runtime(
             }
             fs::create_dir_all(bin_dir)?;
             let work_dir = create_temp_subdir(bin_dir, "gvisor-install")?;
-            let res =
-                install_linux_inner(bin_dir, &work_dir, url, sha256, filename, asset_dir).await;
+            let res = install_linux_inner(
+                bin_dir,
+                &work_dir,
+                url,
+                sha256,
+                filename,
+                asset_dir,
+                |from, to| fs::copy(from, to),
+            )
+            .await;
             let _ = fs::remove_dir_all(&work_dir);
             res?;
             Ok(inspect_runtime_for(bin_dir, "linux"))
@@ -268,6 +276,7 @@ async fn install_linux_inner(
     sha256: &str,
     filename: &str,
     asset_dir: Option<&Path>,
+    copy: fn(&Path, &Path) -> std::io::Result<u64>,
 ) -> Result<(), AiSandboxError> {
     let archive_path = if let Some(dir) = asset_dir {
         let local = dir.join(filename);
@@ -281,7 +290,10 @@ async fn install_linux_inner(
         // writable by another user, so hashing and extracting the source would
         // be a time-of-check/time-of-use gap. Everything below uses the copy.
         let staged = work_dir.join(filename);
-        tokio::fs::copy(&local, &staged).await?;
+        let (source, destination) = (local.clone(), staged.clone());
+        tokio::task::spawn_blocking(move || copy(&source, &destination))
+            .await
+            .map_err(|e| AiSandboxError::Config(format!("copy task failed: {e}")))??;
         staged
     } else {
         let dl_path = work_dir.join(filename);
@@ -718,6 +730,49 @@ mod tests {
 
         uninstall_runtime(&bin_dir).unwrap();
         assert!(!bin_dir.join("sentrydarwin").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pre_staged_archive_is_verified_and_extracted_from_the_private_copy() {
+        let tmp = TempDir::new().unwrap();
+        let [src, assets, work, bin] = ["src", "assets", "work", "bin"].map(|n| tmp.path().join(n));
+        for dir in [&src, &assets, &work, &bin] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(src.join("runsc"), b"#!/bin/sh\necho staged\n").unwrap();
+        let good = tmp.path().join("good.tar.bz2");
+        let tar = Command::new("tar")
+            .arg("-cjf")
+            .arg(&good)
+            .arg("-C")
+            .arg(&src)
+            .arg("runsc")
+            .status()
+            .unwrap();
+        assert!(tar.success());
+        let sha = file_sha256(&good).unwrap();
+        // What the source holds after the copy was taken is irrelevant.
+        fs::write(assets.join("gvisor.tar.bz2"), b"swapped").unwrap();
+        fn copy_taken_earlier(source: &Path, staged: &Path) -> std::io::Result<u64> {
+            let good = source.parent().and_then(Path::parent).unwrap();
+            fs::copy(good.join("good.tar.bz2"), staged)
+        }
+        install_linux_inner(
+            &bin,
+            &work,
+            "http://127.0.0.1:1/unused",
+            &sha,
+            "gvisor.tar.bz2",
+            Some(&assets),
+            copy_taken_earlier,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fs::read(bin.join("runsc")).unwrap(),
+            b"#!/bin/sh\necho staged\n"
+        );
     }
 
     #[tokio::test]

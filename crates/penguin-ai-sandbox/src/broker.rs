@@ -7,7 +7,7 @@
 //! `sentrydarwin`, and Windows WSL2 Ubuntu launch plans.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use async_trait::async_trait;
 
@@ -15,7 +15,7 @@ use penguin_sdk::{BrokerRequest, BrokerResponse, ModuleError, SystemBroker, Syst
 
 use crate::error::AiSandboxError;
 use crate::plugins::validate_mcp_isolation_path;
-use crate::policy::EffectivePolicy;
+use crate::policy::{EffectivePolicy, real_path};
 
 /// Allowlisted ecosystem hook config suffixes for `HostConfigPatch`.
 const ALLOWED_HOOK_CONFIG_SUFFIXES: &[&str] = &[
@@ -105,7 +105,8 @@ impl CoreSystemBroker {
 }
 
 /// Validates that `target` is exactly `<home>/<allowlisted suffix>`, is
-/// absolute, contains no `..`, and is not a symlink.
+/// absolute, contains no `..`, is not a symlink and has no symlinked directory
+/// below `home` (which itself may be reached through one).
 pub fn validate_hook_config_path_in(home: &Path, target: &Path) -> Result<(), AiSandboxError> {
     let shown = target.display().to_string();
     if !target.is_absolute() {
@@ -122,14 +123,27 @@ pub fn validate_hook_config_path_in(home: &Path, target: &Path) -> Result<(), Ai
         ));
     }
     validate_mcp_isolation_path(&shown, "host config path")?;
-    let allowed = ALLOWED_HOOK_CONFIG_SUFFIXES.iter().any(|suffix| {
+    let allowed = ALLOWED_HOOK_CONFIG_SUFFIXES.iter().find(|suffix| {
         target
             .strip_prefix(home)
             .is_ok_and(|rel| rel == Path::new(suffix))
     });
-    if !allowed {
+    let Some(suffix) = allowed else {
         return Err(AiSandboxError::Policy(format!(
             "host config path '{shown}' is not in the allowlist"
+        )));
+    };
+    // The parent as resolved must be the parent under the resolved home.
+    let resolve = |path: &Path| path.to_str().and_then(|p| real_path(p).ok());
+    let parent = target.parent().and_then(resolve);
+    let expected = resolve(home).map(|real_home| {
+        let mut path = PathBuf::from(real_home);
+        path.extend(Path::new(suffix).parent());
+        path
+    });
+    if parent.is_none() || parent.map(PathBuf::from) != expected {
+        return Err(AiSandboxError::Policy(format!(
+            "host config path '{shown}' goes through a symlinked directory"
         )));
     }
     match std::fs::symlink_metadata(target) {
@@ -434,5 +448,31 @@ mod tests {
         let win = build_platform_launch_plan("windows", "sbx-1", "Ubuntu");
         assert_eq!(win[0], "wsl.exe");
         assert!(win.contains(&"Ubuntu".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_parent_directory_is_refused() {
+        let home = tempfile::TempDir::new().unwrap();
+        let elsewhere = tempfile::TempDir::new().unwrap();
+        for suffix in ALLOWED_HOOK_CONFIG_SUFFIXES {
+            let target = home.path().join(suffix);
+            let parent = target.parent().unwrap();
+            if parent == home.path() || parent.symlink_metadata().is_ok() {
+                continue;
+            }
+            std::fs::create_dir_all(parent.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(elsewhere.path(), parent).unwrap();
+            assert!(
+                validate_hook_config_path_in(home.path(), &target).is_err(),
+                "{suffix}"
+            );
+        }
+        // A home directory that is itself reached through a link still works.
+        let real = tempfile::TempDir::new().unwrap();
+        let linked = elsewhere.path().join("home");
+        std::os::unix::fs::symlink(real.path(), &linked).unwrap();
+        let target = linked.join(ALLOWED_HOOK_CONFIG_SUFFIXES[0]);
+        assert!(validate_hook_config_path_in(&linked, &target).is_ok());
     }
 }

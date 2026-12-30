@@ -86,14 +86,15 @@ pub struct RemoteHostServices {
 impl RemoteHostServices {
     /// Connects to the host's `HostService` over `channel` and prefetches
     /// the values [`HostServices`]'s synchronous accessors need cached.
-    /// A failed `Config` fetch is an error: empty bytes mean "no config", so
-    /// defaulting would run the module on settings the operator did not
-    /// choose. The data dir and license tier still degrade to defaults.
+    /// A failed `Config` or `DataDir` fetch is an error: defaulting would run
+    /// the module on settings the operator did not choose, or in a temporary
+    /// directory that does not hold the state it recorded earlier. Only the
+    /// license tier degrades to a default.
     pub async fn connect(channel: Channel) -> Result<RemoteHostServices, PluginError> {
         let client = HostServiceClient::new(channel);
 
         let config = fetch_config(client.clone()).await?;
-        let data_dir = fetch_data_dir(client.clone()).await;
+        let data_dir = fetch_data_dir(client.clone()).await?;
         let tier = fetch_license_tier(client.clone()).await;
 
         Ok(RemoteHostServices {
@@ -151,19 +152,24 @@ async fn fetch_config(mut client: HostServiceClient<Channel>) -> Result<Vec<u8>,
     Ok(response.into_inner().config)
 }
 
-async fn fetch_data_dir(mut client: HostServiceClient<Channel>) -> PathBuf {
+async fn fetch_data_dir(mut client: HostServiceClient<Channel>) -> Result<PathBuf, PluginError> {
     let request = pb::DataDirRequest {
         api_version: API_VERSION.to_string(),
     };
-    let Ok(response) = client.data_dir(request).await else {
-        return std::env::temp_dir();
-    };
-    let path = response.into_inner().path;
+    let response = client
+        .data_dir(request)
+        .await
+        .map_err(|status| PluginError::HostConfig(format!("data dir: {status}")))?;
+    data_dir_from(response.into_inner().path)
+}
+
+fn data_dir_from(path: String) -> Result<PathBuf, PluginError> {
     if path.is_empty() {
-        std::env::temp_dir()
-    } else {
-        PathBuf::from(path)
+        return Err(PluginError::HostConfig(
+            "data dir: the host returned an empty path".to_string(),
+        ));
     }
+    Ok(PathBuf::from(path))
 }
 
 async fn fetch_license_tier(mut client: HostServiceClient<Channel>) -> String {
@@ -462,6 +468,27 @@ impl EventSink for NoopEventSink {
             module = %event.module,
             event_type = event.event_type.as_str(),
             "dropped event (no host services): {}", event.message
+        );
+    }
+}
+
+#[cfg(test)]
+mod data_dir_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_failed_data_dir_call_is_an_error_not_the_temp_dir() {
+        let channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let res = fetch_data_dir(HostServiceClient::new(channel)).await;
+        assert!(matches!(res, Err(PluginError::HostConfig(_))), "{res:?}");
+    }
+
+    #[test]
+    fn an_empty_data_dir_is_an_error() {
+        assert!(data_dir_from(String::new()).is_err());
+        assert_eq!(
+            data_dir_from("/d".to_string()).unwrap(),
+            PathBuf::from("/d")
         );
     }
 }
