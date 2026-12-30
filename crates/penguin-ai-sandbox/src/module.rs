@@ -2174,7 +2174,7 @@ policy:
             .await;
         assert!(matches!(forged, IpcResponse::Error { .. }));
         // The owner's own audit is accepted, but an event for a sandbox the
-        // peer does not own rejects the whole batch.
+        // peer does not own is refused by itself.
         let mixed = handler
             .handle(
                 owner,
@@ -3278,6 +3278,21 @@ policy:
             "running"
         );
         assert!(rt.proxies.lock().await.contains_key("s-1"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreachable_socket_makes_the_module_unhealthy() {
+        // A TempDir is mode 0700.
+        let dir = TempDir::new().unwrap();
+        let config = format!("allowed_uids: [{}]\n", test_owner_uid() + 1);
+        let health = started(&dir, &config).await.health().await;
+        assert_eq!(health.level, HealthLevel::Unhealthy);
+        assert!(
+            health.message.contains("cannot enter"),
+            "{}",
+            health.message
+        );
     }
 
     async fn ipc_as(module: &AiSandboxModule, uid: u32, req: IpcRequest) -> IpcResponse {

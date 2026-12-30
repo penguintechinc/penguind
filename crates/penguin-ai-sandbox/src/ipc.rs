@@ -338,6 +338,39 @@ fn identity(path: &Path) -> std::io::Result<(u64, u64)> {
     Ok((meta.dev(), meta.ino()))
 }
 
+/// Refuses a socket path that an allowed user other than the service's own
+/// could never reach: a directory on the way grants search to neither its
+/// group nor others. ACLs and group membership are not looked at, so only the
+/// certain case is reported.
+#[cfg(unix)]
+fn check_reachable(socket_path: &Path, allowed: &BTreeSet<u32>) -> Result<(), AiSandboxError> {
+    let euid = nix::unistd::geteuid().as_raw();
+    let others: Vec<u32> = allowed
+        .iter()
+        .copied()
+        .filter(|&uid| uid != 0 && uid != euid)
+        .collect();
+    let Some(parent) = socket_path.parent().filter(|_| !others.is_empty()) else {
+        return Ok(());
+    };
+    for dir in std::fs::canonicalize(parent)?.ancestors() {
+        let meta = std::fs::metadata(dir)?;
+        let shut_out = meta.mode() & 0o011 == 0
+            && others
+                .iter()
+                .any(|&uid| uid != meta.uid() || meta.mode() & 0o100 == 0);
+        if shut_out {
+            return Err(AiSandboxError::Ipc(format!(
+                "allowed_uids lists other users but they cannot enter {} (mode {:o}); \
+                 with systemd set RuntimeDirectoryMode=0755",
+                dir.display(),
+                meta.mode() & 0o7777
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Takes `<socket>.lock`, which stays on disk: removing it would let two
 /// instances each lock a different file.
 #[cfg(unix)]
@@ -394,6 +427,7 @@ pub(crate) fn bind_ipc(
     if let Some(parent) = socket_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    check_reachable(socket_path, &allowed_uids)?;
     let lock = lock_socket(socket_path)?;
     remove_stale_socket(socket_path)?;
 
@@ -1078,6 +1112,36 @@ mod tests {
         assert!(bind_ipc(&sock, me(), None).is_err());
         drop(starting);
         bind_ipc(&sock, me(), None).expect("free again");
+    }
+
+    /// A directory only this user can enter, as `RuntimeDirectoryMode=0700`
+    /// makes it, shuts out every other user in `allowed_uids`.
+    #[tokio::test]
+    async fn a_socket_other_allowed_users_cannot_reach_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let run = dir.path().join("run");
+        std::fs::create_dir(&run).unwrap();
+        let sock = run.join("s");
+        let euid = nix::unistd::geteuid().as_raw();
+        let both = BTreeSet::from([euid, euid + 1]);
+        let chmod = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        chmod(dir.path(), 0o711);
+
+        chmod(&run, 0o700);
+        let err = bind_ipc(&sock, both.clone(), None).err().expect("bound");
+        assert!(err.to_string().contains(run.to_str().unwrap()), "{err}");
+        // Alone, the owner is served; root can always enter.
+        drop(bind_ipc(&sock, BTreeSet::from([euid, 0]), None).unwrap());
+        for mode in [0o711, 0o710] {
+            chmod(&run, mode);
+            drop(bind_ipc(&sock, both.clone(), None).unwrap());
+        }
+        // A closed directory further up counts too.
+        chmod(dir.path(), 0o700);
+        assert!(bind_ipc(&sock, both, None).is_err());
     }
 
     struct Shared(Arc<UnixListener>);
