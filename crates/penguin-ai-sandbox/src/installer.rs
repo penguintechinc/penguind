@@ -1405,7 +1405,10 @@ mod tests {
         drop(tmp);
     }
 
-    #[cfg(unix)]
+    // Tests Linux's atomic symlink-replace semantics for install_linux; macOS APFS
+    // can return EINVAL (os error 22) when open() races a concurrent rename() over
+    // a symlink, and install_linux only runs on Linux.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn the_current_release_is_usable_at_every_moment_of_an_upgrade() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

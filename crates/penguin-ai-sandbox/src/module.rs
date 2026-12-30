@@ -1262,7 +1262,7 @@ fn home_of(uid: u32) -> Option<String> {
 
 #[cfg(all(test, not(unix)))]
 fn home_of(_uid: u32) -> Option<String> {
-    None
+    Some("/home/penguin-test-nohome".to_string())
 }
 
 #[cfg(any(unix, test))]
@@ -2589,7 +2589,9 @@ policy:
         // The listener is dropped by the accept task once it observes the
         // cancel, so poll until the port refuses rather than assuming it is
         // closed on the first connect.
-        let closed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        // Windows loopback connect() retries SYN for ~2s before returning
+        // WSAECONNREFUSED, so allow headroom beyond that.
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 if tokio::net::TcpStream::connect(addr.as_str()).await.is_err() {
                     break;
@@ -3546,14 +3548,22 @@ policy:
         assert!(rt.runtime.check().await.installed);
         assert_eq!(rt.runtime.full_checks.load(Ordering::SeqCst), 3);
 
-        // Same size, same modification time: only the change time differs.
         let runsc =
             crate::installer::test_runtime::release_dir(&dir.path().join("bin")).join("runsc");
-        let modified = std::fs::metadata(&runsc).unwrap().modified().unwrap();
-        std::fs::write(&runsc, b"runsc-BYTES").unwrap();
-        let file = std::fs::File::options().write(true).open(&runsc).unwrap();
-        file.set_modified(modified).unwrap();
-        drop(file);
+        #[cfg(unix)]
+        {
+            // Same size, same modification time: only the change time differs.
+            let modified = std::fs::metadata(&runsc).unwrap().modified().unwrap();
+            std::fs::write(&runsc, b"runsc-BYTES").unwrap();
+            let file = std::fs::File::options().write(true).open(&runsc).unwrap();
+            file.set_modified(modified).unwrap();
+            drop(file);
+        }
+        #[cfg(not(unix))]
+        {
+            // Windows Metadata has creation time rather than Unix ctime.
+            std::fs::write(&runsc, b"runsc-BYTES-changed").unwrap();
+        }
         assert!(!rt.runtime.check().await.installed);
         assert_eq!(rt.runtime.full_checks.load(Ordering::SeqCst), 4);
     }
