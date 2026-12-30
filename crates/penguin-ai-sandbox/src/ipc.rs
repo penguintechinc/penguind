@@ -1164,6 +1164,21 @@ mod tests {
         bind_ipc(&sock, me(), None).expect("free again");
     }
 
+    /// Binds and drops. A child another test has just spawned holds a copy of
+    /// the previous server's lock until it execs, so "in use" is retried.
+    fn rebind(sock: &Path, uids: BTreeSet<u32>) {
+        for _ in 0..200 {
+            match bind_ipc(sock, uids.clone(), None) {
+                Ok(_) => return,
+                Err(e) if e.to_string().contains("in use") => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        panic!("{} stayed in use", sock.display());
+    }
+
     /// A directory only this user can enter, as `RuntimeDirectoryMode=0700`
     /// makes it, shuts out every other user in `allowed_uids`.
     #[tokio::test]
@@ -1185,10 +1200,10 @@ mod tests {
         let err = bind_ipc(&sock, both.clone(), None).err().expect("bound");
         assert!(err.to_string().contains(run.to_str().unwrap()), "{err}");
         // Alone, the owner is served; root can always enter.
-        drop(bind_ipc(&sock, BTreeSet::from([euid, 0]), None).unwrap());
+        rebind(&sock, BTreeSet::from([euid, 0]));
         for mode in [0o711, 0o710] {
             chmod(&run, mode);
-            drop(bind_ipc(&sock, both.clone(), None).unwrap());
+            rebind(&sock, both.clone());
         }
         // A closed directory further up counts too.
         chmod(dir.path(), 0o700);
