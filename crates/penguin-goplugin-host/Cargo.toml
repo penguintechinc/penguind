@@ -37,6 +37,5 @@ base64.workspace = true
 # custom TLS-over-unix-socket connector tonic's Endpoint::connect_with_connector
 # requires. See the workspace Cargo.toml for why this is necessary.
 hyper-util.workspace = true
-
-[dev-dependencies]
+# The private per-launch directory each HostService socket lives in.
 tempfile = "3"

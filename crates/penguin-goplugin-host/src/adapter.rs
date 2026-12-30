@@ -13,9 +13,8 @@
 //! captures the one exact-string special case in this convention —
 //! go-plugin's `HostService.SecretsGet` maps the sentinel `"not found"` back
 //! to a typed [`SecretError::NotFound`] rather than an opaque message — as a
-//! small reusable helper for whichever `HostService` server implementation
-//! (outside this crate; see the crate-level doc comment on the broker id=1
-//! divergence) needs to apply the same convention in the other direction.
+//! small reusable helper. The server side of the same convention is
+//! [`crate::hostservice`].
 //!
 //! ## `commands`/`config_schema` are fetched once, not per call
 //!
@@ -268,11 +267,8 @@ fn wire_result<T>(value: T, error: String) -> Result<T, ModuleError> {
 /// Maps a `SecretsGet` wire error message back to a typed [`SecretError`].
 /// go-plugin's `HostService.SecretsGet` sends the exact string `"not found"`
 /// for a missing key (see `go-client/internal/extplugin/host.go`); every
-/// other non-empty message is an opaque backend failure. Exposed here so a
-/// `HostService` server implementation (outside this crate — see the
-/// crate-level doc comment on the broker id=1 divergence) applies the same
-/// convention this crate already uses everywhere else on the wire, instead
-/// of redefining it.
+/// other non-empty message is an opaque backend failure. This is the reading
+/// side; [`crate::hostservice`] writes it.
 pub fn secret_error_from_message(message: &str) -> SecretError {
     if message == "not found" {
         SecretError::NotFound

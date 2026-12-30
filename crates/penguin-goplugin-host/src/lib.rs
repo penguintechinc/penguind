@@ -33,6 +33,7 @@ pub mod client;
 pub mod controller;
 pub mod error;
 pub mod handshake;
+pub mod hostservice;
 pub mod mtls;
 pub mod stdio;
 
