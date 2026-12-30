@@ -90,9 +90,12 @@ names a process the daemon can see.
   or shell that exits while the sandbox runs on.
 - On Linux the process must be running (a zombie has ended) and its real UID
   must be the caller's. The caller must be in the daemon's PID namespace,
-  because a number from another one names another process. A launcher in a
-  container of its own, or one that starts `runsc` as root, is refused. Other
-  systems check only that the process exists.
+  because a number from another one names another process, so a launcher in a
+  container of its own is refused. A launcher that runs `sudo runsc` and stays
+  alive as the user while it waits registers its own pid and is accepted. What
+  is refused is a non-root caller naming a root-owned pid, such as that of
+  `runsc` itself started by `sudo`. Other systems check only that the process
+  exists.
 - The daemon records the process's start time with the pid (Linux), so a later
   process given the same pid is not taken for it. A pidfd is not used: it cannot
   be kept across a daemon restart.
