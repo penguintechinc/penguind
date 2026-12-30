@@ -4,22 +4,18 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use async_trait::async_trait;
 use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
-use zeroize::Zeroizing;
 
 use penguin_sdk::{
     CommandResult, CommandSpec, FlagSpec, FlagType, HealthLevel, HealthReport, HostServices,
-    Module, ModuleError, ModuleInfo, ModuleState, SecretError, Status, SystemBroker,
+    Module, ModuleError, ModuleInfo, ModuleState, Status, SystemBroker,
 };
 
 use crate::broker::CoreSystemBroker;
-use crate::client::{
-    ApiFailure, AuditEvent, StatusReportRequest, SyncOutcome, WaddleAiSandboxClient,
-};
 use crate::config::{CONFIG_SCHEMA, ModuleConfig, SandboxMode};
 use crate::error::AiSandboxError;
 use crate::flags::ResolvedFlags;
@@ -32,19 +28,13 @@ use crate::metrics::AiSandboxMetrics;
 use crate::plugins::{PluginManifest, PluginRegistry, build_mcp_isolation_plan};
 use crate::policy::{
     EffectivePolicy, apply_managed_overlay, check_overlay_for_managed, compile_unmanaged_policy,
-    parse_iso8601_utc_secs, resolve_fs_access,
+    resolve_fs_access,
 };
-use crate::store::{
-    AuditQueue, CachedPolicyState, MAX_AUDIT_BATCH_BYTES, MAX_AUDIT_BATCH_EVENTS, SandboxInventory,
-    SandboxRecord,
-};
+use crate::store::{AuditEvent, AuditQueue, CachedPolicyState, SandboxInventory, SandboxRecord};
 use crate::user_proxy::{SandboxEgressProxy, start_egress_proxy};
 
 const MODULE_NAME: &str = "penguin-ai-sandbox";
 const MODULE_VERSION: &str = "0.1.0";
-const CREDENTIAL_SECRET_KEY: &str = "machine_credential";
-const PENDING_CREDENTIAL_SECRET_KEY: &str = "pending_credential";
-const ROTATE_LEAD_SECS: i64 = 14 * 86_400;
 
 /// Constructs an uninitialized [`AiSandboxModule`] for `penguin-sdk` registries.
 pub fn factory() -> Box<dyn Module> {
@@ -92,106 +82,6 @@ impl AiSandboxModule {
         self.runtime
             .get()
             .ok_or_else(|| ModuleError::new("module not initialized"))
-    }
-
-    /// Runs one sync + status + audit cycle against WaddleAI.
-    pub async fn sync_once(&self) -> Result<(), AiSandboxError> {
-        let rt = self
-            .runtime
-            .get()
-            .ok_or_else(|| AiSandboxError::Config("module not initialized".to_string()))?;
-        run_sync_cycle(rt).await
-    }
-
-    /// Enrolls this machine with WaddleAI using `enrollment_token` (`wase_...`).
-    pub async fn enroll(
-        &self,
-        server_url: &str,
-        enrollment_token: &str,
-        machine_name: &str,
-    ) -> Result<String, AiSandboxError> {
-        let rt = self
-            .runtime
-            .get()
-            .ok_or_else(|| AiSandboxError::Config("module not initialized".to_string()))?;
-        let client = WaddleAiSandboxClient::new(server_url)?;
-        let tok = Zeroizing::new(enrollment_token.trim().to_string());
-        let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
-
-        let resp = client
-            .enroll(&tok, machine_name, &platform, MODULE_VERSION)
-            .await
-            .map_err(|f| AiSandboxError::Client(f.to_string()))?;
-
-        rt.host
-            .secrets()
-            .set(CREDENTIAL_SECRET_KEY, resp.credential.as_bytes())
-            .await
-            .map_err(|e| AiSandboxError::Client(format!("failed to store credential: {e}")))?;
-        let _ = rt
-            .host
-            .secrets()
-            .delete(PENDING_CREDENTIAL_SECRET_KEY)
-            .await;
-
-        {
-            let mut st = rt.state.lock().await;
-            st.enrolled = true;
-            st.revoked = false;
-            st.machine_id = Some(resp.machine_id.clone());
-            st.server_url = Some(server_url.trim().trim_end_matches('/').to_string());
-            st.etag = None;
-            st.http_etag = None;
-            st.last_error = None;
-            st.credential_expires_at_epoch_s = parse_iso8601_utc_secs(&resp.expires_at);
-            st.save(&rt.data_dir)?;
-        }
-
-        // Best-effort immediate policy pull after enrollment.
-        let _ = run_sync_cycle(rt).await;
-        Ok(resp.machine_id)
-    }
-
-    /// Unenrolls this machine locally, deleting stored credentials and state.
-    pub async fn unenroll(&self) -> Result<(), AiSandboxError> {
-        let rt = self
-            .runtime
-            .get()
-            .ok_or_else(|| AiSandboxError::Config("module not initialized".to_string()))?;
-        match rt.host.secrets().delete(CREDENTIAL_SECRET_KEY).await {
-            Ok(()) | Err(SecretError::NotFound) => {}
-            Err(e) => {
-                return Err(AiSandboxError::Client(format!(
-                    "failed to delete credential: {e}"
-                )));
-            }
-        }
-        let _ = rt
-            .host
-            .secrets()
-            .delete(PENDING_CREDENTIAL_SECRET_KEY)
-            .await;
-
-        {
-            let mut st = rt.state.lock().await;
-            *st = CachedPolicyState::default();
-            st.save(&rt.data_dir)?;
-        }
-        {
-            let mut inv = rt.inventory.lock().await;
-            let running: Vec<String> = inv
-                .list()
-                .into_iter()
-                .filter(|r| r.state == "running")
-                .map(|r| r.sandbox_id)
-                .collect();
-            for id in running {
-                inv.mark_stopped(&id);
-            }
-            inv.save(&rt.data_dir)?;
-        }
-        rt.metrics.running_sandboxes.set(0);
-        Ok(())
     }
 }
 
@@ -330,29 +220,6 @@ impl Module for AiSandboxModule {
             });
         }
 
-        // Start background WaddleAI sync/status/audit loop.
-        let sync_rt = Arc::clone(&rt);
-        let sync_cancel = cancel.clone();
-        tokio::spawn(async move {
-            loop {
-                let enrolled = { sync_rt.state.lock().await.enrolled };
-                if enrolled
-                    && sync_rt.config.mode != SandboxMode::Unmanaged
-                    && let Err(err) = run_sync_cycle(&sync_rt).await
-                {
-                    tracing::debug!(error = %err, "ai-sandbox sync cycle failed");
-                }
-                let poll_s = {
-                    let st = sync_rt.state.lock().await;
-                    st.poll_interval_s.max(5)
-                };
-                tokio::select! {
-                    _ = sync_cancel.cancelled() => break,
-                    _ = tokio::time::sleep(Duration::from_secs(poll_s)) => {}
-                }
-            }
-        });
-
         Ok(())
     }
 
@@ -378,14 +245,10 @@ impl Module for AiSandboxModule {
         let st = rt.state.lock().await;
         let inv = rt.inventory.lock().await;
         let q = rt.audit_queue.lock().await;
-        let now = now_epoch_s();
-
         let mut detail = HashMap::new();
         let rt_status = inspect_runtime(&runtime_bin_dir(rt));
         let flags = current_flags(rt);
-        detail.insert("enrolled".to_string(), st.enrolled.to_string());
-        detail.insert("revoked".to_string(), st.revoked.to_string());
-        detail.insert("stale".to_string(), st.is_stale_at(now).to_string());
+        detail.insert("managed".to_string(), st.is_managed().to_string());
         detail.insert(
             "plugins_enabled".to_string(),
             (rt.config.plugins_enabled && flags.plugins).to_string(),
@@ -408,17 +271,12 @@ impl Module for AiSandboxModule {
             inv.running_count().to_string(),
         );
         detail.insert("audit_queue_depth".to_string(), q.len().to_string());
-        if let Some(id) = &st.machine_id {
-            detail.insert("machine_id".to_string(), id.clone());
-        }
-        if let Some(etag) = &st.etag {
-            detail.insert("applied_etag".to_string(), etag.clone());
+        if let Some(etag) = &st.policy_etag {
+            detail.insert("applied_policy_etag".to_string(), etag.clone());
         }
 
         let state = if !self.running.load(Ordering::SeqCst) {
             ModuleState::Stopped
-        } else if st.revoked || st.is_stale_at(now) {
-            ModuleState::Degraded
         } else {
             ModuleState::Running
         };
@@ -441,24 +299,7 @@ impl Module for AiSandboxModule {
                 checked_at: SystemTime::now(),
             };
         }
-        let (revoked, stale, enrolled) = {
-            let st = rt.state.lock().await;
-            (st.revoked, st.is_stale_at(now_epoch_s()), st.enrolled)
-        };
-        if revoked {
-            return HealthReport {
-                level: HealthLevel::Unhealthy,
-                message: "machine revoked".to_string(),
-                checked_at: SystemTime::now(),
-            };
-        }
-        if stale {
-            return HealthReport {
-                level: HealthLevel::Degraded,
-                message: "cached policy stale beyond max_stale_s".to_string(),
-                checked_at: SystemTime::now(),
-            };
-        }
+        let managed = rt.state.lock().await.is_managed();
         let rt_status = inspect_runtime(&runtime_bin_dir(rt));
         if !rt_status.installed {
             return HealthReport {
@@ -471,7 +312,7 @@ impl Module for AiSandboxModule {
         }
         HealthReport {
             level: HealthLevel::Healthy,
-            message: if enrolled {
+            message: if managed {
                 "managed".to_string()
             } else if rt.config.policy.is_some() {
                 "hub-managed".to_string()
@@ -488,62 +329,6 @@ impl Module for AiSandboxModule {
                 name: "status".to_string(),
                 use_line: "status".to_string(),
                 short: "Show enrollment, policy, and sandbox status".to_string(),
-                ..Default::default()
-            },
-            CommandSpec {
-                name: "enroll".to_string(),
-                use_line: "enroll --url <url> --token <wase_...> [--name <host>]".to_string(),
-                short: "Enroll this machine with WaddleAI".to_string(),
-                flags: vec![
-                    FlagSpec {
-                        name: "url".to_string(),
-                        shorthand: "u".to_string(),
-                        usage: "WaddleAI management base URL".to_string(),
-                        flag_type: FlagType::String,
-                        ..Default::default()
-                    },
-                    FlagSpec {
-                        name: "token".to_string(),
-                        shorthand: "t".to_string(),
-                        usage: "One-time enrollment token (prefer --token-file or WADDLEAI_ENROLL_TOKEN)".to_string(),
-                        flag_type: FlagType::String,
-                        ..Default::default()
-                    },
-                    FlagSpec {
-                        name: "token-file".to_string(),
-                        usage: "Path to file containing the one-time enrollment token".to_string(),
-                        flag_type: FlagType::String,
-                        ..Default::default()
-                    },
-                    FlagSpec {
-                        name: "name".to_string(),
-                        shorthand: "n".to_string(),
-                        usage: "Machine display name".to_string(),
-                        flag_type: FlagType::String,
-                        ..Default::default()
-                    },
-                ],
-                ..Default::default()
-            },
-            CommandSpec {
-                name: "unenroll".to_string(),
-                use_line: "unenroll [--force]".to_string(),
-                short: "Remove WaddleAI machine credential and revert to unmanaged mode"
-                    .to_string(),
-                flags: vec![FlagSpec {
-                    name: "force".to_string(),
-                    shorthand: "f".to_string(),
-                    usage: "Required to unenroll when mode=managed".to_string(),
-                    flag_type: FlagType::Bool,
-                    ..Default::default()
-                }],
-                ..Default::default()
-            },
-            CommandSpec {
-                name: "sync".to_string(),
-                use_line: "sync".to_string(),
-                short: "Sync policy, status, and audit queue with WaddleAI immediately"
-                    .to_string(),
                 ..Default::default()
             },
             CommandSpec {
@@ -702,75 +487,6 @@ impl Module for AiSandboxModule {
                     exit_code: 0,
                 })
             }
-            "enroll" => {
-                let url = flags
-                    .get("url")
-                    .cloned()
-                    .or_else(|| rt.config.server_url.clone())
-                    .ok_or_else(|| ModuleError::new("--url is required"))?;
-                let token = if let Some(tf) = flags.get("token-file") {
-                    std::fs::read_to_string(tf).map_err(|e| {
-                        ModuleError::new(format!("failed to read --token-file: {e}"))
-                    })?
-                } else if let Ok(env_tok) = std::env::var("WADDLEAI_ENROLL_TOKEN") {
-                    env_tok
-                } else {
-                    flags.get("token").cloned().ok_or_else(|| {
-                        ModuleError::new(
-                            "--token-file, WADDLEAI_ENROLL_TOKEN, or --token is required",
-                        )
-                    })?
-                };
-                let name = flags
-                    .get("name")
-                    .cloned()
-                    .unwrap_or_else(|| "workstation".to_string());
-                match self.enroll(&url, &token, &name).await {
-                    Ok(machine_id) => Ok(CommandResult {
-                        output: format!("enrolled machine_id={machine_id}\n"),
-                        json: serde_json::to_vec(&serde_json::json!({ "machine_id": machine_id }))
-                            .unwrap_or_default(),
-                        exit_code: 0,
-                    }),
-                    Err(e) => Ok(CommandResult {
-                        output: format!("enroll failed: {e}\n"),
-                        json: Vec::new(),
-                        exit_code: 1,
-                    }),
-                }
-            }
-            "unenroll" => {
-                let force = flags.get("force").is_some_and(|v| v == "true" || v == "1");
-                if rt.config.mode == SandboxMode::Managed && !force {
-                    return Err(ModuleError::new(
-                        "unenroll in managed mode requires --force",
-                    ));
-                }
-                match self.unenroll().await {
-                    Ok(()) => Ok(CommandResult {
-                        output: "unenrolled\n".to_string(),
-                        json: Vec::new(),
-                        exit_code: 0,
-                    }),
-                    Err(e) => Ok(CommandResult {
-                        output: format!("unenroll failed: {e}\n"),
-                        json: Vec::new(),
-                        exit_code: 1,
-                    }),
-                }
-            }
-            "sync" => match self.sync_once().await {
-                Ok(()) => Ok(CommandResult {
-                    output: "sync ok\n".to_string(),
-                    json: Vec::new(),
-                    exit_code: 0,
-                }),
-                Err(e) => Ok(CommandResult {
-                    output: format!("sync failed: {e}\n"),
-                    json: Vec::new(),
-                    exit_code: 1,
-                }),
-            },
             "policy" => {
                 let sub = path.get(1).map(String::as_str).unwrap_or("show");
                 match sub {
@@ -864,12 +580,10 @@ impl Module for AiSandboxModule {
             }
             "uninstall" => {
                 let _ = self.stop().await;
-                let _ = self.unenroll().await;
                 uninstall_runtime(&runtime_bin_dir(rt))
                     .map_err(|e| ModuleError::new(e.to_string()))?;
                 Ok(CommandResult {
-                    output: "uninstalled gVisor runtime, wrappers, and machine credential\n"
-                        .to_string(),
+                    output: "uninstalled gVisor runtime and wrappers\n".to_string(),
                     json: Vec::new(),
                     exit_code: 0,
                 })
@@ -1232,7 +946,6 @@ impl IpcHandler for RuntimeIpcHandler {
 }
 
 async fn build_policy_snapshot(rt: &ModuleRuntime) -> PolicySnapshot {
-    let now = now_epoch_s();
     // Acquire state and inventory sequentially (never nested) to prevent deadlocks.
     let st_snap = {
         let st = rt.state.lock().await;
@@ -1250,7 +963,7 @@ async fn build_policy_snapshot(rt: &ModuleRuntime) -> PolicySnapshot {
         }
     }
 
-    if !st_snap.enrolled && rt.config.mode != SandboxMode::Managed {
+    if !st_snap.is_managed() && rt.config.mode != SandboxMode::Managed {
         let flags = current_flags(rt);
         let mut policy = if let Some(hub_policy) = &rt.config.policy {
             let raw = serde_json::to_string(hub_policy).unwrap_or_default();
@@ -1306,24 +1019,13 @@ async fn build_policy_snapshot(rt: &ModuleRuntime) -> PolicySnapshot {
         };
     }
 
-    // Managed mode before enrollment (unless hub-api pushed an inline policy).
-    if !st_snap.enrolled && rt.config.policy.is_none() {
-        return PolicySnapshot {
-            policy: EffectivePolicy::default(),
-            etag: None,
-            managed: true,
-            allow_new_sandboxes: false,
-            deny_reason: Some(
-                "managed mode requires enrollment or hub-api policy before starting sandboxes"
-                    .to_string(),
-            ),
-            stop_sandbox_ids: stop_ids.into_iter().collect(),
-        };
-    }
-
-    let (mut allow_new, mut deny_reason) = match st_snap.can_start_new_sandbox(now) {
-        Ok(()) => (true, None),
-        Err(e) => (false, Some(e.to_string())),
+    // Managed mode: refuse until a managed policy has been applied.
+    let (mut allow_new, mut deny_reason) = match &st_snap.policy {
+        Some(_) => (true, None),
+        None => (
+            false,
+            Some("managed policy has not been applied yet".to_string()),
+        ),
     };
 
     let mut policy = st_snap.policy.clone().unwrap_or_default();
@@ -1343,7 +1045,7 @@ async fn build_policy_snapshot(rt: &ModuleRuntime) -> PolicySnapshot {
 
     PolicySnapshot {
         policy,
-        etag: st_snap.etag.clone(),
+        etag: st_snap.policy_etag.clone(),
         managed: true,
         allow_new_sandboxes: allow_new,
         deny_reason,
@@ -1351,225 +1053,6 @@ async fn build_policy_snapshot(rt: &ModuleRuntime) -> PolicySnapshot {
     }
 }
 
-async fn run_sync_cycle(rt: &Arc<ModuleRuntime>) -> Result<(), AiSandboxError> {
-    let start = Instant::now();
-    let (server_url, if_none_match, cred_expires_at) = {
-        let st = rt.state.lock().await;
-        if !st.enrolled {
-            return Ok(());
-        }
-        let url = st
-            .server_url
-            .clone()
-            .or_else(|| rt.config.server_url.clone())
-            .ok_or_else(|| AiSandboxError::Config("missing server_url".to_string()))?;
-        (url, st.http_etag.clone(), st.credential_expires_at_epoch_s)
-    };
-
-    let cred_bytes = rt
-        .host
-        .secrets()
-        .get(CREDENTIAL_SECRET_KEY)
-        .await
-        .map_err(|e| AiSandboxError::Client(format!("missing machine credential: {e}")))?;
-    let mut cred = Zeroizing::new(
-        String::from_utf8(cred_bytes)
-            .map_err(|_| AiSandboxError::Client("invalid utf8 credential".to_string()))?,
-    );
-
-    let client = WaddleAiSandboxClient::new(&server_url)?;
-
-    // Proactive credential rotation when within ROTATE_LEAD_SECS of expiry.
-    let now = now_epoch_s();
-    if let Some(exp) = cred_expires_at
-        && now.saturating_add(ROTATE_LEAD_SECS) >= exp
-        && let Ok(rot) = client.rotate_credential(&cred).await
-    {
-        // Store pending credential durably BEFORE using it, per machine API spec.
-        if rt
-            .host
-            .secrets()
-            .set(PENDING_CREDENTIAL_SECRET_KEY, rot.credential.as_bytes())
-            .await
-            .is_ok()
-        {
-            let new_cred = Zeroizing::new(rot.credential);
-            if rt
-                .host
-                .secrets()
-                .set(CREDENTIAL_SECRET_KEY, new_cred.as_bytes())
-                .await
-                .is_ok()
-            {
-                cred = new_cred;
-                let mut st = rt.state.lock().await;
-                st.credential_expires_at_epoch_s = parse_iso8601_utc_secs(&rot.expires_at);
-                let _ = st.save(&rt.data_dir);
-            }
-        }
-    }
-
-    let sync_res = match client.sync(&cred, if_none_match.as_deref()).await {
-        Err(ApiFailure::Unauthorized { .. }) => {
-            // If a pending credential from an interrupted rotation exists, promote and retry once.
-            if let Ok(pending_bytes) = rt.host.secrets().get(PENDING_CREDENTIAL_SECRET_KEY).await
-                && let Ok(pending_str) = String::from_utf8(pending_bytes)
-            {
-                let pending = Zeroizing::new(pending_str);
-                if rt
-                    .host
-                    .secrets()
-                    .set(CREDENTIAL_SECRET_KEY, pending.as_bytes())
-                    .await
-                    .is_ok()
-                {
-                    let _ = rt
-                        .host
-                        .secrets()
-                        .delete(PENDING_CREDENTIAL_SECRET_KEY)
-                        .await;
-                    cred = pending;
-                    client.sync(&cred, if_none_match.as_deref()).await
-                } else {
-                    Err(ApiFailure::Unauthorized {
-                        message: "Invalid machine credential".to_string(),
-                    })
-                }
-            } else {
-                Err(ApiFailure::Unauthorized {
-                    message: "Invalid machine credential".to_string(),
-                })
-            }
-        }
-        other => other,
-    };
-
-    match sync_res {
-        Ok(SyncOutcome::Modified { data, http_etag }) => {
-            {
-                let mut st = rt.state.lock().await;
-                st.policy = Some(data.policy.clone());
-                st.etag = Some(data.etag);
-                st.http_etag = http_etag;
-                st.poll_interval_s = data.poll_interval_s.max(5);
-                st.max_stale_s = data.max_stale_s.max(60);
-                st.last_sync_epoch_s = Some(now_epoch_s());
-                st.revoked = false;
-                st.last_error = None;
-                st.pending_stops = data.stop_sandbox_ids.into_iter().collect();
-                st.save(&rt.data_dir)?;
-            }
-            let snap = build_policy_snapshot(rt).await;
-            *rt.shared_policy.write().await = snap.policy;
-
-            rt.metrics.sync_total.with_label_values(&["ok"]).inc();
-        }
-        Ok(SyncOutcome::NotModified) => {
-            let mut st = rt.state.lock().await;
-            st.last_sync_epoch_s = Some(now_epoch_s());
-            st.last_error = None;
-            st.save(&rt.data_dir)?;
-
-            rt.metrics
-                .sync_total
-                .with_label_values(&["not_modified"])
-                .inc();
-        }
-        Err(ApiFailure::MachineRevoked) => {
-            {
-                let mut st = rt.state.lock().await;
-                st.revoked = true;
-                st.set_last_error(Some("machine revoked"));
-                st.save(&rt.data_dir)?;
-            }
-            {
-                let mut proxies = rt.proxies.lock().await;
-                for (_, proxy) in proxies.drain() {
-                    proxy.stop();
-                }
-            }
-            {
-                let mut inv = rt.inventory.lock().await;
-                for rec in inv.list() {
-                    if rec.state == "running" {
-                        inv.request_stop(&rec.sandbox_id);
-                    }
-                }
-                inv.save(&rt.data_dir)?;
-            }
-            rt.metrics.sync_total.with_label_values(&["revoked"]).inc();
-            return Err(AiSandboxError::Revoked);
-        }
-        Err(fail) => {
-            let mut st = rt.state.lock().await;
-            st.set_last_error(Some(&fail.to_string()));
-            st.save(&rt.data_dir)?;
-            rt.metrics.sync_total.with_label_values(&["error"]).inc();
-            return Err(AiSandboxError::Client(fail.to_string()));
-        }
-    }
-
-    rt.metrics
-        .sync_latency_seconds
-        .observe(start.elapsed().as_secs_f64());
-
-    // Report status snapshot (sequential locks, never nested).
-    let status_req = {
-        let (applied_etag, last_error) = {
-            let st = rt.state.lock().await;
-            (st.etag.clone(), st.last_error.clone())
-        };
-        let sandboxes = {
-            let inv = rt.inventory.lock().await;
-            inv.status_snapshot()
-        };
-        StatusReportRequest {
-            applied_etag,
-            last_error,
-            sandboxes,
-        }
-    };
-    let _ = client.report_status(&cred, &status_req).await;
-
-    // Drain audit queue in bounded batches, splitting on 413 and dropping bad 400 batches.
-    let mut batch_limit = MAX_AUDIT_BATCH_EVENTS;
-    loop {
-        let (batch, dropped) = {
-            let q = rt.audit_queue.lock().await;
-            q.peek_batch_limited(batch_limit, MAX_AUDIT_BATCH_BYTES)
-        };
-        if batch.is_empty() && dropped == 0 {
-            break;
-        }
-        match client.upload_audit(&cred, &batch, dropped).await {
-            Ok(_) => {
-                let mut q = rt.audit_queue.lock().await;
-                q.ack_batch(batch.len())?;
-                rt.metrics.audit_queue_depth.set(q.len() as i64);
-                batch_limit = MAX_AUDIT_BATCH_EVENTS;
-                if q.is_empty() {
-                    break;
-                }
-            }
-            Err(ApiFailure::PayloadTooLarge { .. }) if batch.len() > 1 => {
-                batch_limit = (batch.len() / 2).max(1);
-            }
-            Err(ApiFailure::InvalidField { .. }) => {
-                let mut q = rt.audit_queue.lock().await;
-                q.drop_rejected_batch(batch.len())?;
-                rt.metrics.audit_queue_depth.set(q.len() as i64);
-                if q.is_empty() {
-                    break;
-                }
-            }
-            Err(_) => break,
-        }
-    }
-
-    Ok(())
-}
-
-#[cfg(unix)]
 fn current_uid() -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata("/proc/self").ok().map(|m| m.uid())
@@ -1587,21 +1070,14 @@ fn runtime_bin_dir(rt: &ModuleRuntime) -> PathBuf {
         .unwrap_or_else(|| rt.data_dir.join("bin"))
 }
 
-fn now_epoch_s() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use penguin_sdk::{EventSink, LogLevel, Logger, Metrics, MetricsError, SecretStore};
+    use penguin_sdk::{
+        EventSink, LogLevel, Logger, Metrics, MetricsError, SecretError, SecretStore,
+    };
     use std::sync::Mutex as StdMutex;
     use tempfile::TempDir;
-    use wiremock::matchers::{method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     struct TestLogger;
     impl Logger for TestLogger {
@@ -1709,90 +1185,6 @@ mod tests {
             }),
             config: Vec::new(),
         })
-    }
-
-    #[tokio::test]
-    async fn enroll_sync_status_and_unenroll_lifecycle() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/api/v1/ai-sandbox/agent/enroll"))
-            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
-                "status": "success",
-                "data": {
-                    "machine_id": "11111111-1111-4111-8111-111111111111",
-                    "credential": "wasm_tok123",
-                    "expires_at": "2027-03-25T10:00:00Z"
-                }
-            })))
-            .mount(&server)
-            .await;
-
-        let effective = EffectivePolicy::default();
-        Mock::given(method("GET"))
-            .and(path("/api/v1/ai-sandbox/agent/sync"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("ETag", "\"http-etag-1\"")
-                    .set_body_json(serde_json::json!({
-                        "status": "success",
-                        "data": {
-                            "policy": effective,
-                            "etag": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                            "poll_interval_s": 300,
-                            "max_stale_s": 604800,
-                            "stop_sandbox_ids": []
-                        }
-                    })),
-            )
-            .mount(&server)
-            .await;
-
-        Mock::given(method("POST"))
-            .and(path("/api/v1/ai-sandbox/agent/status"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "status": "success",
-                "data": { "recorded": 0 }
-            })))
-            .mount(&server)
-            .await;
-
-        let dir = TempDir::new().unwrap();
-        let host = make_host(&dir);
-        let module = AiSandboxModule::new();
-        assert_eq!(module.info().name, "penguin-ai-sandbox");
-        assert!(module.info().license_feature.is_empty());
-
-        module.init(host.clone()).await.unwrap();
-        let mid = module
-            .enroll(&server.uri(), "wase_enroll", "dev-box")
-            .await
-            .unwrap();
-        assert_eq!(mid, "11111111-1111-4111-8111-111111111111");
-
-        let res = module
-            .dispatch(
-                &["policy".to_string(), "show".to_string()],
-                &HashMap::new(),
-                &[],
-            )
-            .await
-            .unwrap();
-        assert_eq!(res.exit_code, 0);
-        let snap: PolicySnapshot = serde_json::from_slice(&res.json).unwrap();
-        assert!(snap.managed);
-        assert!(snap.allow_new_sandboxes);
-
-        module.unenroll().await.unwrap();
-        let res2 = module
-            .dispatch(
-                &["policy".to_string(), "show".to_string()],
-                &HashMap::new(),
-                &[],
-            )
-            .await
-            .unwrap();
-        let snap2: PolicySnapshot = serde_json::from_slice(&res2.json).unwrap();
-        assert!(!snap2.managed);
     }
 
     #[tokio::test]
@@ -1974,7 +1366,7 @@ policy:
     }
 
     #[tokio::test]
-    async fn module_commands_ipc_and_sync_error_paths_work_end_to_end() {
+    async fn module_commands_ipc_and_error_paths_work_end_to_end() {
         let dir = TempDir::new().unwrap();
         let ov_path = dir.path().join("good_ov.yaml");
         std::fs::write(&ov_path, "resources:\n  cpus: 2\n").unwrap();

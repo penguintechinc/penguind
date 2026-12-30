@@ -1,6 +1,6 @@
-//! TLS configuration for [`crate::client::WaddleAiSandboxClient`]: installs the
-//! workspace-pinned `aws-lc-rs` crypto provider and builds a `webpki-roots`
-//! root certificate store.
+//! TLS configuration for the runtime asset downloader in [`crate::installer`]:
+//! installs the workspace-pinned `aws-lc-rs` crypto provider and builds a
+//! `webpki-roots` root certificate store.
 
 use std::sync::OnceLock;
 

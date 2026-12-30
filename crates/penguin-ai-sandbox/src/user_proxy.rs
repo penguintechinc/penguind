@@ -15,9 +15,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use crate::client::AuditEvent;
 use crate::error::AiSandboxError;
 use crate::policy::{EffectivePolicy, check_egress, host_matches, new_uuid_v4, now_utc_z};
+use crate::store::AuditEvent;
 
 const CONNECT_HEADER_MAX_BYTES: usize = 8192;
 const TLS_PEEK_MAX_BYTES: usize = 4096;

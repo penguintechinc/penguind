@@ -9,72 +9,67 @@ use std::path::{Path, PathBuf};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
-use crate::client::{AuditEvent, SandboxStatusItem};
-use crate::config::{DEFAULT_MAX_STALE_S, DEFAULT_POLL_INTERVAL_S};
 use crate::error::AiSandboxError;
-use crate::policy::{EffectivePolicy, sanitize_unsafe_chars};
+use crate::policy::EffectivePolicy;
 
 /// Maximum number of audit events in a single `POST /agent/audit` upload.
 pub const MAX_AUDIT_BATCH_EVENTS: usize = 500;
 /// Conservative body byte ceiling for `POST /agent/audit` (below 2 MiB).
 pub const MAX_AUDIT_BATCH_BYTES: usize = 1_800_000;
-/// Maximum number of sandboxes in a `POST /agent/status` snapshot.
-pub const MAX_STATUS_SANDBOXES: usize = 200;
-
-/// Persistent state for enrollment, last-known policy, and sync status.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CachedPolicyState {
-    /// Whether this machine has enrolled with WaddleAI.
-    pub enrolled: bool,
-    /// Assigned machine UUID from WaddleAI.
-    pub machine_id: Option<String>,
-    /// WaddleAI base URL used at enrollment.
-    pub server_url: Option<String>,
-    /// Policy-only SHA-256 hex digest (`applied_etag`).
-    pub etag: Option<String>,
-    /// HTTP `ETag` header from the last `200` sync response.
-    pub http_etag: Option<String>,
-    /// Last good effective policy received from WaddleAI.
-    pub policy: Option<EffectivePolicy>,
-    /// UNIX epoch seconds of the last successful `200` or `304` sync.
-    pub last_sync_epoch_s: Option<i64>,
-    /// Poll interval advertised by WaddleAI.
-    pub poll_interval_s: u64,
-    /// Staleness ceiling advertised by WaddleAI.
-    pub max_stale_s: u64,
-    /// Set to `true` when WaddleAI returns `410 Machine revoked`.
-    pub revoked: bool,
-    /// Last error summary (sanitized, max 500 chars).
-    pub last_error: Option<String>,
-    /// Sandbox IDs with pending stop requests from WaddleAI.
-    #[serde(default)]
-    pub pending_stops: BTreeSet<String>,
-    /// UNIX epoch seconds when the current machine credential expires.
-    #[serde(default)]
-    pub credential_expires_at_epoch_s: Option<i64>,
+/// One egress audit event recorded by the user-side egress proxy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEvent {
+    /// Canonical lowercase UUID v4.
+    pub event_id: String,
+    /// ISO-8601 timestamp with offset (`Z` or `±hh:mm`).
+    pub occurred_at: String,
+    /// Sandbox ID that generated this event.
+    pub sandbox_id: String,
+    /// Destination host, or `None`.
+    pub host: Option<String>,
+    /// Destination TCP port (`1..=65535`).
+    pub port: u16,
+    /// Whether the connection was allowed.
+    pub allowed: bool,
+    /// Denial or allow reason, or `None`.
+    pub reason: Option<String>,
+    /// Client binary path from `/proc`, if known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binary_path: Option<String>,
+    /// Matched policy rule, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_rule: Option<String>,
 }
 
-impl Default for CachedPolicyState {
-    fn default() -> Self {
-        Self {
-            enrolled: false,
-            machine_id: None,
-            server_url: None,
-            etag: None,
-            http_etag: None,
-            policy: None,
-            last_sync_epoch_s: None,
-            poll_interval_s: DEFAULT_POLL_INTERVAL_S,
-            max_stale_s: DEFAULT_MAX_STALE_S,
-            revoked: false,
-            last_error: None,
-            pending_stops: BTreeSet::new(),
-            credential_expires_at_epoch_s: None,
-        }
-    }
+/// Persistent policy state: the managed flag and the last good managed policy.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CachedPolicyState {
+    /// Set once a managed policy has been accepted from penguind's config.
+    /// A managed machine stays managed until an administrator resets it.
+    #[serde(default)]
+    pub managed: bool,
+    /// Legacy enrollment flag from state files written before the direct
+    /// WaddleAI connection was removed. Read only, so an old file cannot
+    /// silently turn a managed machine into an unmanaged one.
+    #[serde(default, rename = "enrolled")]
+    pub legacy_enrolled: bool,
+    /// Last good managed policy compiled from the config.
+    #[serde(default)]
+    pub policy: Option<EffectivePolicy>,
+    /// `policy_etag` the last good policy was accepted with.
+    #[serde(default)]
+    pub policy_etag: Option<String>,
+    /// Sandbox IDs with pending stop requests.
+    #[serde(default)]
+    pub pending_stops: BTreeSet<String>,
 }
 
 impl CachedPolicyState {
+    /// True when this machine is governed by a managed policy (fail closed).
+    pub fn is_managed(&self) -> bool {
+        self.managed || self.legacy_enrolled
+    }
+
     /// Loads cached policy state from `dir/policy_state.json`, or returns default
     /// if the file does not exist yet.
     pub fn load(dir: &Path) -> Result<Self, AiSandboxError> {
@@ -92,43 +87,6 @@ impl CachedPolicyState {
         let path = dir.join("policy_state.json");
         let bytes = serde_json::to_vec_pretty(self)?;
         write_atomic_private(&path, &bytes)
-    }
-
-    /// Returns `true` if `enrolled` and the time since `last_sync_epoch_s`
-    /// exceeds `max_stale_s`.
-    pub fn is_stale_at(&self, now_epoch_s: i64) -> bool {
-        if !self.enrolled {
-            return false;
-        }
-        match self.last_sync_epoch_s {
-            Some(last) => now_epoch_s.saturating_sub(last) > self.max_stale_s as i64,
-            None => true,
-        }
-    }
-
-    /// Checks whether a new sandbox may be started at `now_epoch_s`.
-    pub fn can_start_new_sandbox(&self, now_epoch_s: i64) -> Result<(), AiSandboxError> {
-        if self.revoked {
-            return Err(AiSandboxError::Revoked);
-        }
-        if self.enrolled {
-            if self.policy.is_none() {
-                return Err(AiSandboxError::Policy(
-                    "enrolled machine has no cached policy yet".to_string(),
-                ));
-            }
-            if self.is_stale_at(now_epoch_s) {
-                return Err(AiSandboxError::PolicyStale {
-                    max_stale_s: self.max_stale_s,
-                });
-            }
-        }
-        Ok(())
-    }
-
-    /// Sets `last_error`, scrubbing unsafe chars and capping at 500 chars.
-    pub fn set_last_error(&mut self, msg: Option<&str>) {
-        self.last_error = msg.map(|m| sanitize_unsafe_chars(m, 500));
     }
 }
 
@@ -392,23 +350,6 @@ impl SandboxInventory {
             .filter(|r| r.state == "running")
             .count()
     }
-
-    /// Builds a `POST /agent/status` snapshot (running sandboxes first, capped
-    /// at [`MAX_STATUS_SANDBOXES`]).
-    pub fn status_snapshot(&self) -> Vec<SandboxStatusItem> {
-        let mut items: Vec<&SandboxRecord> = self.entries.values().collect();
-        items.sort_by_key(|r| r.state != "running");
-        items
-            .into_iter()
-            .take(MAX_STATUS_SANDBOXES)
-            .map(|r| SandboxStatusItem {
-                sandbox_id: r.sandbox_id.clone(),
-                agent: r.agent.clone(),
-                state: r.state.clone(),
-                started_at: r.started_at.clone(),
-            })
-            .collect()
-    }
 }
 
 /// Writes `bytes` to `path` via a temp file in the same directory and `0600`
@@ -480,28 +421,5 @@ mod tests {
         assert_eq!(dropped, 1);
         assert_eq!(batch.len(), 2);
         assert_eq!(batch[0].event_id, "00000000-0000-4000-8000-000000000002");
-    }
-
-    #[test]
-    fn stale_and_revoked_gates_refuse_new_sandboxes() {
-        let mut st = CachedPolicyState::default();
-        // Unenrolled (unmanaged) allows starting.
-        assert!(st.can_start_new_sandbox(1_000_000).is_ok());
-
-        st.enrolled = true;
-        st.policy = Some(EffectivePolicy::default());
-        st.last_sync_epoch_s = Some(1_000);
-        st.max_stale_s = 604_800;
-        assert!(st.can_start_new_sandbox(1_000 + 604_800).is_ok());
-        assert!(matches!(
-            st.can_start_new_sandbox(1_000 + 604_801),
-            Err(AiSandboxError::PolicyStale { .. })
-        ));
-
-        st.revoked = true;
-        assert!(matches!(
-            st.can_start_new_sandbox(1_000),
-            Err(AiSandboxError::Revoked)
-        ));
     }
 }

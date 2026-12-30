@@ -368,6 +368,14 @@ pub fn apply_managed_overlay(
 /// Compiles an [`EffectivePolicy`] from a local policy file in unmanaged mode.
 pub fn compile_unmanaged_policy(raw: &str) -> Result<EffectivePolicy, AiSandboxError> {
     let input: LocalPolicyInput = serde_norway::from_str(raw)?;
+    compile_policy_input(input)
+}
+
+/// Compiles an [`EffectivePolicy`] from an already-parsed policy document.
+///
+/// Used for both the managed policy delivered in module config and local
+/// policy files. Sections that are absent compile to empty lists.
+pub fn compile_policy_input(input: LocalPolicyInput) -> Result<EffectivePolicy, AiSandboxError> {
     if let Some(ver) = input.version
         && ver != 1
     {

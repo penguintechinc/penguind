@@ -13,10 +13,10 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio_util::sync::CancellationToken;
 
-use crate::client::AuditEvent;
 use crate::error::AiSandboxError;
 use crate::plugins::{McpIsolationMode, McpOsIsolationPlan};
 use crate::policy::{EffectivePolicy, FsAccess};
+use crate::store::AuditEvent;
 use penguin_sdk::{BrokerRequest, BrokerResponse};
 
 /// Maximum single-line IPC message size (1 MiB) to prevent unbounded memory growth.

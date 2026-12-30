@@ -16,7 +16,6 @@
 //!   peer-UID-checked Unix socket to the user component.
 
 pub mod broker;
-pub mod client;
 pub mod config;
 pub mod error;
 pub mod flags;

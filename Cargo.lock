@@ -3464,7 +3464,6 @@ dependencies = [
  "tracing",
  "webpki-roots",
  "wiremock",
- "zeroize",
 ]
 
 [[package]]

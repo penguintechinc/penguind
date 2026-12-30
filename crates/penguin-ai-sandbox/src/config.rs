@@ -9,8 +9,6 @@ use crate::error::AiSandboxError;
 use crate::plugins::McpIsolationMode;
 use crate::policy::LocalPolicyInput;
 
-/// Default poll interval advertised before the first WaddleAI sync (seconds).
-pub const DEFAULT_POLL_INTERVAL_S: u64 = 300;
 /// Default offline staleness ceiling (7 days, in seconds).
 pub const DEFAULT_MAX_STALE_S: u64 = 604_800;
 /// Default bounded on-disk audit queue capacity (events).
@@ -20,13 +18,13 @@ pub const DEFAULT_AUDIT_QUEUE_CAPACITY: usize = 10_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SandboxMode {
-    /// Enrolled machines run in managed mode; unenrolled machines run in
-    /// unmanaged mode using local policy files.
+    /// Managed when penguind supplies a policy; otherwise unmanaged local mode.
     #[default]
     Auto,
-    /// Require WaddleAI enrollment; refuse sandboxes until enrolled.
+    /// Require a policy from penguind; refuse sandboxes without one.
     Managed,
-    /// Local-only mode using local policy/overlay files; never contacts WaddleAI.
+    /// Local-only mode using local policy/overlay files. Refused on a machine
+    /// that is already managed.
     Unmanaged,
 }
 
@@ -36,22 +34,16 @@ pub enum SandboxMode {
 pub struct ModuleConfig {
     /// Operating mode (`auto`, `managed`, or `unmanaged`).
     pub mode: SandboxMode,
-    /// Base URL of the WaddleAI management server (e.g. `https://ai.penguintech.io`).
-    pub server_url: Option<String>,
     /// Optional path to a local policy file used in unmanaged mode.
     pub local_policy_path: Option<String>,
     /// Optional list of local overlay YAML/JSON file paths.
     pub local_overlays: Vec<String>,
-    /// Fallback poll interval in seconds before WaddleAI supplies `poll_interval_s`.
-    pub poll_interval_s: u64,
     /// Fallback staleness ceiling in seconds before WaddleAI supplies `max_stale_s`.
     pub max_stale_s: u64,
     /// Maximum number of queued audit events persisted on disk.
     pub audit_queue_capacity: usize,
     /// Optional Unix socket path for system <-> user component IPC.
     pub user_socket_path: Option<String>,
-    /// Optional PEM-encoded CA certificate path for self-hosted/test WaddleAI TLS.
-    pub tls_ca_pem_path: Option<String>,
     /// Directory where `runsc`, helper binaries, and `g<agent>` wrappers are
     /// installed (defaults to `<data_dir>/bin`).
     pub runtime_bin_dir: Option<String>,
@@ -79,14 +71,11 @@ impl Default for ModuleConfig {
     fn default() -> Self {
         Self {
             mode: SandboxMode::Auto,
-            server_url: None,
             local_policy_path: None,
             local_overlays: Vec::new(),
-            poll_interval_s: DEFAULT_POLL_INTERVAL_S,
             max_stale_s: DEFAULT_MAX_STALE_S,
             audit_queue_capacity: DEFAULT_AUDIT_QUEUE_CAPACITY,
             user_socket_path: None,
-            tls_ca_pem_path: None,
             runtime_bin_dir: None,
             runtime_asset_dir: None,
             auto_install_runtime: true,
@@ -113,11 +102,6 @@ impl ModuleConfig {
 
     /// Validates numeric bounds on the parsed configuration.
     pub fn validate(&self) -> Result<(), AiSandboxError> {
-        if self.poll_interval_s == 0 {
-            return Err(AiSandboxError::Config(
-                "poll_interval_s must be at least 1".to_string(),
-            ));
-        }
         if self.max_stale_s == 0 {
             return Err(AiSandboxError::Config(
                 "max_stale_s must be at least 1".to_string(),
@@ -148,9 +132,6 @@ pub const CONFIG_SCHEMA: &[u8] = br#"{
       "enum": ["auto", "managed", "unmanaged"],
       "default": "auto"
     },
-    "server_url": {
-      "type": ["string", "null"]
-    },
     "local_policy_path": {
       "type": ["string", "null"]
     },
@@ -158,11 +139,6 @@ pub const CONFIG_SCHEMA: &[u8] = br#"{
       "type": "array",
       "items": { "type": "string" },
       "default": []
-    },
-    "poll_interval_s": {
-      "type": "integer",
-      "minimum": 1,
-      "default": 300
     },
     "max_stale_s": {
       "type": "integer",
@@ -175,9 +151,6 @@ pub const CONFIG_SCHEMA: &[u8] = br#"{
       "default": 10000
     },
     "user_socket_path": {
-      "type": ["string", "null"]
-    },
-    "tls_ca_pem_path": {
       "type": ["string", "null"]
     },
     "runtime_bin_dir": {
@@ -239,8 +212,38 @@ mod tests {
     }
 
     #[test]
-    fn zero_poll_interval_is_rejected() {
-        let err = ModuleConfig::from_bytes(b"poll_interval_s: 0\n").unwrap_err();
-        assert!(err.to_string().contains("poll_interval_s"));
+    fn direct_waddleai_keys_are_rejected() {
+        // The module has no WaddleAI URL, credential, or TLS trust settings:
+        // policy arrives only from penguind via HostServices::config().
+        for key in [
+            "server_url: https://ai.example\n",
+            "poll_interval_s: 300\n",
+            "tls_ca_pem_path: /tmp/ca.pem\n",
+        ] {
+            assert!(
+                ModuleConfig::from_bytes(key.as_bytes()).is_err(),
+                "config key must be refused: {key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn schema_rejects_direct_waddleai_keys() {
+        let schema_val: serde_json::Value =
+            serde_json::from_slice(CONFIG_SCHEMA).expect("valid schema json");
+        let validator = jsonschema::validator_for(&schema_val).expect("schema compiles");
+        let keys = [
+            ("server_url", serde_json::json!("https://ai.example")),
+            ("poll_interval_s", serde_json::json!(300)),
+            ("tls_ca_pem_path", serde_json::json!("/tmp/ca.pem")),
+        ];
+        for (key, value) in keys {
+            let mut obj = serde_json::Map::new();
+            obj.insert(key.to_string(), value);
+            assert!(
+                !validator.is_valid(&serde_json::Value::Object(obj)),
+                "schema must reject {key}"
+            );
+        }
     }
 }
