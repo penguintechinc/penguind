@@ -36,4 +36,8 @@ pub enum PluginError {
     /// failed.
     #[error("failed to connect to host services: {0}")]
     HostConnect(String),
+
+    /// The host was reached but did not return the module's config.
+    #[error("failed to fetch module config from host: {0}")]
+    HostConfig(String),
 }

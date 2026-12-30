@@ -6,7 +6,7 @@
 
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use tokio::sync::{oneshot, watch};
 use tokio_stream::Stream;
@@ -50,6 +50,8 @@ fn require_v1(api_version: &str) -> Result<(), Status> {
 pub struct ModuleServiceImpl {
     pub module: Arc<dyn Module>,
     pub ready: watch::Receiver<bool>,
+    /// Set when the host's config could not be fetched; `start` reports it.
+    pub host_error: Arc<OnceLock<String>>,
 }
 
 impl ModuleServiceImpl {
@@ -99,9 +101,12 @@ impl ModuleService for ModuleServiceImpl {
     ) -> Result<Response<pb::StartResponse>, Status> {
         require_v1(&request.into_inner().api_version)?;
         self.wait_ready().await;
-        let error = match self.module.start().await {
-            Ok(()) => String::new(),
-            Err(e) => e.message,
+        let error = match self.host_error.get() {
+            Some(error) => error.clone(),
+            None => match self.module.start().await {
+                Ok(()) => String::new(),
+                Err(e) => e.message,
+            },
         };
         Ok(Response::new(pb::StartResponse { error }))
     }
@@ -242,5 +247,95 @@ impl GrpcStdio for StdioImpl {
         _request: Request<()>,
     ) -> Result<Response<Self::StreamStdioStream>, Status> {
         Err(Status::unimplemented("stdio forwarding not implemented"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::SystemTime;
+
+    use super::*;
+    use crate::error::ModuleError;
+    use crate::{
+        CommandResult, CommandSpec, HealthLevel, HealthReport, HostServices, ModuleInfo,
+        ModuleState, Status as SdkStatus,
+    };
+
+    #[derive(Default)]
+    struct Probe {
+        started: AtomicBool,
+    }
+
+    #[tonic::async_trait]
+    impl Module for Probe {
+        fn info(&self) -> ModuleInfo {
+            ModuleInfo {
+                name: "probe".to_string(),
+                version: "0".to_string(),
+                description: String::new(),
+                license_feature: String::new(),
+            }
+        }
+        async fn init(&self, _host: Arc<dyn HostServices>) -> Result<(), ModuleError> {
+            Ok(())
+        }
+        async fn start(&self) -> Result<(), ModuleError> {
+            self.started.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn stop(&self) -> Result<(), ModuleError> {
+            Ok(())
+        }
+        async fn status(&self) -> Result<SdkStatus, ModuleError> {
+            Ok(SdkStatus {
+                state: ModuleState::Running,
+                detail: HashMap::new(),
+            })
+        }
+        async fn health(&self) -> HealthReport {
+            HealthReport {
+                level: HealthLevel::Healthy,
+                message: String::new(),
+                checked_at: SystemTime::now(),
+            }
+        }
+        fn commands(&self) -> Vec<CommandSpec> {
+            Vec::new()
+        }
+        async fn dispatch(
+            &self,
+            _path: &[String],
+            _flags: &HashMap<String, String>,
+            _args: &[String],
+        ) -> Result<CommandResult, ModuleError> {
+            Ok(CommandResult::default())
+        }
+        fn config_schema(&self) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn start_fails_without_starting_when_the_config_was_not_fetched() {
+        let module = Arc::new(Probe::default());
+        let (_tx, ready) = watch::channel(true);
+        let host_error = Arc::new(OnceLock::new());
+        host_error.set("no config".to_string()).unwrap();
+        let service = ModuleServiceImpl {
+            module: Arc::clone(&module) as Arc<dyn Module>,
+            ready,
+            host_error,
+        };
+        let response = service
+            .start(Request::new(pb::StartRequest {
+                api_version: API_VERSION.to_string(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.error, "no config");
+        assert!(!module.started.load(Ordering::SeqCst));
     }
 }

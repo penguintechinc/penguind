@@ -39,6 +39,7 @@ use penguin_proto::sdk::v1::host_service_client::HostServiceClient;
 use crate::convert::API_VERSION;
 use crate::error::{MetricsError, SecretError};
 use crate::host::{Event, EventSink, HostServices, LicenseChecker, LogLevel, Logger, Metrics};
+use crate::plugin::error::PluginError;
 
 /// Maps a `SecretsGet` wire error message back to a typed [`SecretError`].
 /// The host sends the exact string `"not found"` for a missing key — see
@@ -85,18 +86,17 @@ pub struct RemoteHostServices {
 impl RemoteHostServices {
     /// Connects to the host's `HostService` over `channel` and prefetches
     /// the values [`HostServices`]'s synchronous accessors need cached.
-    /// Every prefetch degrades to an empty/default value on RPC failure
-    /// rather than aborting the connection — a host that answers some calls
-    /// but not others is still more useful than falling all the way back to
-    /// [`NoopHostServices`].
-    pub async fn connect(channel: Channel) -> RemoteHostServices {
+    /// A failed `Config` fetch is an error: empty bytes mean "no config", so
+    /// defaulting would run the module on settings the operator did not
+    /// choose. The data dir and license tier still degrade to defaults.
+    pub async fn connect(channel: Channel) -> Result<RemoteHostServices, PluginError> {
         let client = HostServiceClient::new(channel);
 
-        let config = fetch_config(client.clone()).await;
+        let config = fetch_config(client.clone()).await?;
         let data_dir = fetch_data_dir(client.clone()).await;
         let tier = fetch_license_tier(client.clone()).await;
 
-        RemoteHostServices {
+        Ok(RemoteHostServices {
             logger: Arc::new(RemoteLogger {
                 client: client.clone(),
             }),
@@ -112,7 +112,7 @@ impl RemoteHostServices {
             events: Arc::new(RemoteEventSink { client }),
             config,
             data_dir,
-        }
+        })
     }
 }
 
@@ -140,14 +140,15 @@ impl HostServices for RemoteHostServices {
     }
 }
 
-async fn fetch_config(mut client: HostServiceClient<Channel>) -> Vec<u8> {
+async fn fetch_config(mut client: HostServiceClient<Channel>) -> Result<Vec<u8>, PluginError> {
     let request = pb::ConfigRequest {
         api_version: API_VERSION.to_string(),
     };
-    let Ok(response) = client.config(request).await else {
-        return Vec::new();
-    };
-    response.into_inner().config
+    let response = client
+        .config(request)
+        .await
+        .map_err(|status| PluginError::HostConfig(status.to_string()))?;
+    Ok(response.into_inner().config)
 }
 
 async fn fetch_data_dir(mut client: HostServiceClient<Channel>) -> PathBuf {

@@ -36,14 +36,15 @@
 //!    own) and exit.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use rand::Rng as _;
 use rustls::pki_types::CertificateDer;
 use tokio::net::UnixListener;
 use tokio::sync::{oneshot, watch};
-use tonic::transport::Server;
+use tokio::time::Instant;
+use tonic::transport::{Channel, Server};
 
 use penguin_proto::goplugin;
 use penguin_proto::sdk::v1::module_service_server::ModuleServiceServer;
@@ -132,9 +133,11 @@ async fn serve_async(module: Arc<dyn Module>) {
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let broker_state = BrokerState::new();
 
+    let host_error = Arc::new(OnceLock::new());
     let module_service = ModuleServiceImpl {
         module: Arc::clone(&module),
         ready: ready_rx,
+        host_error: Arc::clone(&host_error),
     };
     let controller_service = ControllerImpl::new(shutdown_tx);
     let broker_service = BrokerService(Arc::clone(&broker_state));
@@ -164,6 +167,7 @@ async fn serve_async(module: Arc<dyn Module>) {
         identity,
         host_cert,
         ready_tx,
+        host_error,
     ));
 
     let _ = server_handle.await;
@@ -171,65 +175,86 @@ async fn serve_async(module: Arc<dyn Module>) {
 
 /// Dials the host's `HostService` (or degrades to a no-op), calls
 /// [`Module::init`], and opens the readiness gate every `ModuleServiceImpl`
-/// handler but `info`/`commands`/`config_schema` is waiting on.
+/// handler but `info`/`commands`/`config_schema` is waiting on. When the host
+/// is reachable but its config cannot be fetched, `init` is not called and
+/// `host_error` makes `start` fail.
 async fn run_init_sequence(
     module: Arc<dyn Module>,
     broker_state: Arc<BrokerState>,
     identity: PluginIdentity,
     host_cert: CertificateDer<'static>,
     ready_tx: watch::Sender<bool>,
+    host_error: Arc<OnceLock<String>>,
 ) {
-    let host_services = build_host_services_or_noop(broker_state, &identity, host_cert).await;
-    if let Err(e) = module.init(host_services).await {
-        // A module whose init fails must still become "usable" — it is
-        // responsible for reporting its own broken state through
-        // `status()`/`health()`; the alternative (never opening the
-        // readiness gate) would hang every RPC forever instead.
-        tracing::warn!(error = %e, "Module::init returned an error; module will still be served");
+    match build_host_services_or_noop(broker_state, &identity, host_cert).await {
+        Ok(host_services) => {
+            if let Err(e) = module.init(host_services).await {
+                // A module whose init fails must still become "usable" — it is
+                // responsible for reporting its own broken state through
+                // `status()`/`health()`; the alternative (never opening the
+                // readiness gate) would hang every RPC forever instead.
+                tracing::warn!(error = %e, "Module::init returned an error; module will still be served");
+            }
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "module not initialised");
+            // The only writer, so the cell cannot already be set.
+            let _ = host_error.set(e.to_string());
+        }
     }
     let _ = ready_tx.send(true);
 }
 
-/// Attempts the broker id=1 dial, TLS connect, and `HostServices` prefetch
-/// within [`HOST_SERVICES_TIMEOUT`]; on any failure, logs why and returns
-/// [`NoopHostServices`] instead. This is the graceful-degradation path that
-/// makes loading under the frozen Go daemon possible: that host serves this
-/// leg in plaintext, so our TLS ClientHello is rejected — never a crash, and
-/// never a hang past the timeout.
+/// Attempts the broker id=1 dial and TLS connect within
+/// [`HOST_SERVICES_TIMEOUT`]; if the host cannot be reached, logs why and
+/// returns [`NoopHostServices`] instead. This is the graceful-degradation
+/// path that makes loading under the frozen Go daemon possible: that host
+/// serves this leg in plaintext, so our TLS ClientHello is rejected — never a
+/// crash, and never a hang past the timeout. A host that accepts the
+/// connection but cannot deliver the config is an error instead.
 async fn build_host_services_or_noop(
     broker_state: Arc<BrokerState>,
     identity: &PluginIdentity,
     host_cert: CertificateDer<'static>,
-) -> Arc<dyn HostServices> {
-    let attempt = connect_host_services(broker_state, identity, host_cert);
-    match tokio::time::timeout(HOST_SERVICES_TIMEOUT, attempt).await {
-        Ok(Ok(host_services)) => host_services,
+) -> Result<Arc<dyn HostServices>, PluginError> {
+    let deadline = Instant::now() + HOST_SERVICES_TIMEOUT;
+    let attempt = connect_host(broker_state, identity, host_cert);
+    match tokio::time::timeout_at(deadline, attempt).await {
+        Ok(Ok(channel)) => remote_host_services(channel, deadline).await,
         Ok(Err(e)) => {
             tracing::warn!(error = %e, "HostService broker leg unavailable; degrading to no-op HostServices");
-            Arc::new(NoopHostServices::new())
+            Ok(Arc::new(NoopHostServices::new()))
         }
         Err(_) => {
             tracing::warn!(
                 "HostService broker leg dial timed out; degrading to no-op HostServices"
             );
-            Arc::new(NoopHostServices::new())
+            Ok(Arc::new(NoopHostServices::new()))
         }
     }
 }
 
-async fn connect_host_services(
+async fn connect_host(
     broker_state: Arc<BrokerState>,
     identity: &PluginIdentity,
     host_cert: CertificateDer<'static>,
-) -> Result<Arc<dyn HostServices>, PluginError> {
+) -> Result<Channel, PluginError> {
     let socket_path = broker_state.dial(HOST_SERVICE_BROKER_ID).await?;
     let connect = broker::connect_host_channel(socket_path, identity, host_cert);
-    let channel = tokio::time::timeout(broker::CONNECT_TIMEOUT, connect)
+    tokio::time::timeout(broker::CONNECT_TIMEOUT, connect)
         .await
-        .map_err(|_| {
-            PluginError::HostConnect("TLS connect to HostService timed out".to_string())
-        })??;
-    let remote = RemoteHostServices::connect(channel).await;
+        .map_err(|_| PluginError::HostConnect("TLS connect to HostService timed out".to_string()))?
+}
+
+/// Prefetches over a connected `channel`; failing or running past `deadline`
+/// is an error.
+async fn remote_host_services(
+    channel: Channel,
+    deadline: Instant,
+) -> Result<Arc<dyn HostServices>, PluginError> {
+    let remote = tokio::time::timeout_at(deadline, RemoteHostServices::connect(channel))
+        .await
+        .map_err(|_| PluginError::HostConfig("timed out".to_string()))??;
     Ok(Arc::new(remote))
 }
 
@@ -315,4 +340,29 @@ fn set_private_permissions(dir: &std::path::Path) -> Result<(), PluginError> {
     use std::os::unix::fs::PermissionsExt as _;
     let permissions = std::fs::Permissions::from_mode(0o700);
     std::fs::set_permissions(dir, permissions).map_err(|e| PluginError::Listener(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_failed_config_fetch_is_an_error_not_an_empty_config() {
+        let channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let res = remote_host_services(channel, deadline).await;
+        assert!(matches!(res, Err(PluginError::HostConfig(_))));
+    }
+
+    #[tokio::test]
+    async fn a_hung_config_fetch_is_an_error_not_a_no_op_host() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let channel = tonic::transport::Endpoint::from_shared(url)
+            .unwrap()
+            .connect_lazy();
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let res = remote_host_services(channel, deadline).await;
+        assert!(matches!(res, Err(PluginError::HostConfig(_))));
+    }
 }
