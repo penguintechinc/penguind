@@ -962,9 +962,8 @@ impl Module for AiSandboxModule {
                          remove the managed policy first (dispatch has no caller identity)",
                     ));
                 }
-                let _ = self.stop().await;
-                // Stopping dropped the automatic install, but a thread of it
-                // may still be writing.
+                // The lock first: it keeps the automatic install out, and a
+                // busy one then ends this with the module untouched.
                 let Ok(_installing) =
                     tokio::time::timeout(INSTALL_WAIT, rt.install_lock.lock()).await
                 else {
@@ -972,24 +971,14 @@ impl Module for AiSandboxModule {
                         "an install is still writing the runtime; try uninstall again",
                     ));
                 };
-                let removed = uninstall_runtime(&runtime_bin_dir(rt));
-                rt.runtime.check().await;
-                removed.map_err(|e| ModuleError::new(e.to_string()))?;
-                // Ours to remove only if we chose it, and only if empty.
-                if rt.config.runtime_bin_dir.is_none() {
-                    let dir = runtime_bin_dir(rt);
-                    if let Err(e) = std::fs::remove_dir(&dir)
-                        && !matches!(
-                            e.kind(),
-                            std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
-                        )
-                    {
-                        return Err(ModuleError::new(format!(
-                            "could not remove {}: {e}",
-                            dir.display()
-                        )));
-                    }
+                // Removed while the module still runs, so that a failure does
+                // not cost the sandboxes their proxies.
+                let removed = remove_runtime(rt);
+                if removed.is_ok() {
+                    let _ = self.stop().await;
                 }
+                rt.runtime.check().await;
+                removed?;
                 Ok(CommandResult {
                     output: "uninstalled gVisor runtime and wrappers\n".to_string(),
                     json: Vec::new(),
@@ -2012,6 +2001,26 @@ async fn build_policy_snapshot(rt: &ModuleRuntime) -> PolicySnapshot {
 
 fn current_flags(rt: &ModuleRuntime) -> ResolvedFlags {
     ResolvedFlags::from_license(rt.host.license().as_ref())
+}
+
+/// Removes the runtime, and the directory if it was this module that chose it
+/// and nothing else is in it. Callers hold the install lock.
+fn remove_runtime(rt: &ModuleRuntime) -> Result<(), ModuleError> {
+    let dir = runtime_bin_dir(rt);
+    uninstall_runtime(&dir).map_err(|e| ModuleError::new(e.to_string()))?;
+    if rt.config.runtime_bin_dir.is_none()
+        && let Err(e) = std::fs::remove_dir(&dir)
+        && !matches!(
+            e.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+        )
+    {
+        return Err(ModuleError::new(format!(
+            "could not remove {}: {e}",
+            dir.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Repairs the runtime directory, if it is the default one.
@@ -3659,6 +3668,52 @@ policy:
         );
         drop(running);
         uninstall.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn uninstall_leaves_the_module_running_while_it_waits() {
+        let dir = TempDir::new().unwrap();
+        let module = started(&dir, "").await;
+        let lock = Arc::clone(&module.rt().unwrap().install_lock);
+        let running = lock.lock_owned().await;
+        let (path, flags) = (["uninstall".to_string()], HashMap::new());
+        let waited = tokio::time::timeout(
+            Duration::from_millis(300),
+            module.dispatch(&path, &flags, &[]),
+        )
+        .await;
+        assert!(waited.is_err(), "uninstall did not wait");
+        assert!(module.running.load(Ordering::SeqCst), "stopped too early");
+        drop(running);
+    }
+
+    #[tokio::test]
+    async fn a_failed_uninstall_leaves_the_module_running() {
+        let dir = TempDir::new().unwrap();
+        let module = started(&dir, "").await;
+        // Not a directory, so nothing can be removed from it.
+        if dir.path().join("bin").exists() {
+            std::fs::remove_dir_all(dir.path().join("bin")).unwrap();
+        }
+        std::fs::write(dir.path().join("bin"), b"in the way").unwrap();
+        let path = ["uninstall".to_string()];
+        module
+            .dispatch(&path, &HashMap::new(), &[])
+            .await
+            .expect_err("uninstall of a file succeeded");
+        assert!(module.running.load(Ordering::SeqCst));
+        assert!(!module.rt().unwrap().stopped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn uninstall_stops_the_module() {
+        let dir = TempDir::new().unwrap();
+        let module = started(&dir, "").await;
+        module
+            .dispatch(&["uninstall".to_string()], &HashMap::new(), &[])
+            .await
+            .unwrap();
+        assert!(!module.running.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
