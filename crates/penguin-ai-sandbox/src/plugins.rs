@@ -569,23 +569,94 @@ pub struct InstalledPlugin {
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct PluginRegistry {
     plugins: BTreeMap<String, InstalledPlugin>,
+    /// Stored entries that cannot be read, kept so that saving does not
+    /// destroy them.
+    #[serde(skip)]
+    unreadable: BTreeMap<String, serde_json::Value>,
+    /// Why each entry that failed the checks at load is not in use.
+    #[serde(skip)]
+    faults: BTreeMap<String, String>,
+}
+
+/// The stored file, before any entry is trusted.
+#[derive(Deserialize, Serialize)]
+struct StoredPlugins {
+    plugins: BTreeMap<String, serde_json::Value>,
+}
+
+/// Holds a stored entry to what `install` would have accepted.
+fn validate_stored_plugin(
+    key: &str,
+    plugin: &InstalledPlugin,
+    os: &str,
+    arch: &str,
+) -> Result<(), String> {
+    if key != plugin.manifest.name {
+        return Err("stored under a name that is not the manifest's".to_string());
+    }
+    validate_plugin_manifest(&plugin.manifest).map_err(|e| e.to_string())?;
+    if !plugin.manifest.targets.supports(os, arch) {
+        return Err(format!("does not support {os}/{arch}"));
+    }
+    if plugin.sha256.len() != 64 || !plugin.sha256.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err("the recorded manifest hash is not a SHA-256".to_string());
+    }
+    Ok(())
 }
 
 impl PluginRegistry {
-    /// Loads `dir/plugins.json` or returns an empty registry.
+    /// Loads `dir/plugins.json` or returns an empty registry. Each entry is
+    /// checked again: one that fails is disabled and listed by
+    /// [`PluginRegistry::warnings`], and the others are unaffected.
     pub fn load(dir: &Path) -> Result<Self, AiSandboxError> {
         let path = dir.join("plugins.json");
         if !path.exists() {
             return Ok(Self::default());
         }
-        let bytes = fs::read(&path)?;
-        Ok(serde_json::from_slice(&bytes)?)
+        let stored: StoredPlugins = serde_json::from_slice(&fs::read(&path)?)?;
+        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+        let mut reg = Self::default();
+        for (key, value) in stored.plugins {
+            let fault = match InstalledPlugin::deserialize(&value) {
+                Ok(mut plugin) => {
+                    let fault = validate_stored_plugin(&key, &plugin, os, arch).err();
+                    plugin.enabled &= fault.is_none();
+                    reg.plugins.insert(key.clone(), plugin);
+                    fault
+                }
+                Err(err) => {
+                    reg.unreadable.insert(key.clone(), value);
+                    Some(format!("unreadable entry: {err}"))
+                }
+            };
+            if let Some(why) = fault {
+                tracing::warn!(plugin = ?key, reason = %why, "stored plugin disabled");
+                reg.faults.insert(key, why);
+            }
+        }
+        Ok(reg)
+    }
+
+    /// One line for each stored plugin that is not in use, and why.
+    pub fn warnings(&self) -> Vec<String> {
+        self.faults
+            .iter()
+            .map(|(name, why)| format!("{}: {why}", name.escape_debug()))
+            .collect()
     }
 
     /// Persists `dir/plugins.json` atomically.
     pub fn save(&self, dir: &Path) -> Result<(), AiSandboxError> {
         let path = dir.join("plugins.json");
-        let bytes = serde_json::to_vec_pretty(self)?;
+        let mut stored = StoredPlugins {
+            plugins: self.unreadable.clone(),
+        };
+        for (name, plugin) in &self.plugins {
+            stored
+                .plugins
+                .insert(name.clone(), serde_json::to_value(plugin)?);
+        }
+        let bytes = serde_json::to_vec_pretty(&stored)?;
         write_atomic_private(&path, &bytes)
     }
 
@@ -605,6 +676,8 @@ impl PluginRegistry {
             )));
         }
         let name = manifest.name.clone();
+        self.unreadable.remove(&name);
+        self.faults.remove(&name);
         self.plugins.insert(
             name,
             InstalledPlugin {
@@ -616,19 +689,23 @@ impl PluginRegistry {
         Ok(())
     }
 
-    /// Enables or disables an installed plugin.
-    pub fn set_enabled(&mut self, name: &str, enabled: bool) -> bool {
-        if let Some(p) = self.plugins.get_mut(name) {
-            p.enabled = enabled;
-            true
-        } else {
-            false
+    /// Enables or disables an installed plugin; `false` if there is none of
+    /// that name. One that failed its checks cannot be enabled.
+    pub fn set_enabled(&mut self, name: &str, enabled: bool) -> Result<bool, AiSandboxError> {
+        if enabled && let Some(why) = self.faults.get(name) {
+            return Err(AiSandboxError::Config(format!(
+                "plugin '{name}' cannot be enabled: {why}"
+            )));
         }
+        let found = self.plugins.get_mut(name).map(|p| p.enabled = enabled);
+        Ok(found.is_some() || self.unreadable.contains_key(name))
     }
 
     /// Removes an installed plugin.
     pub fn remove(&mut self, name: &str) -> bool {
-        self.plugins.remove(name).is_some()
+        self.faults.remove(name);
+        let unreadable = self.unreadable.remove(name).is_some();
+        self.plugins.remove(name).is_some() || unreadable
     }
 
     /// Lists all installed plugins.
@@ -658,6 +735,79 @@ impl PluginRegistry {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    fn stored(name: &str, harness: &str, binary: &str) -> serde_json::Value {
+        serde_json::json!({
+            "enabled": true,
+            "sha256": "ab".repeat(32),
+            "manifest": {
+                "name": name,
+                "version": "1.0.0",
+                "kind": "harness",
+                "harness": {"name": harness, "display_name": "H", "binary": binary},
+            },
+        })
+    }
+
+    #[test]
+    fn a_bad_stored_plugin_is_disabled_and_reported_and_the_others_work() {
+        let dir = TempDir::new().unwrap();
+        let mut bad_hash = stored("bad-hash", "h-hash", "tool");
+        bad_hash["sha256"] = "x".into();
+        let mut other_os = stored("other-os", "h-os", "tool");
+        other_os["manifest"]["targets"] = serde_json::json!({ std::env::consts::OS: ["none"] });
+        let file = serde_json::json!({"plugins": {
+            "good": stored("good", "h-good", "tool"),
+            "takes-builtin": stored("takes-builtin", "claude", "tool"),
+            "has-path": stored("has-path", "h-path", "/tmp/x"),
+            "renamed": stored("other-name", "h-renamed", "tool"),
+            "bad-hash": bad_hash,
+            "other-os": other_os,
+            "garbage": {"enabled": true, "manifest": 7},
+        }});
+        std::fs::write(dir.path().join("plugins.json"), file.to_string()).unwrap();
+
+        let mut reg = PluginRegistry::load(dir.path()).unwrap();
+        let harnesses = reg.build_harness_registry(|_| true);
+        assert!(harnesses.get("h-good").is_some());
+        assert!(harnesses.get("claude").unwrap().builtin);
+        for name in ["h-path", "h-renamed", "h-hash", "h-os"] {
+            assert!(harnesses.get(name).is_none(), "{name}");
+        }
+        let enabled: Vec<_> = reg
+            .list()
+            .into_iter()
+            .filter(|p| p.enabled)
+            .map(|p| p.manifest.name)
+            .collect();
+        assert_eq!(enabled, ["good"]);
+        let bad = [
+            "bad-hash",
+            "garbage",
+            "has-path",
+            "other-os",
+            "renamed",
+            "takes-builtin",
+        ];
+        let warned = reg.warnings();
+        assert_eq!(warned.len(), bad.len(), "{warned:?}");
+        for (name, line) in bad.iter().zip(&warned) {
+            assert!(line.starts_with(&format!("{name}: ")), "{line}");
+        }
+        assert!(reg.set_enabled("has-path", true).is_err());
+        assert!(reg.set_enabled("garbage", true).is_err());
+
+        // Saving keeps every entry, and the same ones stay out of use.
+        reg.save(dir.path()).unwrap();
+        let mut again = PluginRegistry::load(dir.path()).unwrap();
+        assert_eq!(again.warnings().len(), bad.len());
+        for name in bad {
+            assert!(again.remove(name), "{name}");
+        }
+        assert!(again.warnings().is_empty());
+        again.save(dir.path()).unwrap();
+        assert_eq!(PluginRegistry::load(dir.path()).unwrap().list().len(), 1);
+    }
 
     #[test]
     fn mcp_isolation_blocks_forbidden_secret_paths_and_builds_sbpl() {
@@ -966,8 +1116,8 @@ mod tests {
             description: "Custom AI harness".to_string(),
             kind: PluginKind::Harness,
             targets: PluginTargets {
-                linux: vec!["amd64".to_string()],
-                macos: vec!["arm64".to_string()],
+                linux: vec!["amd64".to_string(), "arm64".to_string()],
+                macos: vec!["arm64".to_string(), "amd64".to_string()],
                 windows: vec![],
             },
             harness: Some(HarnessProfile {
@@ -980,7 +1130,7 @@ mod tests {
             mcp_isolation: McpIsolationMode::Host,
         };
 
-        reg.install(manifest, "deadbeef".to_string(), "linux", "x86_64")
+        reg.install(manifest, "ab".repeat(32), "linux", "x86_64")
             .unwrap();
         reg.save(dir.path()).unwrap();
 
@@ -990,7 +1140,7 @@ mod tests {
         assert!(harnesses.get("custom-agent").is_some());
 
         let mut loaded = loaded;
-        assert!(loaded.set_enabled("harness-custom", false));
+        assert!(loaded.set_enabled("harness-custom", false).unwrap());
         assert!(
             loaded
                 .build_harness_registry(|_| true)

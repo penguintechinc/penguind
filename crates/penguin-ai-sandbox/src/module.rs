@@ -472,6 +472,10 @@ impl Module for AiSandboxModule {
             "plugins_enabled".to_string(),
             (rt.config.plugins_enabled && flags.plugins).to_string(),
         );
+        let plugin_warnings = rt.plugins.lock().await.warnings();
+        if !plugin_warnings.is_empty() {
+            detail.insert("plugin_warnings".to_string(), plugin_warnings.join("; "));
+        }
         detail.insert(
             "mcp_isolation_mode".to_string(),
             format!("{:?}", rt.config.mcp_isolation_mode).to_lowercase(),
@@ -1006,7 +1010,9 @@ impl Module for AiSandboxModule {
                             }
                         }
                         let mut reg = rt.plugins.lock().await;
-                        let ok = reg.set_enabled(name, enable);
+                        let ok = reg
+                            .set_enabled(name, enable)
+                            .map_err(|e| ModuleError::new(e.to_string()))?;
                         if ok {
                             reg.save(&rt.data_dir)
                                 .map_err(|e| ModuleError::new(e.to_string()))?;
@@ -3516,6 +3522,19 @@ policy:
             .unwrap();
         assert!(!dir.path().join("bin").exists());
         assert!(!rt.runtime.last().installed);
+    }
+
+    #[tokio::test]
+    async fn a_bad_stored_plugin_is_shown_in_status() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("plugins.json"),
+            r#"{"plugins":{"broken":{"enabled":true}}}"#,
+        )
+        .unwrap();
+        let module = module_with(&dir, &Arc::default(), "").await;
+        let warnings = detail(&module, "plugin_warnings").await.unwrap_or_default();
+        assert!(warnings.starts_with("broken: "), "{warnings}");
     }
 
     #[tokio::test]
