@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Semaphore;
@@ -56,12 +56,6 @@ impl FsPool {
     /// A pool with the sizes the daemon uses.
     pub(crate) fn standard() -> Self {
         Self::new(PERMITS, DEADLINE)
-    }
-
-    /// The pool for callers that have no module of their own.
-    pub(crate) fn shared() -> &'static Arc<Self> {
-        static SHARED: LazyLock<Arc<FsPool>> = LazyLock::new(|| Arc::new(FsPool::standard()));
-        &SHARED
     }
 
     /// How much work has outlived the deadline and still holds a worker.

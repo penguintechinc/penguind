@@ -6,7 +6,7 @@
 //! cannot widen the managed `EffectivePolicy`: any plugin policy fragment is
 //! applied through [`crate::policy::apply_managed_overlay`] (tighten-only).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -28,6 +28,8 @@ pub const FORBIDDEN_MCP_HOME_PREFIXES: &[&str] = &[
     ".config/gshell",
     ".docker",
     ".netrc",
+    ".git-credentials",
+    ".config/gcloud",
 ];
 
 /// System directories mounted read-only for OS-confined MCP server processes.
@@ -118,12 +120,71 @@ pub fn validate_mcp_isolation_path(candidate: &str, label: &str) -> Result<(), A
     Ok(())
 }
 
+/// Home directories from the text of `/etc/passwd`, each with whether its
+/// secrets count even before they exist: they do for root and ordinary
+/// accounts. System accounts name places like `/usr/sbin`, which must not
+/// make `/usr` a secret.
+fn passwd_homes(passwd: &str) -> Vec<(PathBuf, bool)> {
+    passwd
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(':');
+            let uid: u32 = fields.nth(2)?.parse().ok()?;
+            let home = fields.nth(2)?;
+            (home.starts_with('/') && home != "/")
+                .then(|| (PathBuf::from(home), uid == 0 || uid >= 1000))
+        })
+        .collect()
+}
+
+/// The secret paths of every user: the requester, root, each account of
+/// `passwd` and each directory in `home_roots`.
+fn secret_paths(home: &str, passwd: &str, home_roots: &[&Path]) -> BTreeSet<PathBuf> {
+    let mut homes = passwd_homes(passwd);
+    homes.push((PathBuf::from(home), true));
+    homes.push((PathBuf::from("/root"), true));
+    for root in home_roots {
+        let entries = fs::read_dir(root).into_iter().flatten().flatten();
+        homes.extend(entries.map(|e| (e.path(), true)));
+    }
+    let mut secrets = BTreeSet::new();
+    for (lexical, always) in homes {
+        let real = lexical
+            .to_str()
+            .map(|h| real_path(h).unwrap_or_else(|ancestor| ancestor))
+            .unwrap_or_else(|| lexical.clone());
+        for base in [lexical, real] {
+            for secret in FORBIDDEN_MCP_HOME_PREFIXES {
+                let named = base.join(secret);
+                if !always && fs::symlink_metadata(&named).is_err() {
+                    continue;
+                }
+                // A secret directory may itself be a link to somewhere else.
+                if let Some(target) = named.to_str().and_then(|path| real_path(path).ok()) {
+                    secrets.insert(target);
+                }
+                secrets.insert(named);
+            }
+        }
+    }
+    secrets
+}
+
+/// [`secret_paths`] of this machine.
+fn system_secret_paths(home: &str) -> BTreeSet<PathBuf> {
+    // Accounts from a directory service are found through their homes.
+    let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let roots = [Path::new("/home"), Path::new("/Users")];
+    secret_paths(home, &passwd, &roots)
+}
+
 /// Normalises a requested path, expands `~` with `home` (the requesting user's)
 /// and resolves symlinks, so the secret-path check sees what the sandbox would
 /// actually be granted.
 fn checked_mcp_path(
     candidate: &str,
     home: Option<&str>,
+    secrets: Option<&BTreeSet<PathBuf>>,
     label: &str,
 ) -> Result<PathBuf, AiSandboxError> {
     validate_mcp_isolation_path(candidate, label)?;
@@ -146,20 +207,20 @@ fn checked_mcp_path(
         validate_mcp_isolation_path(&path, label)?;
     }
     let resolved = PathBuf::from(&path);
-    refuse_secret_overlap(&resolved, home, label, candidate)?;
+    refuse_secret_overlap(&resolved, secrets, label, candidate)?;
     Ok(resolved)
 }
 
-/// Refuses a resolved path that equals, contains or lies inside one of the
-/// requesting user's secret directories. Without that user's home the secret
-/// directories are unknown, so the path is refused too.
+/// Refuses a resolved path that equals, contains or lies inside a secret
+/// directory of any user. Without the requester's home that user's secrets are
+/// unknown, so the path is refused too.
 fn refuse_secret_overlap(
     resolved: &Path,
-    home: Option<&str>,
+    secrets: Option<&BTreeSet<PathBuf>>,
     label: &str,
     candidate: &str,
 ) -> Result<(), AiSandboxError> {
-    let Some(home) = home.filter(|h| h.starts_with('/')) else {
+    let Some(secrets) = secrets else {
         return Err(AiSandboxError::Policy(format!(
             "{label} '{candidate}' cannot be checked: the requester's home is unknown"
         )));
@@ -173,24 +234,13 @@ fn refuse_secret_overlap(
         }
     };
     let resolved = fold(resolved);
-    let lexical = PathBuf::from(home);
-    let real = real_path(home).unwrap_or_else(|ancestor| ancestor);
-    for base in [lexical, real] {
-        for secret in FORBIDDEN_MCP_HOME_PREFIXES {
-            let named = base.join(secret);
-            // A secret directory may itself be a link to somewhere else.
-            let target = named
-                .to_str()
-                .and_then(|path| real_path(path).ok())
-                .unwrap_or_else(|| named.clone());
-            for secret in [fold(&named), fold(&target)] {
-                if resolved.starts_with(&secret) || secret.starts_with(&resolved) {
-                    return Err(AiSandboxError::Policy(format!(
-                        "{label} '{candidate}' reaches the secret path '{}'",
-                        secret.display()
-                    )));
-                }
-            }
+    for secret in secrets {
+        let secret = fold(secret);
+        if resolved.starts_with(&secret) || secret.starts_with(&resolved) {
+            return Err(AiSandboxError::Policy(format!(
+                "{label} '{candidate}' reaches the secret path '{}'",
+                secret.display()
+            )));
         }
     }
     Ok(())
@@ -271,8 +321,12 @@ pub fn build_mcp_isolation_plan(
         .iter()
         .map(|p| (p, true, "mcp ro path"))
         .chain(extra_rw.iter().map(|p| (p, false, "mcp rw path")));
+    let secrets = home
+        .filter(|h| h.starts_with('/'))
+        .filter(|_| !extra_ro.is_empty() || !extra_rw.is_empty())
+        .map(system_secret_paths);
     for (candidate, read_only, label) in requested {
-        let path = checked_mcp_path(candidate, home, label)?;
+        let path = checked_mcp_path(candidate, home, secrets.as_ref(), label)?;
         if let Some(managed) = &managed {
             let name = path.to_str().ok_or_else(|| {
                 AiSandboxError::Policy(format!("{label} '{candidate}' is not UTF-8"))
@@ -747,6 +801,62 @@ mod tests {
                 "harness": {"name": harness, "display_name": "H", "binary": binary},
             },
         })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_users_secrets_can_be_reached() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        // `homes` stands for /home; `srv` holds an account kept elsewhere.
+        let [homes, srv, system, mine] = ["homes", "srv", "system", "mine"].map(|n| root.join(n));
+        for d in [&homes.join("bob"), &srv, &system.join("svc/.ssh"), &mine] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let passwd = format!(
+            "alice:x:1001:1001::{}:/bin/sh\nsbin:x:1:1::{}:/bin/false\n\
+             svc:x:2:2::{}:/bin/false\nnobody:x:65534:65534::/:/bin/false\n",
+            srv.join("alice").display(),
+            system.join("sbin").display(),
+            system.join("svc").display(),
+        );
+        let secrets = secret_paths(mine.to_str().unwrap(), &passwd, &[&homes]);
+        let reaches = |p: &Path| refuse_secret_overlap(p, Some(&secrets), "p", "p").is_err();
+        for p in [
+            homes.clone(),
+            homes.join("bob"),
+            homes.join("bob/.config"),
+            homes.join("bob/.config/gcloud/key"),
+            homes.join("bob/.git-credentials"),
+            srv.clone(),
+            system.join("svc"),
+            PathBuf::from("/root"),
+            PathBuf::from("/"),
+        ] {
+            assert!(reaches(&p), "{}", p.display());
+        }
+        for p in [system.join("sbin"), homes.join("bob/project")] {
+            assert!(!reaches(&p), "{}", p.display());
+        }
+    }
+
+    /// The plan uses the machine's own list of users.
+    #[cfg(unix)]
+    #[test]
+    fn a_plan_never_grants_roots_home() {
+        let home = TempDir::new().unwrap();
+        for path in ["/root", "/root/.config/gcloud"] {
+            let planned = build_mcp_isolation_plan(
+                McpIsolationMode::Os,
+                "linux",
+                &[path.to_string()],
+                &[],
+                &[],
+                home.path().to_str(),
+                None,
+            );
+            assert!(planned.is_err(), "{path}");
+        }
     }
 
     #[test]

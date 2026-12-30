@@ -1494,8 +1494,7 @@ impl IpcHandler for RuntimeIpcHandler {
             }
             IpcRequest::BrokerCall { request } => {
                 let snap = build_policy_snapshot(&self.rt).await;
-                let broker = CoreSystemBroker::with_default_grants(snap.policy)
-                    .for_peer(Arc::clone(&self.rt.fs), peer_uid);
+                let broker = CoreSystemBroker::with_default_grants(snap.policy);
                 // Never trust a caller-supplied module name over the user UDS.
                 match broker.execute(MODULE_NAME, request).await {
                     Ok(response) => IpcResponse::Broker { response },

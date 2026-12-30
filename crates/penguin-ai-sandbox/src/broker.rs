@@ -8,14 +8,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
-use std::sync::Arc;
 
 use async_trait::async_trait;
 
 use penguin_sdk::{BrokerRequest, BrokerResponse, ModuleError, SystemBroker, SystemCapability};
 
 use crate::error::AiSandboxError;
-use crate::fs_pool::FsPool;
 use crate::plugins::validate_mcp_isolation_path;
 use crate::policy::{EffectivePolicy, real_path};
 
@@ -32,9 +30,6 @@ const ALLOWED_HOOK_CONFIG_SUFFIXES: &[&str] = &[
 pub struct CoreSystemBroker {
     grants: BTreeMap<String, BTreeSet<SystemCapability>>,
     effective_policy: EffectivePolicy,
-    /// Where and for whom filesystem checks run.
-    fs: Arc<FsPool>,
-    peer_uid: u32,
 }
 
 impl Default for CoreSystemBroker {
@@ -73,17 +68,7 @@ impl CoreSystemBroker {
         Self {
             grants,
             effective_policy,
-            fs: Arc::clone(FsPool::shared()),
-            peer_uid: 0,
         }
-    }
-
-    /// Runs filesystem checks in `fs`, within the share of `peer_uid`.
-    #[cfg(any(unix, test))]
-    pub(crate) fn for_peer(mut self, fs: Arc<FsPool>, peer_uid: u32) -> Self {
-        self.fs = fs;
-        self.peer_uid = peer_uid;
-        self
     }
 
     /// Returns `true` if `module` is authorized to invoke `cap`.
@@ -170,15 +155,13 @@ pub fn validate_hook_config_path_in(home: &Path, target: &Path) -> Result<(), Ai
 
 #[async_trait]
 impl SystemBroker for CoreSystemBroker {
+    /// Only what a request can succeed at: the launch plan, where there is
+    /// one. Every other operation is refused as not supported.
     fn capabilities(&self) -> Vec<SystemCapability> {
-        vec![
-            SystemCapability::DnsForward,
-            SystemCapability::TunnelNet,
-            SystemCapability::HostConfigPatch,
-            SystemCapability::GitSign,
-            SystemCapability::McpGateway,
-            SystemCapability::SandboxExec,
-        ]
+        build_platform_launch_plan(std::env::consts::OS, "probe", "Ubuntu")
+            .map(|_| SystemCapability::SandboxExec)
+            .into_iter()
+            .collect()
     }
 
     async fn execute(
@@ -199,19 +182,9 @@ impl SystemBroker for CoreSystemBroker {
                     .map_err(|e| ModuleError::new(e.to_string()))?;
                 Err(not_supported("git sign"))
             }
-            BrokerRequest::HostConfigPatch {
-                target_path,
-                action,
-                ..
-            } => {
-                let target = target_path.clone();
-                self.fs
-                    .run(self.peer_uid, move || {
-                        Self::validate_hook_config_path(&target)
-                    })
-                    .await
-                    .ok_or_else(|| ModuleError::new("host config path check timed out"))?
-                    .map_err(|e| ModuleError::new(e.to_string()))?;
+            // Refused outright: the path is not examined for work that
+            // will not be done.
+            BrokerRequest::HostConfigPatch { action, .. } => {
                 Err(not_supported(&format!("host config {action}")))
             }
             BrokerRequest::McpGateway { server, method, .. } => {
@@ -242,7 +215,8 @@ impl SystemBroker for CoreSystemBroker {
                 if !crate::policy::validate_sandbox_id(&sandbox_id) {
                     return Err(ModuleError::new("invalid sandbox id"));
                 }
-                let plan = build_platform_launch_plan(std::env::consts::OS, &sandbox_id, "Ubuntu");
+                let plan = build_platform_launch_plan(std::env::consts::OS, &sandbox_id, "Ubuntu")
+                    .ok_or_else(|| not_supported("a sandbox launch plan on macOS"))?;
                 Ok(BrokerResponse {
                     ok: true,
                     data: Vec::new(),
@@ -261,32 +235,40 @@ fn not_supported(operation: &str) -> ModuleError {
 
 /// Builds the platform-native gVisor launch command prefix:
 /// - Linux: `runsc --rootless ...`
-/// - macOS: `sentrydarwin ...`
 /// - Windows: `wsl.exe -d <distro> -- gshell run --sandbox-id <id>`
-pub fn build_platform_launch_plan(os: &str, sandbox_id: &str, wsl_distro: &str) -> Vec<String> {
+/// - macOS: none, because no runtime is accepted there
+pub fn build_platform_launch_plan(
+    os: &str,
+    sandbox_id: &str,
+    wsl_distro: &str,
+) -> Option<Vec<String>> {
     match os {
-        "macos" => vec![
-            "sentrydarwin".to_string(),
-            "--platform=hvf".to_string(),
-            format!("--id={sandbox_id}"),
-        ],
-        "windows" => vec![
-            "wsl.exe".to_string(),
-            "-d".to_string(),
-            wsl_distro.to_string(),
-            "--exec".to_string(),
-            "gshell".to_string(),
-            "run".to_string(),
-            "--sandbox-id".to_string(),
-            sandbox_id.to_string(),
-        ],
-        _ => vec![
-            "runsc".to_string(),
-            "--rootless".to_string(),
-            "--platform=systrap".to_string(),
-            "run".to_string(),
-            sandbox_id.to_string(),
-        ],
+        "macos" => None,
+        "windows" => Some(
+            [
+                "wsl.exe",
+                "-d",
+                wsl_distro,
+                "--exec",
+                "gshell",
+                "run",
+                "--sandbox-id",
+                sandbox_id,
+            ]
+            .map(str::to_string)
+            .to_vec(),
+        ),
+        _ => Some(
+            [
+                "runsc",
+                "--rootless",
+                "--platform=systrap",
+                "run",
+                sandbox_id,
+            ]
+            .map(str::to_string)
+            .to_vec(),
+        ),
     }
 }
 
@@ -329,6 +311,7 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("not supported"), "{err}");
 
+        // A path that would never be patched is refused the same way.
         assert!(
             broker
                 .execute(
@@ -340,7 +323,9 @@ mod tests {
                     },
                 )
                 .await
-                .is_err()
+                .unwrap_err()
+                .to_string()
+                .contains("not supported")
         );
     }
 
@@ -400,6 +385,16 @@ mod tests {
                 Err(e) => assert!(e.to_string().contains("not supported"), "{label}: {e}"),
             }
         }
+    }
+
+    #[test]
+    fn only_what_can_succeed_is_advertised() {
+        let expected: &[SystemCapability] = if cfg!(target_os = "macos") {
+            &[]
+        } else {
+            &[SystemCapability::SandboxExec]
+        };
+        assert_eq!(CoreSystemBroker::default().capabilities(), expected);
     }
 
     #[tokio::test]
@@ -493,27 +488,24 @@ mod tests {
                 },
             )
             .await;
-        assert!(plan.is_ok());
+        assert_eq!(plan.is_ok(), std::env::consts::OS != "macos");
     }
 
     #[test]
     fn windows_launch_plan_uses_wsl_exec_not_shell() {
-        let win = build_platform_launch_plan("windows", "sbx-1", "Ubuntu");
+        let win = build_platform_launch_plan("windows", "sbx-1", "Ubuntu").unwrap();
         assert!(win.contains(&"--exec".to_string()));
         assert!(!win.contains(&"--".to_string()));
     }
 
     #[test]
-    fn builds_linux_macos_and_windows_wsl2_launch_plans() {
+    fn builds_linux_and_windows_wsl2_launch_plans_and_none_for_macos() {
         assert_eq!(
-            build_platform_launch_plan("linux", "sbx-1", "Ubuntu")[0],
+            build_platform_launch_plan("linux", "sbx-1", "Ubuntu").unwrap()[0],
             "runsc"
         );
-        assert_eq!(
-            build_platform_launch_plan("macos", "sbx-1", "Ubuntu")[0],
-            "sentrydarwin"
-        );
-        let win = build_platform_launch_plan("windows", "sbx-1", "Ubuntu");
+        assert_eq!(build_platform_launch_plan("macos", "sbx-1", "Ubuntu"), None);
+        let win = build_platform_launch_plan("windows", "sbx-1", "Ubuntu").unwrap();
         assert_eq!(win[0], "wsl.exe");
         assert!(win.contains(&"Ubuntu".to_string()));
     }
