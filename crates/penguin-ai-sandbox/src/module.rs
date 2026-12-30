@@ -42,6 +42,7 @@ use crate::policy::{FsAccess, resolve_fs};
 use crate::runtime_check::{RuntimeCheck, compiled_pin};
 use crate::store::{
     AuditEvent, AuditQueue, CachedPolicyState, SandboxInventory, current_boot_id, process_exists,
+    process_start,
 };
 #[cfg(any(unix, test))]
 use crate::store::{SandboxRecord, validate_audit_event};
@@ -304,7 +305,7 @@ impl Module for AiSandboxModule {
             SandboxInventory::load(&data_dir).map_err(|e| ModuleError::new(e.to_string()))?;
         // A previous run's sandboxes lost their proxies with that run.
         let recovered = inventory.recover();
-        let ended = inventory.reap(current_boot_id().as_deref(), process_exists);
+        let ended = inventory.reap(current_boot_id().as_deref(), process_exists, process_start);
         if recovered || !ended.is_empty() {
             inventory
                 .save(&data_dir)
@@ -1176,7 +1177,7 @@ fn may_register(inv: &SandboxInventory, sandbox_id: &str, uid: u32) -> Result<()
 async fn reap_ended(rt: &ModuleRuntime) {
     let mut proxies = rt.proxies.lock().await;
     let mut inv = rt.inventory.lock().await;
-    let ended = inv.reap(current_boot_id().as_deref(), process_exists);
+    let ended = inv.reap(current_boot_id().as_deref(), process_exists, process_start);
     if ended.is_empty() {
         return;
     }
@@ -1292,6 +1293,9 @@ impl IpcHandler for RuntimeIpcHandler {
                         message: "invalid started_at".to_string(),
                     };
                 }
+                // Read now: should the process end and its pid be reused while
+                // this request is served, the times will differ.
+                let pid_started = pid.and_then(process_start);
                 if !pid.is_some_and(process_exists) {
                     return IpcResponse::Error {
                         message: "pid must name a running process visible to the daemon"
@@ -1393,6 +1397,7 @@ impl IpcHandler for RuntimeIpcHandler {
                         owner_uid: Some(peer_uid),
                         boot_id: current_boot_id(),
                         pid_seen: true,
+                        pid_started,
                     });
                     if let Err(e) = inv.save(&self.rt.data_dir) {
                         proxy.stop();
@@ -3902,6 +3907,35 @@ policy:
         let proxies = rt.proxies.lock().await;
         assert!(!proxies.contains_key("s-1"), "a dead sandbox keeps a proxy");
         assert!(proxies.contains_key("s-alive"));
+    }
+
+    /// The system does not hand out a chosen pid, so reuse is arranged by
+    /// changing the recorded start time instead.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_reused_pid_is_not_taken_for_the_registered_process() {
+        let dir = TempDir::new().unwrap();
+        let module = module_with(&dir, &Arc::default(), "").await;
+        proxy_of(ipc(&module, register("s-pid", "claude")).await);
+        let rt = module.rt().unwrap();
+        let started = rt.inventory.lock().await.get("s-pid").unwrap().pid_started;
+        assert_eq!(started, crate::store::process_start(std::process::id()));
+        assert!(started.is_some());
+
+        reap_ended(rt).await;
+        assert!(rt.proxies.lock().await.contains_key("s-pid"));
+        {
+            let mut inv = rt.inventory.lock().await;
+            let mut record = inv.get("s-pid").unwrap().clone();
+            record.pid_started = started.map(|t| t + 1);
+            inv.upsert(record);
+        }
+        reap_ended(rt).await;
+        assert_eq!(
+            rt.inventory.lock().await.get("s-pid").unwrap().state,
+            "stopped"
+        );
+        assert!(!rt.proxies.lock().await.contains_key("s-pid"));
     }
 
     #[cfg(unix)]

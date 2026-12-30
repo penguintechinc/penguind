@@ -88,7 +88,13 @@ pub enum IpcRequest {
         agent: String,
         /// ISO-8601 UTC start timestamp.
         started_at: String,
-        /// Optional host PID.
+        /// Host PID, as the daemon sees it, of the process that lives exactly
+        /// as long as the sandbox: not a wrapper, shell or launcher that
+        /// exits while the sandbox runs on. Required: registration is refused
+        /// without a pid the daemon sees alive. Once that process ends the
+        /// sandbox is marked stopped and its proxy closed. The daemon records
+        /// the process's start time with the pid (Linux), so a later process
+        /// given the same pid is not taken for it.
         pid: Option<u32>,
     },
     /// Update a sandbox's state (`"running"` or `"stopped"`).

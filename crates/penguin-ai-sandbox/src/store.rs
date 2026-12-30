@@ -465,6 +465,25 @@ pub struct SandboxRecord {
     /// absence later means the process ended.
     #[serde(default)]
     pub pid_seen: bool,
+    /// When `pid` started, where the system says (Linux: clock ticks since
+    /// boot). A process with this `pid` that started at another time is a
+    /// different one.
+    #[serde(default)]
+    pub pid_started: Option<u64>,
+}
+
+/// When process `pid` started, in clock ticks since boot.
+#[cfg(target_os = "linux")]
+pub(crate) fn process_start(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Field 22; the name before it may hold spaces and parentheses.
+    let after_name = stat.rsplit_once(')')?.1;
+    after_name.split_ascii_whitespace().nth(19)?.parse().ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn process_start(_pid: u32) -> Option<u64> {
+    None
 }
 
 /// This boot of the machine, where the system names it (Linux).
@@ -565,8 +584,14 @@ impl SandboxInventory {
     }
 
     /// Marks stopped every sandbox proven to have ended: it was registered in
-    /// another boot, or a process once seen alive is gone. Returns their ids.
-    pub fn reap(&mut self, boot_id: Option<&str>, exists: impl Fn(u32) -> bool) -> Vec<String> {
+    /// another boot, or a process once seen alive is gone, or its pid now
+    /// belongs to a process that started at another time. Returns their ids.
+    pub fn reap(
+        &mut self,
+        boot_id: Option<&str>,
+        exists: impl Fn(u32) -> bool,
+        started: impl Fn(u32) -> Option<u64>,
+    ) -> Vec<String> {
         let ended: Vec<String> = self
             .entries
             .values()
@@ -576,7 +601,14 @@ impl SandboxInventory {
                     (rec.boot_id.as_deref(), boot_id),
                     (Some(then), Some(now)) if then != now
                 );
-                rebooted || (rec.pid_seen && rec.pid.is_some_and(|pid| !exists(pid)))
+                let gone = |pid: u32| {
+                    let reused = matches!(
+                        (rec.pid_started, started(pid)),
+                        (Some(then), Some(now)) if then != now
+                    );
+                    reused || !exists(pid)
+                };
+                rebooted || (rec.pid_seen && rec.pid.is_some_and(gone))
             })
             .map(|rec| rec.sandbox_id.clone())
             .collect();
@@ -695,6 +727,7 @@ mod tests {
                 owner_uid: Some(1),
                 boot_id: boot.map(str::to_string),
                 pid_seen: seen,
+                pid_started: None,
             }
         };
         let mut inv = SandboxInventory::default();
@@ -707,7 +740,7 @@ mod tests {
         inv.upsert(record("unseen", "stopping", None, Some(9), false));
         inv.upsert(record("no-pid", "stopping", Some("b"), None, false));
 
-        let mut reaped = inv.reap(Some("b"), |pid| pid == 7);
+        let mut reaped = inv.reap(Some("b"), |pid| pid == 7, |_| None);
         reaped.sort();
         assert_eq!(reaped, ["gone", "gone-running", "old-boot"]);
         for id in ["alive", "unseen", "no-pid"] {
@@ -715,7 +748,16 @@ mod tests {
         }
         // With no boot id to compare, a different one proves nothing.
         inv.upsert(record("old-boot", "stopping", Some("a"), Some(7), true));
-        assert!(inv.reap(None, |_| true).is_empty());
+        assert!(inv.reap(None, |_| true, |_| None).is_empty());
+
+        // The pid is in use again, by a process that started at another time.
+        let mut same_pid = record("reused", "running", None, Some(7), true);
+        same_pid.pid_started = Some(100);
+        inv.upsert(same_pid);
+        assert!(inv.reap(None, |_| true, |_| Some(100)).is_empty());
+        // A start time that cannot be read proves nothing.
+        assert!(inv.reap(None, |_| true, |_| None).is_empty());
+        assert_eq!(inv.reap(None, |_| true, |_| Some(101)), ["reused"]);
     }
 
     #[test]
@@ -732,6 +774,7 @@ mod tests {
             owner_uid: Some(1),
             boot_id: None,
             pid_seen: false,
+            pid_started: None,
         };
         for n in 0..MAX_STOPPED_RECORDS + 5 {
             inv.upsert(record(n, "stopped"));
