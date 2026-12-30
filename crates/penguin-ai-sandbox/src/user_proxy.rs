@@ -8,15 +8,17 @@
 use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use base64::Engine as _;
 use rand::RngCore;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{RwLock, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, mpsc};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::AiSandboxError;
@@ -31,18 +33,85 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CLIENT_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Concurrent CONNECT tunnels allowed per sandbox proxy.
 const MAX_CONCURRENT_TUNNELS: usize = 64;
+/// Connections per proxy that have not yet authenticated.
+const MAX_PREAUTH_CONNECTIONS: usize = 32;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(900);
+const RECHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// At most one failed-login summary event is written per this interval.
+const AUTH_SUMMARY_INTERVAL: Duration = Duration::from_secs(60);
+/// Sandbox id of failed-login summaries. Nobody has authenticated, so they are
+/// never written under a sandbox's own id; registration refuses this id.
+pub(crate) const UNAUTHENTICATED_SANDBOX_ID: &str = "unauthenticated";
+const AUTH_CHALLENGE: &str =
+    "Proxy-Authenticate: Basic realm=\"sandbox\"\r\nProxy-Authenticate: Bearer";
 /// Resolved addresses tried (each one checked against policy) per CONNECT.
 const MAX_CONNECT_ATTEMPTS: usize = 6;
 /// Bounded audit queue between tunnels and the audit sink.
 pub const AUDIT_CHANNEL_CAPACITY: usize = 1024;
 const PROXY_TOKEN_BYTES: usize = 32;
+const RELAY_BUFFER_BYTES: usize = 8192;
+
+/// Resource limits of one proxy.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ProxyLimits {
+    pub header_timeout: Duration,
+    pub preauth_slots: usize,
+    pub tunnel_slots: usize,
+    pub idle_timeout: Duration,
+    pub recheck_interval: Duration,
+    /// Port on which the ClientHello SNI is checked.
+    pub sni_port: u16,
+}
+
+impl Default for ProxyLimits {
+    fn default() -> Self {
+        Self {
+            header_timeout: HEADER_TIMEOUT,
+            preauth_slots: MAX_PREAUTH_CONNECTIONS,
+            tunnel_slots: MAX_CONCURRENT_TUNNELS,
+            idle_timeout: IDLE_TIMEOUT,
+            recheck_interval: RECHECK_INTERVAL,
+            sni_port: 443,
+        }
+    }
+}
+
+/// Failed proxy logins, shared by every proxy of a module: a total, plus the
+/// failures not yet reported in a summary event.
+#[derive(Debug, Default)]
+pub(crate) struct AuthFailures {
+    total: AtomicU64,
+    window: Mutex<(Option<Instant>, u64)>,
+}
+
+impl AuthFailures {
+    /// Number of failed logins since start.
+    pub(crate) fn total(&self) -> u64 {
+        self.total.load(Ordering::Relaxed)
+    }
+
+    /// Counts one failure. Returns how many to report when a summary is due.
+    fn record(&self, now: Instant) -> Option<u64> {
+        self.total.fetch_add(1, Ordering::Relaxed);
+        let mut window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
+        window.1 += 1;
+        let due = window
+            .0
+            .is_none_or(|last| now.duration_since(last) >= AUTH_SUMMARY_INTERVAL);
+        due.then(|| {
+            window.0 = Some(now);
+            std::mem::take(&mut window.1)
+        })
+    }
+}
 
 /// Running per-sandbox egress proxy handle.
 pub struct SandboxEgressProxy {
     /// Loopback address (`127.0.0.1:<port>`) the sandbox connects to.
     pub listen_addr: SocketAddr,
-    /// Per-sandbox secret (256-bit, hex). Required as
-    /// `Proxy-Authorization: Bearer <token>` on every CONNECT. Never logged.
+    /// Per-sandbox secret (256-bit, hex). Required on every CONNECT, either as
+    /// `Proxy-Authorization: Bearer <token>` or as the `Basic` password that
+    /// `http://user:<token>@host` produces. Never logged.
     pub auth_token: String,
     audit_dropped: Arc<AtomicU64>,
     cancel: CancellationToken,
@@ -67,6 +136,10 @@ struct TunnelContext {
     audit_tx: mpsc::Sender<AuditEvent>,
     audit_dropped: Arc<AtomicU64>,
     expected_token: Arc<str>,
+    limits: ProxyLimits,
+    listen_port: u16,
+    auth_failures: Arc<AuthFailures>,
+    tunnel_slots: Arc<Semaphore>,
 }
 
 /// Starts a loopback HTTP `CONNECT` egress proxy for `sandbox_id`.
@@ -87,29 +160,55 @@ pub async fn start_egress_proxy(
     policy: Arc<RwLock<EffectivePolicy>>,
     audit_tx: mpsc::Sender<AuditEvent>,
 ) -> Result<SandboxEgressProxy, AiSandboxError> {
-    start_egress_proxy_counting(sandbox_id, policy, audit_tx, Arc::default()).await
+    let (dropped, failures) = (Arc::default(), Arc::default());
+    start_egress_proxy_counting(sandbox_id, policy, audit_tx, dropped, failures).await
 }
 
-/// [`start_egress_proxy`] with a caller-owned dropped-event counter, so the
-/// count outlives the proxy.
+/// [`start_egress_proxy`] with caller-owned dropped-event and failed-login
+/// counters, so the counts outlive the proxy.
 pub(crate) async fn start_egress_proxy_counting(
     sandbox_id: String,
     policy: Arc<RwLock<EffectivePolicy>>,
     audit_tx: mpsc::Sender<AuditEvent>,
     audit_dropped: Arc<AtomicU64>,
+    auth_failures: Arc<AuthFailures>,
+) -> Result<SandboxEgressProxy, AiSandboxError> {
+    let limits = ProxyLimits::default();
+    start_egress_proxy_with(
+        sandbox_id,
+        policy,
+        audit_tx,
+        audit_dropped,
+        auth_failures,
+        limits,
+    )
+    .await
+}
+
+async fn start_egress_proxy_with(
+    sandbox_id: String,
+    policy: Arc<RwLock<EffectivePolicy>>,
+    audit_tx: mpsc::Sender<AuditEvent>,
+    audit_dropped: Arc<AtomicU64>,
+    auth_failures: Arc<AuthFailures>,
+    limits: ProxyLimits,
 ) -> Result<SandboxEgressProxy, AiSandboxError> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let listen_addr = listener.local_addr()?;
     let cancel = CancellationToken::new();
     let loop_cancel = cancel.clone();
     let auth_token = generate_proxy_token();
-    let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_TUNNELS));
+    let preauth = Arc::new(Semaphore::new(limits.preauth_slots));
     let shared = Arc::new(TunnelContext {
         sandbox_id,
         policy,
         audit_tx,
         audit_dropped: Arc::clone(&audit_dropped),
         expected_token: Arc::from(auth_token.as_str()),
+        limits,
+        listen_port: listen_addr.port(),
+        auth_failures,
+        tunnel_slots: Arc::new(Semaphore::new(limits.tunnel_slots)),
     });
 
     tokio::spawn(async move {
@@ -120,17 +219,16 @@ pub(crate) async fn start_egress_proxy_counting(
                 _ = loop_cancel.cancelled() => break,
                 res = listener.accept() => match res {
                     Ok((stream, _peer)) => {
-                        let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
-                            tokio::spawn(refuse_busy(stream));
+                        // Dropping the stream closes it: no task for the excess.
+                        let Ok(permit) = Arc::clone(&preauth).try_acquire_owned() else {
                             continue;
                         };
                         let ctx = Arc::clone(&shared);
                         let conn_cancel = loop_cancel.child_token();
                         tokio::spawn(async move {
-                            let _permit = permit;
                             tokio::select! {
                                 _ = conn_cancel.cancelled() => {}
-                                _ = handle_connect_client(stream, &ctx) => {}
+                                _ = handle_connect_client(stream, permit, &ctx) => {}
                             }
                         });
                     }
@@ -155,27 +253,58 @@ fn generate_proxy_token() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-async fn refuse_busy(mut stream: TcpStream) {
-    let _ = tokio::time::timeout(
-        HEADER_TIMEOUT,
-        write_http_error(&mut stream, 503, "proxy_busy", None),
-    )
-    .await;
-}
-
-/// Returns `true` only when the header carries `Proxy-Authorization: Bearer <expected>`.
+/// Returns `true` only when the header carries `Proxy-Authorization` with the
+/// expected token, as a bearer token or as a `Basic` password (any user name).
 fn proxy_authorized(header: &[u8], expected: &str) -> bool {
     let Ok(text) = std::str::from_utf8(header) else {
         return false;
     };
-    let presented = text.lines().skip(1).find_map(|line| {
+    let value = text.lines().skip(1).find_map(|line| {
         let (name, value) = line.split_once(':')?;
-        if !name.trim().eq_ignore_ascii_case("proxy-authorization") {
-            return None;
-        }
-        value.trim().strip_prefix("Bearer ").map(str::trim)
+        name.trim()
+            .eq_ignore_ascii_case("proxy-authorization")
+            .then(|| value.trim())
     });
-    presented.is_some_and(|tok| bool::from(tok.as_bytes().ct_eq(expected.as_bytes())))
+    let Some((scheme, credential)) = value.and_then(|v| v.split_once(' ')) else {
+        return false;
+    };
+    let matches = |presented: &[u8]| bool::from(presented.ct_eq(expected.as_bytes()));
+    if scheme.eq_ignore_ascii_case("bearer") {
+        matches(credential.trim().as_bytes())
+    } else if scheme.eq_ignore_ascii_case("basic") {
+        base64::engine::general_purpose::STANDARD
+            .decode(credential.trim())
+            .ok()
+            .and_then(|pair| {
+                let colon = pair.iter().position(|b| *b == b':')?;
+                Some(matches(&pair[colon + 1..]))
+            })
+            .unwrap_or(false)
+    } else {
+        false
+    }
+}
+
+/// Writes an error reply without letting a client that does not read hold the
+/// connection open.
+async fn reply_error(
+    ctx: &TunnelContext,
+    client: &mut TcpStream,
+    code: u16,
+    reason: &str,
+    extra_header: Option<&str>,
+) {
+    let write = write_http_error(client, code, reason, extra_header);
+    let _ = tokio::time::timeout(ctx.limits.header_timeout, write).await;
+}
+
+fn record_auth_failure(ctx: &TunnelContext) {
+    if let Some(count) = ctx.auth_failures.record(Instant::now()) {
+        let reason = format!("proxy_auth_required count={count}");
+        let mut event = audit_event(ctx, None, ctx.listen_port, false, Some(&reason), None);
+        event.sandbox_id = UNAUTHENTICATED_SANDBOX_ID.to_string();
+        send_audit(ctx, event);
+    }
 }
 
 enum HeaderRead {
@@ -213,39 +342,41 @@ fn order_candidates(mut addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
 
 async fn handle_connect_client(
     mut client: TcpStream,
+    preauth: OwnedSemaphorePermit,
     ctx: &TunnelContext,
 ) -> Result<(), AiSandboxError> {
     let mut buf = vec![0u8; CONNECT_HEADER_MAX_BYTES];
     let (header_end, total) = match tokio::time::timeout(
-        HEADER_TIMEOUT,
+        ctx.limits.header_timeout,
         read_connect_header(&mut client, &mut buf),
     )
     .await
     {
         Ok(Ok(HeaderRead::Complete { header_end, total })) => (header_end, total),
         Ok(Ok(HeaderRead::TooLarge)) => {
-            let _ = write_http_error(&mut client, 400, "header_too_large", None).await;
+            reply_error(ctx, &mut client, 400, "header_too_large", None).await;
             return Ok(());
         }
         Ok(Ok(HeaderRead::Closed)) | Ok(Err(_)) | Err(_) => return Ok(()),
     };
 
     if !proxy_authorized(&buf[..header_end], &ctx.expected_token) {
-        emit_audit(ctx, None, 0, false, Some("proxy_auth_required"), None);
-        let _ = write_http_error(
-            &mut client,
-            407,
-            "proxy_auth_required",
-            Some("Proxy-Authenticate: Bearer"),
-        )
-        .await;
+        record_auth_failure(ctx);
+        let challenge = Some(AUTH_CHALLENGE);
+        reply_error(ctx, &mut client, 407, "proxy_auth_required", challenge).await;
         return Ok(());
     }
+    // Authenticated: leave the pre-auth pool and take a tunnel slot.
+    drop(preauth);
+    let Ok(_slot) = ctx.tunnel_slots.try_acquire() else {
+        reply_error(ctx, &mut client, 503, "proxy_busy", None).await;
+        return Ok(());
+    };
 
     let (host, port) = match parse_http_connect(&buf[..header_end]) {
         Some(parsed) => parsed,
         None => {
-            let _ = write_http_error(&mut client, 400, "invalid_connect_request", None).await;
+            reply_error(ctx, &mut client, 400, "invalid_connect_request", None).await;
             return Ok(());
         }
     };
@@ -265,7 +396,7 @@ async fn handle_connect_client(
             Some("no_matching_endpoint_rule"),
             None,
         );
-        let _ = write_http_error(&mut client, 403, "no_matching_endpoint_rule", None).await;
+        reply_error(ctx, &mut client, 403, "no_matching_endpoint_rule", None).await;
         return Ok(());
     }
 
@@ -285,7 +416,7 @@ async fn handle_connect_client(
                 Some("dns_resolution_failed"),
                 None,
             );
-            let _ = write_http_error(&mut client, 502, "dns_resolution_failed", None).await;
+            reply_error(ctx, &mut client, 502, "dns_resolution_failed", None).await;
             return Ok(());
         }
     };
@@ -299,7 +430,7 @@ async fn handle_connect_client(
             Some("no_resolved_addresses"),
             None,
         );
-        let _ = write_http_error(&mut client, 502, "no_resolved_addresses", None).await;
+        reply_error(ctx, &mut client, 502, "no_resolved_addresses", None).await;
         return Ok(());
     }
 
@@ -307,7 +438,7 @@ async fn handle_connect_client(
     // allowed address that accepts the connection wins.
     let mut last_reason = String::from("no_matching_endpoint_rule");
     let mut last_rule: Option<String> = None;
-    let mut connected: Option<(TcpStream, Option<String>)> = None;
+    let mut connected: Option<(TcpStream, IpAddr, Option<String>)> = None;
     for addr in candidates {
         let decision = check_egress(&policy, &host, port, addr.ip(), None);
         if !decision.allowed {
@@ -317,7 +448,7 @@ async fn handle_connect_client(
         }
         match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
             Ok(Ok(stream)) => {
-                connected = Some((stream, decision.matched_rule));
+                connected = Some((stream, addr.ip(), decision.matched_rule));
                 break;
             }
             _ => {
@@ -327,7 +458,7 @@ async fn handle_connect_client(
         }
     }
 
-    let Some((mut upstream, matched_rule)) = connected else {
+    let Some((mut upstream, ip, matched_rule)) = connected else {
         let code = if last_reason == "upstream_connect_failed" {
             502
         } else {
@@ -341,7 +472,7 @@ async fn handle_connect_client(
             Some(&last_reason),
             last_rule.as_deref(),
         );
-        let _ = write_http_error(&mut client, code, &last_reason, None).await;
+        reply_error(ctx, &mut client, code, &last_reason, None).await;
         return Ok(());
     };
 
@@ -351,7 +482,7 @@ async fn handle_connect_client(
 
     // Bytes pipelined after the CONNECT header belong to the tunnel.
     let leftover = buf[header_end..total].to_vec();
-    if port == 443 && policy.gvisor.enforce_tls_sni {
+    if port == ctx.limits.sni_port && policy.gvisor.enforce_tls_sni {
         let hello = match tokio::time::timeout(
             CLIENT_HELLO_TIMEOUT,
             read_client_hello(&mut client, leftover),
@@ -421,8 +552,67 @@ async fn handle_connect_client(
         matched_rule.as_deref(),
     );
 
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    tokio::select! {
+        _ = relay(&mut client, &mut upstream, ctx.limits.idle_timeout) => {}
+        _ = policy_revoked(ctx, &host, port, ip) => {
+            let reason = Some("policy_revoked");
+            emit_audit(ctx, Some(&host), port, false, reason, matched_rule.as_deref());
+        }
+    }
     Ok(())
+}
+
+/// Returns once the live policy no longer allows an open tunnel.
+async fn policy_revoked(ctx: &TunnelContext, host: &str, port: u16, ip: IpAddr) {
+    loop {
+        tokio::time::sleep(ctx.limits.recheck_interval).await;
+        let policy = ctx.policy.read().await;
+        if !check_egress(&policy, host, port, ip, None).allowed {
+            return;
+        }
+    }
+}
+
+/// Copies both directions until both ends close, either fails, or no byte has
+/// moved either way for `idle_timeout`.
+async fn relay(client: &mut TcpStream, upstream: &mut TcpStream, idle_timeout: Duration) {
+    let (client_read, client_write) = client.split();
+    let (upstream_read, upstream_write) = upstream.split();
+    let last = Mutex::new(Instant::now());
+    let idle = async {
+        loop {
+            let seen = *last.lock().unwrap_or_else(PoisonError::into_inner);
+            if seen.elapsed() >= idle_timeout {
+                return;
+            }
+            tokio::time::sleep(idle_timeout - seen.elapsed().min(idle_timeout)).await;
+        }
+    };
+    tokio::select! {
+        _ = async {
+            tokio::try_join!(
+                pump(client_read, upstream_write, &last),
+                pump(upstream_read, client_write, &last),
+            )
+        } => {}
+        _ = idle => {}
+    }
+}
+
+async fn pump<R, W>(mut from: R, mut to: W, last: &Mutex<Instant>) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; RELAY_BUFFER_BYTES];
+    loop {
+        let n = from.read(&mut buf).await?;
+        if n == 0 {
+            return to.shutdown().await;
+        }
+        to.write_all(&buf[..n]).await?;
+        *last.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+    }
 }
 
 /// Reads until `initial` plus later reads hold one complete ClientHello
@@ -462,6 +652,18 @@ fn emit_audit(
     reason: Option<&str>,
     matched_rule: Option<&str>,
 ) {
+    let event = audit_event(ctx, host, port, allowed, reason, matched_rule);
+    send_audit(ctx, event);
+}
+
+fn audit_event(
+    ctx: &TunnelContext,
+    host: Option<&str>,
+    port: u16,
+    allowed: bool,
+    reason: Option<&str>,
+    matched_rule: Option<&str>,
+) -> AuditEvent {
     let mut event = AuditEvent {
         event_id: new_uuid_v4(),
         occurred_at: now_utc_z(),
@@ -474,6 +676,10 @@ fn emit_audit(
         matched_rule: matched_rule.map(ToOwned::to_owned),
     };
     bound_audit_strings(&mut event);
+    event
+}
+
+fn send_audit(ctx: &TunnelContext, event: AuditEvent) {
     if ctx.audit_tx.try_send(event).is_err() {
         let total = ctx.audit_dropped.fetch_add(1, Ordering::Relaxed) + 1;
         tracing::warn!(
@@ -651,16 +857,19 @@ pub fn parse_tls_client_hello_sni(data: &[u8]) -> Option<String> {
 ///
 /// Safety rules (per `2026-12-24-ai-sandbox-design.md`, "Host tools and version
 /// managers"):
-/// - Refuses any trusted tool folder that overlaps a `read_write` mount.
+/// - Refuses any trusted tool folder that overlaps a `read_write` mount or the
+///   working directory, both of which the sandbox can write.
 /// - A candidate is kept only if its canonical path stays under the canonical
-///   toolchains root (symlinks leaving the root are dropped), lies under a
-///   canonical `read_only` mount, and is outside every canonical `read_write`
-///   path. Anything else is dropped, never trusted.
+///   toolchains root (symlinks leaving the root are dropped) and lies under a
+///   canonical `read_only` mount. Anything else is dropped, never trusted.
+/// - The canonical path is what gets added, so a later symlink change cannot
+///   redirect the rule.
 /// - Only rules that already name the launcher are widened; no new host or
 ///   program is added.
 pub fn expand_version_manager_binaries(
     policy: &mut EffectivePolicy,
     home_dir: &Path,
+    workdir: Option<&Path>,
 ) -> Result<(), AiSandboxError> {
     let tool_roots = [
         home_dir.join(".rustup").join("toolchains"),
@@ -674,13 +883,14 @@ pub fn expand_version_manager_binaries(
         .read_write
         .iter()
         .map(|raw| canonical_or_raw(&expand_home(raw, home_dir)))
+        .chain(workdir.map(canonical_or_raw))
         .collect();
     for rw in &rw_mounts {
         for root in &tool_roots {
             let root_canon = canonical_or_raw(root);
             if root_canon.starts_with(rw) || rw.starts_with(&root_canon) {
                 return Err(AiSandboxError::Policy(format!(
-                    "trusted tool folder '{}' cannot be mounted read-write",
+                    "trusted tool folder '{}' cannot be mounted read-write or be in the workdir",
                     root.display()
                 )));
             }
@@ -726,10 +936,7 @@ pub fn expand_version_manager_binaries(
                 if !ro_mounts.iter().any(|m| canon.starts_with(m)) {
                     continue;
                 }
-                if rw_mounts.iter().any(|m| canon.starts_with(m)) {
-                    continue;
-                }
-                extra.insert(candidate.to_string_lossy().to_string());
+                extra.insert(canon.to_string_lossy().to_string());
             }
         }
         for e in extra {
@@ -859,7 +1066,7 @@ mod tests {
         let home = TempDir::new().unwrap();
         let mut pol = EffectivePolicy::default();
         pol.filesystem.read_write = vec!["~/.rustup/toolchains".to_string()];
-        assert!(expand_version_manager_binaries(&mut pol, home.path()).is_err());
+        assert!(expand_version_manager_binaries(&mut pol, home.path(), None).is_err());
     }
 
     #[test]
@@ -879,7 +1086,7 @@ mod tests {
             allow_private: false,
         });
 
-        expand_version_manager_binaries(&mut pol, home.path()).unwrap();
+        expand_version_manager_binaries(&mut pol, home.path(), None).unwrap();
         assert!(
             pol.network.endpoints[0]
                 .binaries
@@ -909,7 +1116,7 @@ mod tests {
         std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
         std::fs::write(&bin, b"").unwrap();
         let mut pol = rustup_policy(home.path(), false);
-        expand_version_manager_binaries(&mut pol, home.path()).unwrap();
+        expand_version_manager_binaries(&mut pol, home.path(), None).unwrap();
         assert_eq!(pol.network.endpoints[0].binaries.len(), 1);
     }
 
@@ -923,7 +1130,7 @@ mod tests {
         std::fs::create_dir_all(link.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&outside, &link).unwrap();
         let mut pol = rustup_policy(home.path(), true);
-        expand_version_manager_binaries(&mut pol, home.path()).unwrap();
+        expand_version_manager_binaries(&mut pol, home.path(), None).unwrap();
         assert_eq!(pol.network.endpoints[0].binaries.len(), 1);
     }
 
@@ -940,7 +1147,7 @@ mod tests {
                 .to_string_lossy()
                 .to_string(),
         ];
-        expand_version_manager_binaries(&mut pol, home.path()).unwrap();
+        expand_version_manager_binaries(&mut pol, home.path(), None).unwrap();
         assert_eq!(pol.network.endpoints[0].binaries.len(), 1);
     }
 
@@ -1166,5 +1373,332 @@ mod tests {
         assert!(ev2.allowed);
 
         proxy.stop();
+    }
+
+    /// An upstream that records what it receives.
+    async fn sink_upstream() -> (SocketAddr, mpsc::UnboundedReceiver<Vec<u8>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    while let Ok(n @ 1..) = s.read(&mut buf).await {
+                        let _ = tx.send(buf[..n].to_vec());
+                    }
+                });
+            }
+        });
+        (addr, rx)
+    }
+
+    fn allow(host: &str, port: u16, allow_private: bool) -> EffectivePolicy {
+        let mut pol = EffectivePolicy::default();
+        pol.network.endpoints.push(EndpointRule {
+            host: host.to_string(),
+            port,
+            binaries: vec![],
+            allow_private,
+        });
+        pol
+    }
+
+    struct Harness {
+        proxy: SandboxEgressProxy,
+        policy: Arc<RwLock<EffectivePolicy>>,
+        events: mpsc::Receiver<AuditEvent>,
+    }
+
+    async fn harness(pol: EffectivePolicy, limits: ProxyLimits) -> Harness {
+        let policy = Arc::new(RwLock::new(pol));
+        let (tx, events) = mpsc::channel(AUDIT_CHANNEL_CAPACITY);
+        let proxy = start_egress_proxy_with(
+            "sbx-t".to_string(),
+            Arc::clone(&policy),
+            tx,
+            Arc::default(),
+            Arc::default(),
+            limits,
+        )
+        .await
+        .unwrap();
+        Harness {
+            proxy,
+            policy,
+            events,
+        }
+    }
+
+    /// Sends a CONNECT with the given authorization line and returns the reply.
+    async fn connect_with(addr: SocketAddr, target: &str, auth: &str) -> (TcpStream, String) {
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(format!("CONNECT {target} HTTP/1.1\r\n{auth}\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut resp = vec![0u8; 512];
+        let n = tokio::time::timeout(Duration::from_secs(5), c.read(&mut resp))
+            .await
+            .expect("proxy must answer")
+            .unwrap_or(0);
+        (c, String::from_utf8_lossy(&resp[..n]).to_string())
+    }
+
+    fn bearer(proxy: &SandboxEgressProxy) -> String {
+        format!("Proxy-Authorization: Bearer {}\r\n", proxy.auth_token)
+    }
+
+    fn basic(userinfo: &str) -> String {
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(userinfo);
+        format!("Proxy-Authorization: Basic {encoded}\r\n")
+    }
+
+    async fn closed(stream: &mut TcpStream) -> bool {
+        let mut buf = [0u8; 16];
+        matches!(
+            tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buf)).await,
+            Ok(Ok(0) | Err(_))
+        )
+    }
+
+    #[tokio::test]
+    async fn basic_authorization_accepts_the_token_as_password() {
+        let (up, _rx) = sink_upstream().await;
+        let h = harness(allow("127.0.0.1", up.port(), true), ProxyLimits::default()).await;
+        let token = h.proxy.auth_token.clone();
+        for auth in [
+            basic(&format!("anyone:{token}")),
+            basic(&format!(":{token}")),
+            basic(&format!("u:{token}")).replace("Basic", "basic"),
+        ] {
+            let (_c, reply) = connect_with(h.proxy.listen_addr, &up.to_string(), &auth).await;
+            assert!(reply.contains(" 200 "), "{auth} {reply}");
+        }
+        for auth in [
+            basic(&format!("{token}:")),
+            basic(&token),
+            basic("u:wrong"),
+            "Proxy-Authorization: Basic !!!notbase64\r\n".to_string(),
+        ] {
+            let (_c, reply) = connect_with(h.proxy.listen_addr, &up.to_string(), &auth).await;
+            assert!(reply.contains(" 407 "), "{auth} {reply}");
+            // git and cargo wait for this challenge before sending a password.
+            assert!(reply.contains("Proxy-Authenticate: Basic "), "{reply}");
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_logins_write_no_events_under_the_sandbox_and_one_summary() {
+        let mut h = harness(allow("127.0.0.1", 9, true), ProxyLimits::default()).await;
+        for _ in 0..20 {
+            let (_c, reply) = connect_with(h.proxy.listen_addr, "127.0.0.1:9", "").await;
+            assert!(reply.contains(" 407 "), "{reply}");
+        }
+        let mut events = Vec::new();
+        while let Ok(ev) = h.events.try_recv() {
+            events.push(ev);
+        }
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_ne!(events[0].sandbox_id, "sbx-t");
+        assert!(crate::store::validate_audit_event(&events[0]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_connections_have_their_own_bounded_pool() {
+        let limits = ProxyLimits {
+            preauth_slots: 1,
+            ..ProxyLimits::default()
+        };
+        let h = harness(EffectivePolicy::default(), limits).await;
+        let _idle = TcpStream::connect(h.proxy.listen_addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut second = TcpStream::connect(h.proxy.listen_addr).await.unwrap();
+        assert!(closed(&mut second).await);
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_connections_do_not_take_tunnel_slots() {
+        let (up, _rx) = sink_upstream().await;
+        let limits = ProxyLimits {
+            tunnel_slots: 1,
+            ..ProxyLimits::default()
+        };
+        let h = harness(allow("127.0.0.1", up.port(), true), limits).await;
+        let _idle = TcpStream::connect(h.proxy.listen_addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (_c, reply) =
+            connect_with(h.proxy.listen_addr, &up.to_string(), &bearer(&h.proxy)).await;
+        assert!(reply.contains(" 200 "), "{reply}");
+    }
+
+    #[tokio::test]
+    async fn tunnels_are_capped() {
+        let (up, _rx) = sink_upstream().await;
+        let limits = ProxyLimits {
+            tunnel_slots: 1,
+            ..ProxyLimits::default()
+        };
+        let h = harness(allow("127.0.0.1", up.port(), true), limits).await;
+        let auth = bearer(&h.proxy);
+        let (_first, reply) = connect_with(h.proxy.listen_addr, &up.to_string(), &auth).await;
+        assert!(reply.contains(" 200 "), "{reply}");
+        let (_second, reply) = connect_with(h.proxy.listen_addr, &up.to_string(), &auth).await;
+        assert!(reply.contains(" 503 "), "{reply}");
+        assert_eq!(ProxyLimits::default().tunnel_slots, MAX_CONCURRENT_TUNNELS);
+    }
+
+    #[tokio::test]
+    async fn a_silent_connection_is_closed_after_the_header_deadline() {
+        let limits = ProxyLimits {
+            header_timeout: Duration::from_millis(100),
+            ..ProxyLimits::default()
+        };
+        let h = harness(EffectivePolicy::default(), limits).await;
+        let mut c = TcpStream::connect(h.proxy.listen_addr).await.unwrap();
+        assert!(closed(&mut c).await);
+        assert!(ProxyLimits::default().header_timeout <= Duration::from_secs(10));
+    }
+
+    #[test]
+    fn failed_logins_are_summarised_at_most_once_a_minute() {
+        let failures = AuthFailures::default();
+        let start = Instant::now();
+        assert_eq!(failures.record(start), Some(1));
+        assert_eq!(failures.record(start + Duration::from_secs(30)), None);
+        assert_eq!(failures.record(start + Duration::from_secs(59)), None);
+        assert_eq!(failures.record(start + Duration::from_secs(60)), Some(3));
+        assert_eq!(failures.total(), 4);
+    }
+
+    #[test]
+    fn tokens_are_random() {
+        let (a, b) = (generate_proxy_token(), generate_proxy_token());
+        assert_ne!(a, b);
+        assert_ne!(a, "0".repeat(64));
+    }
+
+    #[tokio::test]
+    async fn an_allowed_name_resolving_to_a_private_address_is_refused() {
+        let (up, _rx) = sink_upstream().await;
+        let h = harness(allow("localhost", up.port(), false), ProxyLimits::default()).await;
+        let target = format!("localhost:{}", up.port());
+        let (_c, reply) = connect_with(h.proxy.listen_addr, &target, &bearer(&h.proxy)).await;
+        assert!(reply.contains("private_ip_blocked"), "{reply}");
+    }
+
+    #[tokio::test]
+    async fn tls_without_the_matching_sni_never_reaches_the_upstream() {
+        let (up, mut received) = sink_upstream().await;
+        let limits = ProxyLimits {
+            sni_port: up.port(),
+            ..ProxyLimits::default()
+        };
+        assert_eq!(ProxyLimits::default().sni_port, 443);
+        let mut h = harness(allow("127.0.0.1", up.port(), true), limits).await;
+        let mut no_sni = client_hello_record("");
+        // Turn the server_name extension into an unrelated one.
+        let at = no_sni.len() - 11;
+        no_sni[at..at + 2].copy_from_slice(&[0xff, 0x01]);
+        assert_eq!(parse_tls_client_hello_sni(&no_sni), None);
+        for (hello, reason) in [
+            (client_hello_record("evil.example"), "tls_sni_mismatch"),
+            (no_sni, "tls_sni_missing"),
+        ] {
+            let (mut c, reply) =
+                connect_with(h.proxy.listen_addr, &up.to_string(), &bearer(&h.proxy)).await;
+            assert!(reply.contains(" 200 "), "{reply}");
+            c.write_all(&hello).await.unwrap();
+            assert!(closed(&mut c).await, "{reason}");
+            assert_eq!(
+                h.events.recv().await.unwrap().reason.as_deref(),
+                Some(reason)
+            );
+        }
+        assert!(received.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn an_idle_tunnel_is_closed() {
+        let (up, _rx) = sink_upstream().await;
+        let limits = ProxyLimits {
+            idle_timeout: Duration::from_millis(200),
+            ..ProxyLimits::default()
+        };
+        let h = harness(allow("127.0.0.1", up.port(), true), limits).await;
+        let (mut c, reply) =
+            connect_with(h.proxy.listen_addr, &up.to_string(), &bearer(&h.proxy)).await;
+        assert!(reply.contains(" 200 "), "{reply}");
+        assert!(closed(&mut c).await);
+    }
+
+    #[tokio::test]
+    async fn tightening_the_policy_closes_tunnels_no_longer_allowed() {
+        let (up, _rx) = sink_upstream().await;
+        let limits = ProxyLimits {
+            recheck_interval: Duration::from_millis(20),
+            ..ProxyLimits::default()
+        };
+        let h = harness(allow("127.0.0.1", up.port(), true), limits).await;
+        let (mut c, reply) =
+            connect_with(h.proxy.listen_addr, &up.to_string(), &bearer(&h.proxy)).await;
+        assert!(reply.contains(" 200 "), "{reply}");
+        *h.policy.write().await = EffectivePolicy::default();
+        assert!(closed(&mut c).await);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn expansion_refuses_writable_toolchains_and_adds_canonical_paths() {
+        let home = TempDir::new().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        let real = root.join(".rustup/toolchains/stable/bin/cargo");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::write(&real, b"").unwrap();
+        // A second toolchain that is only a link to the first.
+        std::os::unix::fs::symlink(
+            root.join(".rustup/toolchains/stable"),
+            root.join(".rustup/toolchains/alias"),
+        )
+        .unwrap();
+
+        let mut pol = rustup_policy(&root, true);
+        expand_version_manager_binaries(&mut pol, &root, None).unwrap();
+        assert_eq!(
+            pol.network.endpoints[0].binaries[1..],
+            [real.display().to_string()]
+        );
+
+        // Mounted read-write inside the toolchain root.
+        let mut pol = rustup_policy(&root, true);
+        pol.filesystem.read_write = vec!["~/.rustup/toolchains/stable".to_string()];
+        assert!(expand_version_manager_binaries(&mut pol, &root, None).is_err());
+
+        // A working directory that covers the toolchain is writable too.
+        for workdir in [root.clone(), root.join(".rustup/toolchains/stable")] {
+            let mut pol = rustup_policy(&root, true);
+            assert!(expand_version_manager_binaries(&mut pol, &root, Some(&workdir)).is_err());
+            assert_eq!(pol.network.endpoints[0].binaries.len(), 1);
+        }
+        let mut pol = rustup_policy(&root, true);
+        expand_version_manager_binaries(&mut pol, &root, Some(&root.join("project"))).unwrap();
+        assert_eq!(pol.network.endpoints[0].binaries.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn expansion_drops_a_readable_target_outside_the_toolchain_root() {
+        let home = TempDir::new().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        let outside = root.join("outside-cargo");
+        std::fs::write(&outside, b"").unwrap();
+        let link = root.join(".rustup/toolchains/stable/bin/cargo");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let mut pol = rustup_policy(&root, true);
+        pol.filesystem.read_only = vec![root.display().to_string()];
+        expand_version_manager_binaries(&mut pol, &root, None).unwrap();
+        assert_eq!(pol.network.endpoints[0].binaries.len(), 1);
     }
 }

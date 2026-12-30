@@ -114,7 +114,7 @@ pub enum IpcResponse {
     Registered {
         /// Loopback address (`127.0.0.1:<port>`) of the sandbox's egress proxy.
         egress_proxy_addr: String,
-        /// Per-sandbox proxy secret, sent as `Proxy-Authorization: Bearer <token>`.
+        /// Per-sandbox proxy secret, sent as a bearer token or `Basic` password.
         /// Returned only to the registering peer; never logged.
         proxy_token: String,
     },

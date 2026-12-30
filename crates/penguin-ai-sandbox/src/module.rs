@@ -35,7 +35,10 @@ use crate::store::{
     AuditEvent, AuditQueue, CachedPolicyState, SandboxInventory, SandboxRecord,
     validate_audit_event,
 };
-use crate::user_proxy::{AUDIT_CHANNEL_CAPACITY, SandboxEgressProxy, start_egress_proxy_counting};
+use crate::user_proxy::{
+    AUDIT_CHANNEL_CAPACITY, AuthFailures, SandboxEgressProxy, UNAUTHENTICATED_SANDBOX_ID,
+    start_egress_proxy_counting,
+};
 
 /// How long `stop` spends storing events the proxies had already queued.
 const AUDIT_DRAIN_DEADLINE: Duration = Duration::from_secs(5);
@@ -66,6 +69,7 @@ struct ModuleRuntime {
     inventory: Mutex<SandboxInventory>,
     plugins: Mutex<PluginRegistry>,
     proxies: Mutex<HashMap<String, SandboxEgressProxy>>,
+    auth_failures: Arc<AuthFailures>,
     shared_policy: Arc<RwLock<EffectivePolicy>>,
     audit_tx: Mutex<Option<mpsc::Sender<AuditEvent>>>,
     metrics: AiSandboxMetrics,
@@ -217,6 +221,7 @@ impl Module for AiSandboxModule {
             inventory: Mutex::new(inventory),
             plugins: Mutex::new(plugins),
             proxies: Mutex::new(HashMap::new()),
+            auth_failures: Arc::default(),
             shared_policy: Arc::new(RwLock::new(EffectivePolicy::default())),
             audit_tx: Mutex::new(None),
             metrics,
@@ -374,6 +379,8 @@ impl Module for AiSandboxModule {
         );
         detail.insert("audit_queue_depth".to_string(), depth.to_string());
         detail.insert("audit_dropped".to_string(), dropped.to_string());
+        let auth_failures = rt.auth_failures.total();
+        detail.insert("proxy_auth_failures".to_string(), auth_failures.to_string());
         if rt.audit_loss_unknown {
             detail.insert("audit_loss_unknown".to_string(), "true".to_string());
         }
@@ -959,7 +966,10 @@ impl IpcHandler for RuntimeIpcHandler {
                 started_at,
                 pid,
             } => {
-                if !crate::policy::validate_sandbox_id(&sandbox_id) {
+                // The reserved id labels failed-login events.
+                if !crate::policy::validate_sandbox_id(&sandbox_id)
+                    || sandbox_id == UNAUTHENTICATED_SANDBOX_ID
+                {
                     return IpcResponse::Error {
                         message: "invalid sandbox_id".to_string(),
                     };
@@ -1017,6 +1027,7 @@ impl IpcHandler for RuntimeIpcHandler {
                     Arc::clone(&self.rt.shared_policy),
                     audit_tx,
                     Arc::clone(&self.rt.audit_dropped),
+                    Arc::clone(&self.rt.auth_failures),
                 )
                 .await
                 {
@@ -2713,6 +2724,36 @@ policy:
                 })
                 .collect(),
         }
+    }
+
+    #[tokio::test]
+    async fn failed_proxy_logins_are_counted_in_status_under_a_reserved_id() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = TempDir::new().unwrap();
+        let module = module_with(&dir, &Arc::default(), "audit_queue_capacity: 8\n").await;
+        assert!(matches!(
+            ipc(&module, register("unauthenticated", "claude")).await,
+            IpcResponse::Error { .. }
+        ));
+        let reply = ipc(&module, register("s-auth", "claude")).await;
+        let IpcResponse::Registered {
+            egress_proxy_addr: address,
+            ..
+        } = reply
+        else {
+            panic!("{reply:?}");
+        };
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        client
+            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(
+            detail(&module, "proxy_auth_failures").await.as_deref(),
+            Some("1")
+        );
     }
 
     #[tokio::test]
