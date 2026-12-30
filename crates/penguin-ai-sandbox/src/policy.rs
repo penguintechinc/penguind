@@ -1850,6 +1850,7 @@ mod tests {
         let long = format!("/{}", "a/".repeat(2100));
         assert_eq!(resolve_fs_access(&p, &long, None), FsAccess::Deny);
         assert!(normalize_path(&long).is_err());
+        assert!(real_path(&long).is_err());
     }
 
     #[cfg(unix)]
