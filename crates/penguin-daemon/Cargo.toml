@@ -23,6 +23,10 @@ penguin-telemetry.workspace = true
 # recognise through these two.
 penguin-extplugin.workspace = true
 penguin-goplugin-host.workspace = true
+# Hub sync client (enroll, ETag poll, offline cache, limits clamp); spawned
+# behind the `penguind.hub-client` flag from `hub.rs`.
+penguin-hub-client.workspace = true
+prometheus.workspace = true
 # waddles modules: social owns SessionProxy, gateway owns BridgeActionProxy.
 penguin-module-waddles-social.workspace = true
 penguin-module-waddles-gateway.workspace = true
@@ -63,3 +67,10 @@ sha2 = "=0.11.0"
 penguin-module-squawk.workspace = true
 penguin-module-tobogganing.workspace = true
 prometheus.workspace = true
+
+# Hub E2E agent driver (tests/e2e/hub_api): the real hub client + sink
+# path, driven by the pytest harness over stdin/stdout. Built only by
+# `make test-e2e-hub`; uses dev-dependencies (minisign, sha2, tempfile).
+[[example]]
+name = "hub_e2e_agent"
+path = "../../tests/e2e/hub_api/agent/main.rs"
