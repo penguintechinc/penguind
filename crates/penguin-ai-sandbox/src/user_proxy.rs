@@ -308,16 +308,20 @@ async fn start_egress_proxy_with(
                         let Ok(lookup) = lookup else {
                             break;
                         };
-                        // Dropping the stream closes it: no task for the excess.
-                        let limits = &shared.limits;
-                        let Some(fd) = limits.budget.take(limits.account, FdUse::Proxy) else {
-                            continue;
+                        // Not the owner's share: that is charged once the
+                        // peer is known to be the owner.
+                        let pooled = if access.is_some() {
+                            tokio::select! {
+                                _ = loop_cancel.cancelled() => break,
+                                pooled = shared.limits.budget.lookup_slot() => pooled,
+                            }
+                        } else {
+                            None
                         };
                         let ctx = Arc::clone(&shared);
                         let (access, preauth) = (access.clone(), Arc::clone(&preauth));
                         let conn_cancel = loop_cancel.child_token();
                         tokio::spawn(async move {
-                            let _fd = fd;
                             let serve = async {
                                 // Before a slot is taken.
                                 if let Some(access) = &access
@@ -326,7 +330,13 @@ async fn start_egress_proxy_with(
                                     ctx.auth_failures.peers_refused.fetch_add(1, Ordering::Relaxed);
                                     return;
                                 }
-                                drop(lookup);
+                                // Dropping the stream closes it.
+                                let limits = &ctx.limits;
+                                let Some(_fd) = limits.budget.take(limits.account, FdUse::Proxy)
+                                else {
+                                    return;
+                                };
+                                drop((pooled, lookup));
                                 let Ok(permit) = preauth.try_acquire_owned() else {
                                     return;
                                 };
@@ -1632,9 +1642,10 @@ mod tests {
     }
 
     /// A proxy whose owner lookup hangs for the first connection only, until
-    /// the returned sender is used.
+    /// the returned sender is used. That peer then proves to be `first_peer`.
     async fn with_a_stuck_lookup(
-        lookup_slots: usize,
+        limits: ProxyLimits,
+        first_peer: u32,
     ) -> (SandboxEgressProxy, std::sync::mpsc::Sender<()>) {
         let (release, stuck) = std::sync::mpsc::channel::<()>();
         let stuck = Mutex::new(Some(stuck));
@@ -1645,13 +1656,10 @@ mod tests {
                 let first = stuck.lock().unwrap().take();
                 if let Some(stuck) = first {
                     let _ = stuck.recv_timeout(Duration::from_secs(10));
+                    return Some(first_peer);
                 }
                 Some(owner)
             }),
-        };
-        let limits = ProxyLimits {
-            lookup_slots,
-            ..ProxyLimits::default()
         };
         let (tx, _rx) = mpsc::channel(AUDIT_CHANNEL_CAPACITY);
         let proxy = start_egress_proxy_with(
@@ -1668,21 +1676,60 @@ mod tests {
         (proxy, release)
     }
 
+    /// Whether a request on a new connection to `proxy` gets an answer soon.
+    async fn answers(proxy: &SandboxEgressProxy) -> bool {
+        let mut conn = TcpStream::connect(proxy.listen_addr).await.unwrap();
+        conn.write_all(b"CONNECT a:1 HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut reply = [0u8; 16];
+        let read = tokio::time::timeout(Duration::from_millis(500), conn.read(&mut reply));
+        matches!(read.await, Ok(Ok(1..)))
+    }
+
     #[tokio::test]
     async fn a_stuck_owner_lookup_holds_up_only_its_own_connection() {
-        for (slots, served) in [(2, true), (1, false)] {
-            let (proxy, release) = with_a_stuck_lookup(slots).await;
+        for (lookup_slots, served) in [(2, true), (1, false)] {
+            let limits = ProxyLimits {
+                lookup_slots,
+                ..ProxyLimits::default()
+            };
+            let (proxy, release) = with_a_stuck_lookup(limits, me()).await;
             let _first = TcpStream::connect(proxy.listen_addr).await.unwrap();
             tokio::time::sleep(Duration::from_millis(100)).await;
-            let mut second = TcpStream::connect(proxy.listen_addr).await.unwrap();
-            second
-                .write_all(b"CONNECT a:1 HTTP/1.1\r\n\r\n")
-                .await
-                .unwrap();
-            let mut reply = [0u8; 16];
-            let wait = Duration::from_millis(500);
-            let read = tokio::time::timeout(wait, second.read(&mut reply)).await;
-            assert_eq!(read.is_ok(), served, "{slots}: {read:?}");
+            assert_eq!(answers(&proxy).await, served, "{lookup_slots}");
+            release.send(()).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_peer_not_known_to_be_the_owner_takes_none_of_the_owners_share() {
+        let limits = ProxyLimits {
+            budget: FdBudget::new(10, 1, 0),
+            account: me(),
+            ..ProxyLimits::default()
+        };
+        // Another user's connection, its lookup still running.
+        let (proxy, release) = with_a_stuck_lookup(limits, me() + 1).await;
+        let _stranger = TcpStream::connect(proxy.listen_addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(answers(&proxy).await);
+        release.send(()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn lookups_of_all_proxies_share_one_small_pool() {
+        for (pool, served) in [(2, true), (1, false)] {
+            let limits = ProxyLimits {
+                budget: FdBudget::with_lookups(10, 10, 0, pool),
+                account: me(),
+                ..ProxyLimits::default()
+            };
+            let (busy, release) = with_a_stuck_lookup(limits.clone(), me()).await;
+            let other = harness(EffectivePolicy::default(), limits).await;
+            let _first = TcpStream::connect(busy.listen_addr).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(answers(&other.proxy).await, served, "{pool}");
             release.send(()).unwrap();
         }
     }

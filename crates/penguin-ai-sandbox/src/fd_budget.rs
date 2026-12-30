@@ -4,12 +4,16 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
 /// Most descriptors budgeted, however high the process limit is.
 const MAX_BUDGET: u64 = 65_536;
 /// Fewest descriptors kept for everything that is not a connection.
 const MIN_RESERVE: u64 = 64;
 /// Descriptors of a user's share that only the IPC server may take.
 const IPC_RESERVE: usize = 16;
+/// Most connections whose peer is being looked up at once, over all proxies.
+const LOOKUP_POOL: u64 = 64;
 
 /// What a descriptor is taken for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +40,9 @@ pub(crate) struct FdBudget {
     per_uid: usize,
     ipc_reserve: usize,
     used: Mutex<Used>,
+    /// Descriptors of connections whose peer is not yet known to be the owner.
+    /// Apart from the shares, so that strangers cannot use an owner's up.
+    lookups: Arc<Semaphore>,
 }
 
 /// One descriptor, given back on drop.
@@ -48,8 +55,20 @@ pub(crate) struct FdPermit {
 impl FdBudget {
     /// A budget of `total` descriptors, `per_uid` of them for any one user, of
     /// which proxies leave `ipc_reserve` to the IPC server.
+    #[cfg(test)]
     pub(crate) fn new(total: usize, per_uid: usize, ipc_reserve: usize) -> Arc<Self> {
+        Self::with_lookups(total, per_uid, ipc_reserve, LOOKUP_POOL as usize)
+    }
+
+    /// [`Self::new`] with a lookup pool of `lookups` descriptors.
+    pub(crate) fn with_lookups(
+        total: usize,
+        per_uid: usize,
+        ipc_reserve: usize,
+        lookups: usize,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            lookups: Arc::new(Semaphore::new(lookups)),
             total,
             per_uid,
             ipc_reserve,
@@ -58,13 +77,16 @@ impl FdBudget {
     }
 
     /// The budget under a process limit of `limit` descriptors: a quarter is
-    /// kept back, and one user gets half of the rest.
+    /// kept back, a small pool is set aside for peer lookups, and one user
+    /// gets half of the rest.
     fn for_limit(limit: u64) -> Arc<Self> {
         let reserve = (limit / 4).max(MIN_RESERVE);
-        let total = limit.saturating_sub(reserve).min(MAX_BUDGET);
-        let total = usize::try_from(total).unwrap_or(usize::MAX);
+        let shared = limit.saturating_sub(reserve).min(MAX_BUDGET);
+        let lookups = (shared / 8).clamp(1, LOOKUP_POOL);
+        let total = usize::try_from(shared - lookups).unwrap_or(usize::MAX);
         let per_uid = total / 2;
-        Self::new(total, per_uid, IPC_RESERVE.min(per_uid / 4))
+        let ipc_reserve = IPC_RESERVE.min(per_uid / 4);
+        Self::with_lookups(total, per_uid, ipc_reserve, lookups as usize)
     }
 
     /// The budget of this process. The first call raises the soft descriptor
@@ -72,6 +94,12 @@ impl FdBudget {
     pub(crate) fn process() -> Arc<Self> {
         static PROCESS: OnceLock<Arc<FdBudget>> = OnceLock::new();
         Arc::clone(PROCESS.get_or_init(|| Self::for_limit(raised_limit())))
+    }
+
+    /// Waits for room to look a peer up.
+    pub(crate) async fn lookup_slot(&self) -> Option<OwnedSemaphorePermit> {
+        // Never closed, so this does not return `None`.
+        Arc::clone(&self.lookups).acquire_owned().await.ok()
     }
 
     /// Takes one descriptor for `uid`, or `None` when its share or the whole
@@ -187,10 +215,12 @@ mod tests {
                 budget.per_uid > 0 && budget.per_uid < budget.total,
                 "{limit}"
             );
-            assert!((budget.total as u64) < limit, "{limit}");
+            let lookups = budget.lookups.available_permits();
+            assert!(lookups > 0, "{limit}");
+            assert!(((budget.total + lookups) as u64) < limit, "{limit}");
             assert!(budget.total as u64 <= MAX_BUDGET, "{limit}");
         }
-        assert_eq!(FdBudget::for_limit(1024).total, 768);
+        assert_eq!(FdBudget::for_limit(1024).total, 704);
     }
 
     #[cfg(unix)]
