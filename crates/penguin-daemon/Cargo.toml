@@ -23,6 +23,10 @@ penguin-telemetry.workspace = true
 # recognise through these two.
 penguin-extplugin.workspace = true
 penguin-goplugin-host.workspace = true
+# Hub sync client (enroll, ETag poll, offline cache, limits clamp); spawned
+# behind the `penguind.hub-client` flag from `hub.rs`.
+penguin-hub-client.workspace = true
+prometheus.workspace = true
 # waddles modules: social owns SessionProxy, gateway owns BridgeActionProxy.
 penguin-module-waddles-social.workspace = true
 penguin-module-waddles-gateway.workspace = true
