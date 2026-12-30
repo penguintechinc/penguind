@@ -941,6 +941,42 @@ pub(crate) fn holds_restricted_path(
         })
 }
 
+/// Whether a `deny` entry (or, with `read_only`, a `read_only` one) of the
+/// policy or a ceiling lies above, at or beneath `tree`, comparing both as
+/// written and as resolved. An entry that cannot be placed counts.
+pub(crate) fn touches_rule(
+    policy: &EffectivePolicy,
+    tree: &str,
+    read_only: bool,
+    home_dir: Option<&str>,
+) -> bool {
+    let fold = cfg!(target_os = "macos");
+    let real = real_path(tree).ok();
+    let trees: Vec<&Path> = std::iter::once(Path::new(tree))
+        .chain(real.as_deref())
+        .collect();
+    let layers = std::iter::once(&policy.filesystem).chain(&policy.filesystem.ceilings);
+    layers
+        .flat_map(|fs| {
+            let kept = read_only.then_some(&fs.read_only);
+            fs.deny.iter().chain(kept.into_iter().flatten())
+        })
+        .any(|raw| {
+            let Some(lexical) = normalize_path(raw)
+                .ok()
+                .and_then(|p| expand_home(&p, home_dir))
+            else {
+                return true;
+            };
+            let resolved = real_path(&lexical).unwrap_or_else(|ancestor| ancestor);
+            trees.iter().any(|tree| {
+                [Path::new(&lexical), &resolved]
+                    .iter()
+                    .any(|entry| path_covers(entry, tree, fold) || path_covers(tree, entry, fold))
+            })
+        })
+}
+
 /// Access under one set of rules:
 /// - `deny` always wins.
 /// - Between `read_only` and `read_write`, the deepest matching path wins.

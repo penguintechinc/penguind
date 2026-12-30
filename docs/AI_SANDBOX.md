@@ -182,8 +182,31 @@ directory (`.ssh`, `.gnupg`, `.aws`, `.kube`, `.config/gh`, `.config/gshell`,
 `.config/gcloud`, `.docker`, `.netrc`, `.git-credentials`) of any user or of
 root. Users are those in `/etc/passwd` and the directories in `/home` and
 `/Users`. On a managed machine the request must name a `server` listed in
-`mcp_servers`, ports must be among the policy's endpoints, and every path must
-be a grant the policy allows.
+`mcp_servers`, ports must be among the policy's endpoints, and every extra
+path must be a grant the policy allows. `mode: host` is refused there.
+
+Every plan also carries a fixed runtime baseline that the policy need not name:
+
+- read-only: `/usr`, `/usr/local`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/etc`,
+  `/opt/homebrew`, `/nix/store`, `/run/systemd/resolve`, `/proc`, `/sys`;
+- devices: `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom`,
+  `/dev/tty`;
+- scratch: `/tmp`.
+
+On an unmanaged machine the devices and the host's `/tmp` are writable. On a
+managed machine:
+
+- an entry is left out when a `deny` lies above, at or beneath it, also through
+  a link (`deny: [/usr]` removes `/bin` where it links into `/usr`);
+- a device is writable only where the policy grants it `read_write`, so a
+  server that writes to `/dev/null` needs that grant;
+- the host's `/tmp` is not granted. `private_tmp` asks the launcher to give the
+  server its own empty `/tmp`, and is off when a `deny` or `read_only` entry
+  touches `/tmp`;
+- `allowed_tcp_ports` is empty. `allowed_endpoints` holds the policy's endpoint
+  rules (host, port, binaries, `allow_private`) for the requested ports, which
+  the launcher must enforce by host. A Seatbelt profile cannot name hosts, so
+  the managed one allows no network.
 
 ## Plugins
 

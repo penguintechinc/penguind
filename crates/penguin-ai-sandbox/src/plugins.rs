@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::AiSandboxError;
 use crate::policy::{
-    EffectivePolicy, check_tree_grant, holds_restricted_path, normalize_path, real_path,
+    EffectivePolicy, EndpointRule, FsAccess, check_tree_grant, normalize_path, real_path,
+    resolve_fs_access, touches_rule,
 };
 use crate::store::write_atomic_private;
 
@@ -33,6 +34,9 @@ pub const FORBIDDEN_MCP_HOME_PREFIXES: &[&str] = &[
 ];
 
 /// System directories mounted read-only for OS-confined MCP server processes.
+/// This list and [`DEVICE_PATHS`] are the runtime baseline: a managed machine
+/// grants them read-only without the policy naming them, never against a
+/// `deny`.
 const SYSTEM_RO_DIRS: &[&str] = &[
     "/usr",
     "/bin",
@@ -48,15 +52,19 @@ const SYSTEM_RO_DIRS: &[&str] = &[
     "/sys",
 ];
 
-/// Device and scratch paths granted read-write to OS-confined MCP servers.
-const SYSTEM_RW_PATHS: &[&str] = &[
+/// Device nodes of the baseline. Writable on an unmanaged machine; on a
+/// managed one only where the policy grants `read_write`.
+const DEVICE_PATHS: &[&str] = &[
     "/dev/null",
     "/dev/zero",
     "/dev/random",
     "/dev/urandom",
     "/dev/tty",
-    "/tmp",
 ];
+
+/// Scratch directory: the host's on an unmanaged machine, a private one on a
+/// managed machine.
+const TMP_DIR: &str = "/tmp";
 
 /// Isolation tier for a host-side MCP server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -89,6 +97,12 @@ pub struct McpOsIsolationPlan {
     pub path_rules: Vec<McpPathRule>,
     /// Allowed outbound TCP ports (Landlock ABI v4+).
     pub allowed_tcp_ports: Vec<u16>,
+    /// Give the server its own empty, writable `/tmp`, not the host's.
+    #[serde(default)]
+    pub private_tmp: bool,
+    /// Managed machines only: the `host:port` pairs the server may reach.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_endpoints: Vec<EndpointRule>,
     /// Generated macOS Seatbelt SBPL profile (when targeting macOS).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub macos_seatbelt_profile: Option<String>,
@@ -256,6 +270,21 @@ pub struct ManagedMcp<'a> {
 }
 
 impl ManagedMcp<'_> {
+    /// The baseline rules this policy leaves, and whether the server may have
+    /// a private `/tmp`.
+    fn baseline(&self, home: Option<&str>) -> (BTreeMap<PathBuf, bool>, bool) {
+        let denied = |path: &str| touches_rule(self.policy, path, false, home);
+        let system = SYSTEM_RO_DIRS.iter().filter(|dir| !denied(dir));
+        let mut rules: BTreeMap<PathBuf, bool> =
+            system.map(|dir| (PathBuf::from(dir), true)).collect();
+        for device in DEVICE_PATHS.iter().filter(|dir| !denied(dir)) {
+            let access = resolve_fs_access(self.policy, device, home);
+            rules.insert(PathBuf::from(device), access != FsAccess::ReadWrite);
+        }
+        let private_tmp = !touches_rule(self.policy, TMP_DIR, true, home);
+        (rules, private_tmp)
+    }
+
     /// The server must be one the policy names, and each port one that some
     /// endpoint of the policy uses.
     fn check(&self, ports: &[u16]) -> Result<(), AiSandboxError> {
@@ -280,8 +309,10 @@ impl ManagedMcp<'_> {
 /// Builds an OS-native confinement plan for an MCP server command.
 ///
 /// With `managed`, the server, ports and every requested path are held to that
-/// policy, and a system directory with a denied path beneath it is left out.
-/// Without it only the secret directories are protected.
+/// policy: host mode is refused, a baseline entry that a `deny` touches is left
+/// out, the baseline is read-only with a private `/tmp`, and ports are granted
+/// only as the policy's `host:port` pairs. Without it only the secret
+/// directories are protected.
 pub fn build_mcp_isolation_plan(
     mode: McpIsolationMode,
     os: &str,
@@ -293,6 +324,11 @@ pub fn build_mcp_isolation_plan(
 ) -> Result<McpOsIsolationPlan, AiSandboxError> {
     if let Some(managed) = &managed {
         managed.check(allowed_tcp_ports)?;
+        if mode == McpIsolationMode::Host {
+            return Err(AiSandboxError::Policy(
+                "a managed machine plans no unconfined MCP server; request mode 'os'".to_string(),
+            ));
+        }
     }
     if mode == McpIsolationMode::Host {
         return Ok(McpOsIsolationPlan {
@@ -300,23 +336,24 @@ pub fn build_mcp_isolation_plan(
             effective_enforced: false,
             path_rules: Vec::new(),
             allowed_tcp_ports: Vec::new(),
+            private_tmp: false,
+            allowed_endpoints: Vec::new(),
             macos_seatbelt_profile: None,
         });
     }
 
-    let mut rules_map: BTreeMap<PathBuf, bool> = BTreeMap::new();
-    let baseline = SYSTEM_RO_DIRS
-        .iter()
-        .map(|d| (d, true))
-        .chain(SYSTEM_RW_PATHS.iter().map(|d| (d, false)));
-    for (dir, read_only) in baseline {
-        let path = PathBuf::from(dir);
-        // A mount rule cannot carve a denied path out, so leave the whole out.
-        let denied = managed.is_some_and(|m| holds_restricted_path(m.policy, &path, false, home));
-        if !denied {
-            rules_map.insert(path, read_only);
+    let (mut rules_map, private_tmp) = match &managed {
+        Some(managed) => managed.baseline(home),
+        None => {
+            let system = SYSTEM_RO_DIRS.iter().map(|dir| (dir, true));
+            let scratch = DEVICE_PATHS.iter().chain([&TMP_DIR]);
+            let rules = system
+                .chain(scratch.map(|dir| (dir, false)))
+                .map(|(dir, read_only)| (PathBuf::from(dir), read_only))
+                .collect();
+            (rules, false)
         }
-    }
+    };
     let requested = extra_ro
         .iter()
         .map(|p| (p, true, "mcp ro path"))
@@ -340,13 +377,31 @@ pub fn build_mcp_isolation_plan(
         }
     }
 
+    // A requested `/tmp` is the host's, which the private one would hide.
+    let private_tmp = private_tmp && !rules_map.contains_key(Path::new(TMP_DIR));
+    // A bare port would reach any host, so a managed plan names pairs only.
+    let (ports, allowed_endpoints) = match &managed {
+        Some(managed) => (
+            &[][..],
+            managed
+                .policy
+                .network
+                .endpoints
+                .iter()
+                .filter(|e| allowed_tcp_ports.contains(&e.port))
+                .cloned()
+                .collect(),
+        ),
+        None => (allowed_tcp_ports, Vec::new()),
+    };
+
     let path_rules: Vec<McpPathRule> = rules_map
         .into_iter()
         .map(|(path, read_only)| McpPathRule { path, read_only })
         .collect();
 
     let sbpl = if os == "macos" {
-        Some(render_macos_sbpl(&path_rules, allowed_tcp_ports)?)
+        Some(render_macos_sbpl(&path_rules, ports)?)
     } else {
         None
     };
@@ -356,7 +411,9 @@ pub fn build_mcp_isolation_plan(
         // Nothing applies this plan yet (no launcher); say so rather than claim it.
         effective_enforced: false,
         path_rules,
-        allowed_tcp_ports: allowed_tcp_ports.to_vec(),
+        allowed_tcp_ports: ports.to_vec(),
+        private_tmp,
+        allowed_endpoints,
         macos_seatbelt_profile: sbpl,
     })
 }
@@ -1127,7 +1184,8 @@ mod tests {
     fn a_managed_plan_is_limited_to_the_policy_ports_and_servers() {
         let dir = TempDir::new().unwrap();
         let policy = managed_policy(&dir.path().canonicalize().unwrap());
-        for mode in [McpIsolationMode::Os, McpIsolationMode::Host] {
+        {
+            let mode = McpIsolationMode::Os;
             let plan = |server: Option<&str>, ports: &[u16]| {
                 let managed = ManagedMcp {
                     policy: &policy,
@@ -1140,6 +1198,124 @@ mod tests {
             assert!(plan(Some("evil"), &[443]).is_err());
             assert!(plan(None, &[]).is_err());
         }
+    }
+
+    /// An OS plan for `policy` with no extra paths.
+    #[cfg(unix)]
+    fn baseline_plan(policy: &EffectivePolicy, ports: &[u16]) -> McpOsIsolationPlan {
+        let managed = ManagedMcp {
+            policy,
+            server: Some("docs"),
+        };
+        let os = McpIsolationMode::Os;
+        build_mcp_isolation_plan(os, "macos", &[], &[], ports, None, Some(managed)).unwrap()
+    }
+
+    /// Whether a rule of the plan reaches `dir`, through a link or not.
+    #[cfg(unix)]
+    fn grants(plan: &McpOsIsolationPlan, dir: &str) -> bool {
+        plan.path_rules.iter().any(|rule| {
+            let real = std::fs::canonicalize(&rule.path).unwrap_or_else(|_| rule.path.clone());
+            real.starts_with(dir) || rule.path.starts_with(dir)
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_managed_baseline_is_read_only_with_a_private_tmp() {
+        let mut policy = EffectivePolicy {
+            mcp_servers: vec!["docs".to_string()],
+            ..Default::default()
+        };
+        let plan = baseline_plan(&policy, &[]);
+        assert!(plan.path_rules.iter().all(|r| r.read_only), "{plan:?}");
+        assert!(grants(&plan, "/usr") && grants(&plan, "/dev/null"));
+        assert!(!grants(&plan, "/tmp"));
+        assert!(plan.private_tmp);
+
+        // A device is writable only when the policy says so.
+        policy.filesystem.read_write = vec!["/dev/null".to_string()];
+        let plan = baseline_plan(&policy, &[]);
+        let writable: Vec<_> = plan.path_rules.iter().filter(|r| !r.read_only).collect();
+        assert_eq!(writable.len(), 1, "{writable:?}");
+        assert_eq!(writable[0].path, Path::new("/dev/null"));
+
+        // A policy keeping `/tmp` read-only gets no writable tmp at all.
+        for entry in ["/tmp", "/"] {
+            policy.filesystem.read_only = vec![entry.to_string()];
+            assert!(!baseline_plan(&policy, &[]).private_tmp, "{entry}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_deny_removes_every_baseline_entry_it_touches() {
+        let denying = |entry: &str| {
+            let mut policy = EffectivePolicy {
+                mcp_servers: vec!["docs".to_string()],
+                ..Default::default()
+            };
+            policy.filesystem.deny = vec![entry.to_string()];
+            baseline_plan(&policy, &[])
+        };
+        // Above, at and beneath an entry; `/bin` may be a link into `/usr`.
+        for (deny, gone) in [
+            ("/usr", "/usr"),
+            ("/dev", "/dev"),
+            ("/dev/null", "/dev/null"),
+            ("/etc/shadow", "/etc"),
+            ("/tmp", "/tmp"),
+        ] {
+            let plan = denying(deny);
+            assert!(!grants(&plan, gone), "{deny}: {plan:?}");
+            assert_eq!(plan.private_tmp, deny != "/tmp", "{deny}");
+        }
+        assert!(!denying("/tmp/inside").private_tmp);
+        let none = denying("/");
+        assert!(none.path_rules.is_empty(), "{none:?}");
+        assert!(!none.private_tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_ports_are_tied_to_their_hosts() {
+        let policy = EffectivePolicy {
+            mcp_servers: vec!["docs".to_string()],
+            network: crate::policy::NetworkPolicy {
+                endpoints: serde_norway::from_str(
+                    "[{host: a.example, port: 443}, {host: b.example, port: 8443}]",
+                )
+                .unwrap(),
+            },
+            ..Default::default()
+        };
+        let plan = baseline_plan(&policy, &[443]);
+        let pairs: Vec<_> = plan
+            .allowed_endpoints
+            .iter()
+            .map(|e| (e.host.as_str(), e.port))
+            .collect();
+        assert_eq!(pairs, [("a.example", 443)]);
+        // A bare port would open it to every host, so none is granted.
+        assert!(plan.allowed_tcp_ports.is_empty(), "{plan:?}");
+        let profile = plan.macos_seatbelt_profile.unwrap();
+        assert!(!profile.contains("network"), "{profile}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_managed_machine_plans_no_unconfined_server() {
+        let policy = EffectivePolicy {
+            mcp_servers: vec!["docs".to_string()],
+            ..Default::default()
+        };
+        let managed = ManagedMcp {
+            policy: &policy,
+            server: Some("docs"),
+        };
+        let host = McpIsolationMode::Host;
+        let planned = build_mcp_isolation_plan(host, "linux", &[], &[], &[], None, Some(managed));
+        assert!(planned.is_err(), "{planned:?}");
     }
 
     #[cfg(unix)]
