@@ -1090,7 +1090,17 @@ mod tests {
         assert!(UnixStream::connect(&sock).await.is_ok());
         // Once nobody listens, what is left is stale and replaced.
         drop(other);
-        bind_ipc(&sock, me(), None).expect("stale socket");
+        // A process another test is starting holds a copy of the listener
+        // until it has exec'd, so the socket can stay live for a moment.
+        let mut bound = bind_ipc(&sock, me(), None);
+        for _ in 0..200 {
+            if bound.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            bound = bind_ipc(&sock, me(), None);
+        }
+        bound.expect("stale socket");
     }
 
     #[tokio::test]

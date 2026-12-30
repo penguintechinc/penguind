@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::installer::{
-    GVISOR_LINUX_RELEASE, RuntimeInstallStatus, current_linux_pin, inspect_linux_runtime,
-    inspect_runtime,
+    ARCHIVE_NAME, FileHashes, GVISOR_LINUX_RELEASE, RuntimeInstallStatus, current_linux_pin,
+    inspect_runtime, linux_status, verify_linux_runtime,
 };
 
 /// How long a check may take before it counts as failed.
@@ -102,7 +102,7 @@ fn identity(bin_dir: &Path) -> Vec<FileId> {
     let helpers = bin_dir.join("gvisor-bin");
     let mut ids = vec![
         file_id(bin_dir),
-        file_id(&bin_dir.join("runtime-manifest.json")),
+        file_id(&bin_dir.join(ARCHIVE_NAME)),
         file_id(&bin_dir.join("runsc")),
         file_id(&helpers),
     ];
@@ -128,7 +128,13 @@ fn settled(ids: &[FileId]) -> bool {
         .all(|s| s.modified < limit && s.changed < limit)
 }
 
-type Cache = Option<(Vec<FileId>, RuntimeInstallStatus)>;
+#[derive(Default)]
+pub(crate) struct Cache {
+    /// The last answer, and the files it was given for.
+    answer: Option<(Vec<FileId>, RuntimeInstallStatus)>,
+    /// What the pinned archive holds: the same for as long as the pin is.
+    pinned: Option<FileHashes>,
+}
 
 /// Checks the runtime under one directory and remembers the answer.
 pub(crate) struct RuntimeCheck {
@@ -201,18 +207,20 @@ impl RuntimeCheck {
             let full_checks = Arc::clone(&self.full_checks);
             tokio::task::spawn_blocking(move || {
                 let before = identity(&bin_dir);
-                if let Some((seen, status)) = cache.as_ref()
+                if let Some((seen, status)) = cache.answer.as_ref()
                     && *seen == before
                 {
                     return status.clone();
                 }
                 full_checks.fetch_add(1, Ordering::SeqCst);
-                let mut status = inspect_linux_runtime(&bin_dir, pin.release, &pin.archive_sha256);
+                let verified =
+                    verify_linux_runtime(&bin_dir, &pin.archive_sha256, &mut cache.pinned);
+                let mut status = linux_status(&bin_dir, pin.release, verified);
                 if identity(&bin_dir) != before {
                     status = refused(status, "runtime files changed while being checked");
-                    *cache = None;
+                    cache.answer = None;
                 } else {
-                    *cache = settled(&before).then(|| (before, status.clone()));
+                    cache.answer = settled(&before).then(|| (before, status.clone()));
                 }
                 status
             })

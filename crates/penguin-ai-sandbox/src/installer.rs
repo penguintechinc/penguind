@@ -8,10 +8,11 @@
 //! `experiments/gvisor-sandbox/scripts/setup-gshell.sh`. Never fetches mutable
 //! `latest`/`main` refs without verification.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -130,8 +131,11 @@ pub fn file_sha256(path: &Path) -> Result<String, AiSandboxError> {
         }
         hasher.update(&buf[..n]);
     }
-    let digest = hasher.finalize();
-    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+    Ok(hex(&hasher.finalize()))
+}
+
+fn hex(digest: &[u8]) -> String {
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Verifies `path` matches `expected_sha256` (case-insensitive hex).
@@ -205,76 +209,237 @@ fn macos_refusal() -> AiSandboxError {
     )
 }
 
-/// Name of the manifest that records the verified runtime files. It is written
-/// last, after every binary is in place, so an interrupted install reads as
-/// "not installed".
-const RUNTIME_MANIFEST: &str = "runtime-manifest.json";
+/// The verified release archive, kept beside the runtime: it is what the
+/// installed files are compared with. Nothing else stored there is trusted.
+pub(crate) const ARCHIVE_NAME: &str = "gvisor.tar.bz2";
 
-#[derive(Debug, Serialize, Deserialize)]
-struct RuntimeManifest {
-    release: String,
-    archive_sha256: String,
-    /// Relative path under the bin dir to lowercase hex SHA-256.
-    files: std::collections::BTreeMap<String, String>,
+/// Helper name (under `gvisor-bin`) or `runsc` to lowercase hex SHA-256.
+pub(crate) type FileHashes = BTreeMap<String, String>;
+
+const HELPER_DIR: &str = "gvisor-bin";
+
+fn mismatch(message: String) -> AiSandboxError {
+    AiSandboxError::Config(message)
 }
 
-/// Hashes every runtime file that a Linux install owns.
-fn linux_runtime_files(
-    bin_dir: &Path,
-) -> Result<std::collections::BTreeMap<String, String>, AiSandboxError> {
-    let mut files = std::collections::BTreeMap::new();
-    files.insert("runsc".to_string(), file_sha256(&bin_dir.join("runsc"))?);
-    let helpers = bin_dir.join("gvisor-bin");
-    if helpers.is_dir() {
+/// Whether a runtime file or directory with this owner and mode can only be
+/// changed by `euid` or root.
+#[cfg(unix)]
+fn only_us_or_root(owner: u32, mode: u32, euid: u32) -> bool {
+    (owner == euid || owner == 0) && mode & 0o022 == 0
+}
+
+#[cfg(unix)]
+fn check_access(path: &Path, meta: &fs::Metadata) -> Result<(), AiSandboxError> {
+    use std::os::unix::fs::MetadataExt;
+    let euid = nix::unistd::geteuid().as_raw();
+    if only_us_or_root(meta.uid(), meta.mode(), euid) {
+        return Ok(());
+    }
+    Err(mismatch(format!(
+        "{} can be changed by another user (owner {}, mode {:o}): it must belong to this \
+         user or root and not be group or world writable",
+        path.display(),
+        meta.uid(),
+        meta.mode() & 0o7777
+    )))
+}
+
+#[cfg(not(unix))]
+fn check_access(_path: &Path, _meta: &fs::Metadata) -> Result<(), AiSandboxError> {
+    Ok(())
+}
+
+/// `path` must be what `kind` says, not a link to it.
+fn require(path: &Path, directory: bool) -> Result<(), AiSandboxError> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| mismatch(format!("{} is missing: {e}", path.display())))?;
+    let right = if directory {
+        meta.is_dir()
+    } else {
+        meta.is_file()
+    };
+    if !right {
+        return Err(mismatch(format!(
+            "{} is not a regular {}",
+            path.display(),
+            if directory { "directory" } else { "file" }
+        )));
+    }
+    check_access(path, &meta)
+}
+
+/// The directory runtime files live in; it may itself be reached by a link.
+fn check_bin_dir(bin_dir: &Path) -> Result<(), AiSandboxError> {
+    let meta = fs::metadata(bin_dir)
+        .map_err(|e| mismatch(format!("{} is missing: {e}", bin_dir.display())))?;
+    check_access(bin_dir, &meta)
+}
+
+/// A new directory only this user can enter.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+        Ok(())
+    }
+}
+
+fn read_archive(path: &Path) -> Result<Vec<u8>, AiSandboxError> {
+    require(path, false)?;
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_DOWNLOAD_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_DOWNLOAD_BYTES {
+        return Err(mismatch(format!("{} is too large", path.display())));
+    }
+    Ok(bytes)
+}
+
+/// Extracts `archive` into `dest` if it is the one `sha256` names. The bytes
+/// hashed are the bytes extracted, whatever happens to any file meanwhile.
+fn extract_pinned(archive: &[u8], sha256: &str, dest: &Path) -> Result<(), AiSandboxError> {
+    use std::io::Write;
+    let actual = hex(&Sha256::digest(archive));
+    if !actual.eq_ignore_ascii_case(sha256) {
+        return Err(mismatch(format!(
+            "checksum mismatch for the gVisor archive: got {actual}, expected {sha256}"
+        )));
+    }
+    let mut tar = Command::new("tar")
+        .arg("-xjf")
+        .arg("-")
+        .arg("-C")
+        .arg(dest)
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|e| mismatch(format!("failed to invoke tar: {e}")))?;
+    // Reap tar before reporting a failed write.
+    let fed = tar.stdin.take().map(|mut input| input.write_all(archive));
+    let status = tar.wait()?;
+    if !status.success() {
+        return Err(mismatch(format!(
+            "tar extraction failed with status {status}"
+        )));
+    }
+    fed.unwrap_or_else(|| Err(std::io::Error::other("tar has no input")))?;
+    Ok(())
+}
+
+/// The runtime files of an extracted archive: `runsc` and the helpers.
+fn extracted_files(root: &Path) -> Result<BTreeMap<String, PathBuf>, AiSandboxError> {
+    let runsc = find_runsc_binary(root)
+        .ok_or_else(|| mismatch("runsc binary not found inside gVisor archive".to_string()))?;
+    let mut files = BTreeMap::from([("runsc".to_string(), runsc)]);
+    let helpers = root.join(HELPER_DIR);
+    if fs::symlink_metadata(&helpers).is_ok_and(|m| m.is_dir()) {
         for entry in fs::read_dir(&helpers)? {
             let entry = entry?;
             if entry.file_type()?.is_file() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                files.insert(format!("gvisor-bin/{name}"), file_sha256(&entry.path())?);
+                files.insert(format!("{HELPER_DIR}/{name}"), entry.path());
             }
         }
     }
     Ok(files)
 }
 
-/// Records the release, the verified archive digest and every file hash.
-pub fn write_runtime_manifest(
-    bin_dir: &Path,
-    release: &str,
-    archive_sha256: &str,
-) -> Result<(), AiSandboxError> {
-    let manifest = RuntimeManifest {
-        release: release.to_string(),
-        archive_sha256: archive_sha256.to_string(),
-        files: linux_runtime_files(bin_dir)?,
-    };
-    let bytes = serde_json::to_vec_pretty(&manifest)
-        .map_err(|e| AiSandboxError::Config(format!("runtime manifest encode failed: {e}")))?;
-    crate::store::write_atomic_private(&bin_dir.join(RUNTIME_MANIFEST), &bytes)
+/// What the files of the pinned release hash to, taken from the archive.
+fn pinned_hashes(archive: &[u8], sha256: &str) -> Result<FileHashes, AiSandboxError> {
+    use rand::RngCore;
+    let scratch = std::env::temp_dir().join(format!(
+        "penguin-ai-sandbox-verify-{:016x}",
+        rand::rng().next_u64()
+    ));
+    create_private_dir(&scratch)?;
+    let hashes = extract_pinned(archive, sha256, &scratch).and_then(|()| {
+        extracted_files(&scratch)?
+            .into_iter()
+            .map(|(name, path)| Ok((name, file_sha256(&path)?)))
+            .collect()
+    });
+    let removed = fs::remove_dir_all(&scratch);
+    if let Err(err) = removed {
+        tracing::warn!(error = %err, path = %scratch.display(), "failed to remove scratch files");
+    }
+    hashes
 }
 
-/// Checks the manifest against the expected release and archive digest, and
-/// re-hashes every file. Any mismatch, missing file or unrecorded extra fails.
-pub fn verify_linux_runtime(
+/// Checks the installed runtime against the kept archive, and that archive
+/// against `sha256`. `known` carries the archive's file hashes from one check
+/// to the next. Returns the hash of `runsc`.
+pub(crate) fn verify_linux_runtime(
+    bin_dir: &Path,
+    sha256: &str,
+    known: &mut Option<FileHashes>,
+) -> Result<String, AiSandboxError> {
+    check_bin_dir(bin_dir)?;
+    let archive = read_archive(&bin_dir.join(ARCHIVE_NAME))?;
+    let actual = hex(&Sha256::digest(&archive));
+    if !actual.eq_ignore_ascii_case(sha256) {
+        return Err(mismatch(
+            "the kept gVisor archive is not the pinned one".to_string(),
+        ));
+    }
+    let expected = match known {
+        Some(hashes) => hashes,
+        None => known.insert(pinned_hashes(&archive, sha256)?),
+    };
+
+    let mut installed = BTreeMap::from([("runsc".to_string(), bin_dir.join("runsc"))]);
+    let helpers = bin_dir.join(HELPER_DIR);
+    if fs::symlink_metadata(&helpers).is_ok() {
+        require(&helpers, true)?;
+        for entry in fs::read_dir(&helpers)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            installed.insert(format!("{HELPER_DIR}/{name}"), entry.path());
+        }
+    }
+    if !installed.keys().eq(expected.keys()) {
+        return Err(mismatch(
+            "installed runtime files are not those of the pinned release".to_string(),
+        ));
+    }
+    for (name, path) in &installed {
+        require(path, false)?;
+        if expected.get(name) != Some(&file_sha256(path)?) {
+            return Err(mismatch(format!("{name} is not the pinned file")));
+        }
+    }
+    Ok(expected.get("runsc").cloned().unwrap_or_default())
+}
+
+/// The status of a Linux runtime for a finished verification.
+pub(crate) fn linux_status(
     bin_dir: &Path,
     release: &str,
-    archive_sha256: &str,
-) -> Result<(), AiSandboxError> {
-    let bytes = fs::read(bin_dir.join(RUNTIME_MANIFEST))
-        .map_err(|_| AiSandboxError::Config("runtime manifest missing".to_string()))?;
-    let manifest: RuntimeManifest = serde_json::from_slice(&bytes)
-        .map_err(|_| AiSandboxError::Config("runtime manifest unreadable".to_string()))?;
-    if manifest.release != release || manifest.archive_sha256 != archive_sha256 {
-        return Err(AiSandboxError::Config(
-            "runtime manifest does not match the pinned release".to_string(),
-        ));
+    verified: Result<String, AiSandboxError>,
+) -> RuntimeInstallStatus {
+    RuntimeInstallStatus {
+        installed: verified.is_ok(),
+        binary_name: "runsc".to_string(),
+        binary_path: bin_dir.join("runsc").display().to_string(),
+        version_ref: release.to_string(),
+        note: verified.as_ref().err().map(|e| e.to_string()),
+        sha256: verified.ok(),
     }
-    if linux_runtime_files(bin_dir)? != manifest.files {
-        return Err(AiSandboxError::Config(
-            "runtime files do not match the manifest".to_string(),
-        ));
-    }
-    Ok(())
 }
 
 /// Reports a Linux runtime as installed only when `verify_linux_runtime` passes.
@@ -283,17 +448,8 @@ pub fn inspect_linux_runtime(
     release: &str,
     archive_sha256: &str,
 ) -> RuntimeInstallStatus {
-    let bin = bin_dir.join("runsc");
-    let verified = verify_linux_runtime(bin_dir, release, archive_sha256);
-    let note = verified.as_ref().err().map(|e| e.to_string());
-    RuntimeInstallStatus {
-        installed: verified.is_ok(),
-        binary_name: "runsc".to_string(),
-        binary_path: bin.display().to_string(),
-        version_ref: release.to_string(),
-        sha256: file_sha256(&bin).ok(),
-        note,
-    }
+    let verified = verify_linux_runtime(bin_dir, archive_sha256, &mut None);
+    linux_status(bin_dir, release, verified)
 }
 
 /// Installs the gVisor runtime for `target` into `bin_dir`.
@@ -357,7 +513,7 @@ pub(crate) async fn install_gvisor_runtime_held(
                     return Ok(status);
                 }
             }
-            fs::create_dir_all(bin_dir)?;
+            prepare_bin_dir(bin_dir)?;
             let work_dir = create_temp_subdir(bin_dir, "gvisor-install")?;
             let work = Arc::new(Work {
                 dir: work_dir,
@@ -417,64 +573,47 @@ async fn install_linux_inner(
         dl_path
     };
 
-    let archive_path_for_sha = archive_path.clone();
     let expected_sha = sha256.to_string();
     let bin_dir_owned = bin_dir.to_path_buf();
     let work_dir_owned = work_dir.to_path_buf();
     tokio::task::spawn_blocking(move || -> Result<(), AiSandboxError> {
         let _work = work;
-        verify_sha256(&archive_path_for_sha, &expected_sha)?;
-        // Drop the old manifest first: an interrupted install must read as
-        // "not installed", never as a mix of old and new files.
-        let _ = fs::remove_file(bin_dir_owned.join(RUNTIME_MANIFEST));
-
+        let archive = read_archive(&archive_path)?;
         let extract_dir = work_dir_owned.join("extract");
-        fs::create_dir_all(&extract_dir)?;
-
-        let status = Command::new("tar")
-            .arg("-xjf")
-            .arg(&archive_path_for_sha)
-            .arg("-C")
-            .arg(&extract_dir)
-            .status()
-            .map_err(|e| AiSandboxError::Config(format!("failed to invoke tar: {e}")))?;
-
-        if !status.success() {
-            return Err(AiSandboxError::Config(format!(
-                "tar extraction failed with status {status}"
-            )));
-        }
-
-        let extracted_runsc = find_runsc_binary(&extract_dir).ok_or_else(|| {
-            AiSandboxError::Config("runsc binary not found inside gVisor archive".to_string())
-        })?;
-        atomic_install_exec(&extracted_runsc, &bin_dir_owned.join("runsc"))?;
+        create_private_dir(&extract_dir)?;
+        extract_pinned(&archive, &expected_sha, &extract_dir)?;
+        let files = extracted_files(&extract_dir)?;
 
         // Replace the helper directory wholesale so files from an older
-        // release cannot survive an upgrade unrecorded.
-        let helper_dst = bin_dir_owned.join("gvisor-bin");
+        // release cannot survive an upgrade.
+        let helper_dst = bin_dir_owned.join(HELPER_DIR);
         if helper_dst.exists() {
             fs::remove_dir_all(&helper_dst)?;
         }
-        let helper_src = extract_dir.join("gvisor-bin");
-        if helper_src.is_dir() {
-            fs::create_dir_all(&helper_dst)?;
-            for entry in fs::read_dir(&helper_src)? {
-                let entry = entry?;
-                let p = entry.path();
-                if p.is_file()
-                    && let Some(name) = p.file_name()
-                {
-                    atomic_install_exec(&p, &helper_dst.join(name))?;
-                }
-            }
+        if files.len() > 1 {
+            fs::create_dir(&helper_dst)?;
+            set_mode(&helper_dst, 0o755)?;
         }
-        write_runtime_manifest(&bin_dir_owned, GVISOR_LINUX_RELEASE, &expected_sha)
+        for (name, path) in files {
+            atomic_install_exec(&path, &bin_dir_owned.join(name))?;
+        }
+        set_mode(&archive_path, 0o644)?;
+        fs::rename(&archive_path, bin_dir_owned.join(ARCHIVE_NAME))?;
+        Ok(())
     })
     .await
     .map_err(|e| AiSandboxError::Config(format!("linux installer task failed: {e}")))??;
 
     Ok(())
+}
+
+/// Creates `bin_dir` if needed and refuses one that others can write to.
+fn prepare_bin_dir(bin_dir: &Path) -> Result<(), AiSandboxError> {
+    if fs::metadata(bin_dir).is_err() {
+        fs::create_dir_all(bin_dir)?;
+        set_mode(bin_dir, 0o755)?;
+    }
+    check_bin_dir(bin_dir)
 }
 
 /// Script body for the `g<agent>` wrapper. Also the identity used to tell an
@@ -604,7 +743,7 @@ fn create_temp_subdir(parent: &Path, prefix: &str) -> Result<PathBuf, AiSandboxE
     use rand::RngCore;
     let suffix = rand::rng().next_u64();
     let dir = parent.join(format!(".{prefix}-{suffix:016x}"));
-    fs::create_dir_all(&dir)?;
+    create_private_dir(&dir)?;
     Ok(dir)
 }
 
@@ -641,20 +780,52 @@ fn write_exec_script(dst: &Path, bytes: &[u8]) -> Result<(), AiSandboxError> {
 /// A stand-in runtime for tests of the code that requires one.
 #[cfg(test)]
 pub(crate) mod test_runtime {
+    use std::sync::OnceLock;
+
     use super::*;
     use crate::runtime_check::Pin;
 
+    pub(crate) const RUNSC: &[u8] = b"runsc-bytes";
+    pub(crate) const HELPER: &[u8] = b"helper-bytes";
+
+    /// Packs `runsc` and one helper as a release archive.
+    pub(crate) fn pack(runsc: &[u8]) -> Vec<u8> {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir_all(src.join(HELPER_DIR)).unwrap();
+        fs::write(src.join("runsc"), runsc).unwrap();
+        fs::write(src.join(HELPER_DIR).join("helper"), HELPER).unwrap();
+        let archive = tmp.path().join(ARCHIVE_NAME);
+        let packed = Command::new("tar")
+            .arg("-cjf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&src)
+            .args(["runsc", HELPER_DIR])
+            .status()
+            .unwrap();
+        assert!(packed.success());
+        fs::read(archive).unwrap()
+    }
+
     /// Puts a runtime in `bin_dir` and returns the pin that accepts it.
     pub(crate) fn seed(bin_dir: &Path) -> Pin {
-        let pin = Pin {
+        static ARCHIVE: OnceLock<Vec<u8>> = OnceLock::new();
+        let archive = ARCHIVE.get_or_init(|| pack(RUNSC));
+        fs::create_dir_all(bin_dir.join(HELPER_DIR)).unwrap();
+        fs::write(bin_dir.join(ARCHIVE_NAME), archive).unwrap();
+        fs::write(bin_dir.join("runsc"), RUNSC).unwrap();
+        fs::write(bin_dir.join(HELPER_DIR).join("helper"), HELPER).unwrap();
+        for dir in [bin_dir.to_path_buf(), bin_dir.join(HELPER_DIR)] {
+            set_mode(&dir, 0o755).unwrap();
+        }
+        for file in [ARCHIVE_NAME, "runsc", "gvisor-bin/helper"] {
+            set_mode(&bin_dir.join(file), 0o755).unwrap();
+        }
+        Pin {
             release: "release-test",
-            archive_sha256: "ab".repeat(32),
-        };
-        fs::create_dir_all(bin_dir.join("gvisor-bin")).unwrap();
-        fs::write(bin_dir.join("runsc"), b"runsc-bytes").unwrap();
-        fs::write(bin_dir.join("gvisor-bin/helper"), b"helper-bytes").unwrap();
-        write_runtime_manifest(bin_dir, pin.release, &pin.archive_sha256).unwrap();
-        pin
+            archive_sha256: hex(&Sha256::digest(archive)),
+        }
     }
 }
 
@@ -736,52 +907,123 @@ mod tests {
         assert!(!inspect_runtime_for(&bin_dir, "macos").installed);
     }
 
-    fn fake_linux_install(bin_dir: &Path) {
-        fs::create_dir_all(bin_dir.join("gvisor-bin")).unwrap();
-        fs::write(bin_dir.join("runsc"), b"runsc-bytes").unwrap();
-        fs::write(bin_dir.join("gvisor-bin/helper"), b"helper-bytes").unwrap();
+    fn accepted(bin_dir: &Path, sha: &str) -> bool {
+        inspect_linux_runtime(bin_dir, "release-test", sha).installed
+    }
+
+    fn seeded() -> (TempDir, PathBuf, String) {
+        let tmp = TempDir::new().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        let sha = test_runtime::seed(&bin_dir).archive_sha256;
+        assert!(accepted(&bin_dir, &sha));
+        (tmp, bin_dir, sha)
+    }
+
+    /// Writing both a program and a description of it must prove nothing.
+    #[test]
+    fn a_runtime_is_trusted_only_through_the_pinned_archive() {
+        let (_tmp, bin_dir, sha) = seeded();
+        let script: &[u8] = b"#!/bin/sh\necho not gvisor\n";
+        fs::write(bin_dir.join("runsc"), script).unwrap();
+        let hashes = [
+            ("runsc", file_sha256(&bin_dir.join("runsc")).unwrap()),
+            (
+                "gvisor-bin/helper",
+                file_sha256(&bin_dir.join("gvisor-bin/helper")).unwrap(),
+            ),
+        ];
+        let manifest = serde_json::json!({
+            "release": "release-test",
+            "archive_sha256": sha,
+            "files": BTreeMap::from(hashes),
+        });
+        fs::write(bin_dir.join("runtime-manifest.json"), manifest.to_string()).unwrap();
+        assert!(!accepted(&bin_dir, &sha), "a self-written manifest");
+
+        // An archive that agrees with the program is not the pinned one.
+        fs::write(bin_dir.join(ARCHIVE_NAME), test_runtime::pack(script)).unwrap();
+        assert!(!accepted(&bin_dir, &sha), "a substituted archive");
+
+        fs::remove_file(bin_dir.join(ARCHIVE_NAME)).unwrap();
+        assert!(!accepted(&bin_dir, &sha), "no archive");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_place_of_a_runtime_file_is_refused() {
+        use std::os::unix::fs::symlink;
+        for name in ["runsc", "gvisor-bin/helper", "gvisor-bin", ARCHIVE_NAME] {
+            let (tmp, bin_dir, sha) = seeded();
+            // The very same content, reached through a link.
+            let elsewhere = tmp.path().join("elsewhere");
+            fs::rename(bin_dir.join(name), &elsewhere).unwrap();
+            symlink(&elsewhere, bin_dir.join(name)).unwrap();
+            let status = inspect_linux_runtime(&bin_dir, "release-test", &sha);
+            assert!(!status.installed, "{name}");
+            let why = status.note.unwrap_or_default();
+            assert!(why.contains("not a regular"), "{name}: {why}");
+        }
     }
 
     #[test]
-    fn linux_runtime_is_installed_only_while_manifest_and_hashes_match() {
-        let tmp = TempDir::new().unwrap();
-        let bin_dir = tmp.path().join("bin");
-        fake_linux_install(&bin_dir);
-        let (release, sha) = (GVISOR_LINUX_RELEASE, "aa".repeat(32));
+    fn a_missing_helper_is_refused() {
+        let (_tmp, bin_dir, sha) = seeded();
+        fs::remove_file(bin_dir.join("gvisor-bin/helper")).unwrap();
+        assert!(!accepted(&bin_dir, &sha));
+    }
 
-        // No manifest: never installed, even though the files exist.
-        assert!(verify_linux_runtime(&bin_dir, release, &sha).is_err());
-
-        write_runtime_manifest(&bin_dir, release, &sha).unwrap();
-        assert!(verify_linux_runtime(&bin_dir, release, &sha).is_ok());
-
-        // Tampered binary.
-        fs::write(bin_dir.join("runsc"), b"evil").unwrap();
-        assert!(verify_linux_runtime(&bin_dir, release, &sha).is_err());
-        fake_linux_install(&bin_dir);
-        write_runtime_manifest(&bin_dir, release, &sha).unwrap();
-        assert!(verify_linux_runtime(&bin_dir, release, &sha).is_ok());
-
-        // Unrecorded extra helper.
-        fs::write(bin_dir.join("gvisor-bin/extra"), b"x").unwrap();
-        assert!(verify_linux_runtime(&bin_dir, release, &sha).is_err());
-        fs::remove_file(bin_dir.join("gvisor-bin/extra")).unwrap();
-        assert!(verify_linux_runtime(&bin_dir, release, &sha).is_ok());
-
-        // Wrong release or archive identity.
-        assert!(verify_linux_runtime(&bin_dir, "release-old", &sha).is_err());
-        assert!(verify_linux_runtime(&bin_dir, release, &"bb".repeat(32)).is_err());
+    /// The hashes taken from the archive are remembered; the archive must
+    /// still be there and unchanged.
+    #[test]
+    fn a_changed_archive_is_refused_after_its_hashes_are_known() {
+        let (_tmp, bin_dir, sha) = seeded();
+        let mut known = None;
+        verify_linux_runtime(&bin_dir, &sha, &mut known).unwrap();
+        fs::write(bin_dir.join(ARCHIVE_NAME), b"other").unwrap();
+        assert!(verify_linux_runtime(&bin_dir, &sha, &mut known).is_err());
     }
 
     #[test]
-    fn status_reports_linux_installed_only_for_the_pinned_archive() {
+    fn anything_extra_among_the_helpers_is_refused() {
+        type Add = fn(&Path);
+        let extras: [Add; 2] = [
+            |p| fs::write(p, b"x").unwrap(),
+            |p| fs::create_dir(p).unwrap(),
+        ];
+        for add in extras {
+            let (_tmp, bin_dir, sha) = seeded();
+            add(&bin_dir.join("gvisor-bin/extra"));
+            assert!(!accepted(&bin_dir, &sha));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_runtime_another_user_could_change_is_refused() {
+        for name in ["", "runsc", "gvisor-bin", "gvisor-bin/helper", ARCHIVE_NAME] {
+            for mode in [0o775, 0o757] {
+                let (_tmp, bin_dir, sha) = seeded();
+                set_mode(&bin_dir.join(name), mode).unwrap();
+                assert!(!accepted(&bin_dir, &sha), "{name} {mode:o}");
+            }
+        }
+        // Another owner cannot be arranged without privileges.
+        assert!(only_us_or_root(1000, 0o755, 1000));
+        assert!(only_us_or_root(0, 0o755, 1000));
+        assert!(!only_us_or_root(1001, 0o755, 1000));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nothing_is_installed_into_a_directory_others_can_write() {
         let tmp = TempDir::new().unwrap();
-        let bin_dir = tmp.path().join("bin");
-        fake_linux_install(&bin_dir);
-        // A manifest recording an archive that is not the in-module pin is not
-        // an installed runtime, whatever the files say.
-        write_runtime_manifest(&bin_dir, GVISOR_LINUX_RELEASE, "cc".repeat(32).as_str()).unwrap();
-        assert!(!inspect_runtime_for(&bin_dir, "linux").installed);
+        set_mode(tmp.path(), 0o777).unwrap();
+        let target = runtime_target_for("linux", "x86_64").unwrap();
+        let err = install_gvisor_runtime(tmp.path(), &target, None, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("another user"), "{err}");
     }
 
     #[cfg(unix)]
@@ -925,9 +1167,8 @@ mod tests {
         install_gvisor_runtime(&bin_dir, &good_target, None, false)
             .await
             .unwrap();
-        // The manifest records the verified archive digest. This test archive
-        // is not the in-module pin, so the status path must not report it as
-        // installed, while the manifest check itself passes.
+        // This test archive is not the in-module pin, so the status path must
+        // not report it as installed.
         assert!(inspect_linux_runtime(&bin_dir, GVISOR_LINUX_RELEASE, &expected_sha).installed);
         assert!(!inspect_runtime_for(&bin_dir, "linux").installed);
         assert!(bin_dir.join("runsc").is_file());
