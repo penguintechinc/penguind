@@ -104,7 +104,9 @@ pub async fn start_egress_proxy(
 
     tokio::spawn(async move {
         loop {
+            // `biased` checks cancellation first, so a stop never accepts a new tunnel.
             tokio::select! {
+                biased;
                 _ = loop_cancel.cancelled() => break,
                 res = listener.accept() => match res {
                     Ok((stream, _peer)) => {

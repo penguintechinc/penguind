@@ -88,7 +88,7 @@ pub struct PolicySnapshot {
     pub etag: Option<String>,
     /// `true` when the machine is in managed mode, `false` in unmanaged mode.
     pub managed: bool,
-    /// `false` when stale beyond `max_stale_s` or revoked.
+    /// `false` when revoked.
     pub allow_new_sandboxes: bool,
     /// Reason new sandboxes are refused, if any.
     pub deny_reason: Option<String>,

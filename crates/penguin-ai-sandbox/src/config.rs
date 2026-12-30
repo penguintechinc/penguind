@@ -9,8 +9,6 @@ use crate::error::AiSandboxError;
 use crate::plugins::McpIsolationMode;
 use crate::policy::{LocalPolicyInput, validate_etag_hex};
 
-/// Default offline staleness ceiling (7 days, in seconds).
-pub const DEFAULT_MAX_STALE_S: u64 = 604_800;
 /// Default bounded on-disk audit queue capacity (events).
 pub const DEFAULT_AUDIT_QUEUE_CAPACITY: usize = 10_000;
 
@@ -38,8 +36,6 @@ pub struct ModuleConfig {
     pub local_policy_path: Option<String>,
     /// Optional list of local overlay YAML/JSON file paths.
     pub local_overlays: Vec<String>,
-    /// Staleness ceiling in seconds for the managed policy.
-    pub max_stale_s: u64,
     /// Maximum number of queued audit events persisted on disk.
     pub audit_queue_capacity: usize,
     /// Optional Unix socket path for system <-> user component IPC.
@@ -67,8 +63,6 @@ pub struct ModuleConfig {
     pub disabled_harnesses: Vec<String>,
     /// Default OS-native isolation mode for host MCP servers (`host` or `os`).
     pub mcp_isolation_mode: McpIsolationMode,
-    /// Live policy hot-reload interval in seconds.
-    pub hot_reload_interval_s: u64,
     /// Inline sandbox policy pushed by `penguind`'s `hub-api` via
     /// `HostServices::config()`.
     pub policy: Option<LocalPolicyInput>,
@@ -83,7 +77,6 @@ impl Default for ModuleConfig {
             mode: SandboxMode::Auto,
             local_policy_path: None,
             local_overlays: Vec::new(),
-            max_stale_s: DEFAULT_MAX_STALE_S,
             audit_queue_capacity: DEFAULT_AUDIT_QUEUE_CAPACITY,
             user_socket_path: None,
             allowed_uids: Vec::new(),
@@ -95,7 +88,6 @@ impl Default for ModuleConfig {
             allowed_plugins: None,
             disabled_harnesses: Vec::new(),
             mcp_isolation_mode: McpIsolationMode::Host,
-            hot_reload_interval_s: 5,
             policy: None,
             policy_etag: None,
         }
@@ -115,19 +107,9 @@ impl ModuleConfig {
 
     /// Validates numeric bounds on the parsed configuration.
     pub fn validate(&self) -> Result<(), AiSandboxError> {
-        if self.max_stale_s == 0 {
-            return Err(AiSandboxError::Config(
-                "max_stale_s must be at least 1".to_string(),
-            ));
-        }
         if self.audit_queue_capacity == 0 {
             return Err(AiSandboxError::Config(
                 "audit_queue_capacity must be at least 1".to_string(),
-            ));
-        }
-        if self.hot_reload_interval_s == 0 {
-            return Err(AiSandboxError::Config(
-                "hot_reload_interval_s must be at least 1".to_string(),
             ));
         }
         if let Some(etag) = &self.policy_etag
@@ -166,11 +148,6 @@ pub const CONFIG_SCHEMA: &[u8] = br#"{
       "type": "array",
       "items": { "type": "string" },
       "default": []
-    },
-    "max_stale_s": {
-      "type": "integer",
-      "minimum": 1,
-      "default": 604800
     },
     "audit_queue_capacity": {
       "type": "integer",
@@ -217,11 +194,6 @@ pub const CONFIG_SCHEMA: &[u8] = br#"{
       "enum": ["host", "os"],
       "default": "host"
     },
-    "hot_reload_interval_s": {
-      "type": "integer",
-      "minimum": 1,
-      "default": 5
-    },
     "policy": {
       "type": ["object", "null"]
     },
@@ -234,6 +206,18 @@ pub const CONFIG_SCHEMA: &[u8] = br#"{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retired_stale_and_reload_keys_are_rejected() {
+        // These keys had no effect; they are refused so an operator cannot
+        // believe a staleness ceiling or reload interval is in force.
+        for key in ["max_stale_s: 60", "hot_reload_interval_s: 5"] {
+            assert!(
+                serde_norway::from_str::<ModuleConfig>(key).is_err(),
+                "{key} should be rejected"
+            );
+        }
+    }
 
     #[test]
     fn schema_compiles_and_accepts_default_config() {

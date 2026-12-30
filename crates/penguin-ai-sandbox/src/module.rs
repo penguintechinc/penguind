@@ -835,7 +835,6 @@ impl Module for AiSandboxModule {
                         "disabled_harnesses": rt.config.disabled_harnesses,
                         "mcp_isolation_mode": rt.config.mcp_isolation_mode,
                         "auto_install_runtime": rt.config.auto_install_runtime,
-                        "hot_reload_interval_s": rt.config.hot_reload_interval_s,
                     }
                 });
                 let json = serde_json::to_vec_pretty(&payload)
@@ -1748,7 +1747,19 @@ policy:
 
         // The proxy is gone at once, and the record is "stopping", not "stopped".
         assert!(!rt.proxies.lock().await.contains_key("sbx-stop-1"));
-        assert!(tokio::net::TcpStream::connect(addr.as_str()).await.is_err());
+        // The listener is dropped by the accept task once it observes the
+        // cancel, so poll until the port refuses rather than assuming it is
+        // closed on the first connect.
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if tokio::net::TcpStream::connect(addr.as_str()).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(closed.is_ok(), "proxy listener still accepting after stop");
         {
             let inv = rt.inventory.lock().await;
             let rec = inv.get("sbx-stop-1").unwrap();
