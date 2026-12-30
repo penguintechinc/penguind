@@ -277,7 +277,8 @@ pub struct SandboxRecord {
     pub sandbox_id: String,
     /// Agent profile name (`claude`, `codex`, `agy`, `opencode`, ...).
     pub agent: String,
-    /// `"running"` or `"stopped"`.
+    /// `"running"`, `"stopping"` (stop requested, proxy closed, end not yet
+    /// confirmed) or `"stopped"` (end confirmed by the owning component).
     pub state: String,
     /// ISO-8601 UTC start timestamp.
     pub started_at: String,
@@ -285,6 +286,10 @@ pub struct SandboxRecord {
     pub pid: Option<u32>,
     /// Whether WaddleAI or an operator requested a stop.
     pub pending_stop: bool,
+    /// Kernel UID of the IPC peer that registered this sandbox. Only that UID
+    /// may update, audit or confirm the end of the sandbox.
+    #[serde(default)]
+    pub owner_uid: Option<u32>,
 }
 
 /// In-memory + persisted inventory of sandboxes on this machine.
@@ -328,15 +333,29 @@ impl SandboxInventory {
         }
     }
 
-    /// Flags a running sandbox as `pending_stop = true`.
-    pub fn request_stop(&mut self, sandbox_id: &str) -> bool {
+    /// Moves a running sandbox to `"stopping"` with `pending_stop = true`.
+    /// The sandbox is not `"stopped"` until its owner confirms the end.
+    pub fn begin_stop(&mut self, sandbox_id: &str) -> bool {
         if let Some(rec) = self.entries.get_mut(sandbox_id)
             && rec.state == "running"
         {
+            rec.state = "stopping".to_string();
             rec.pending_stop = true;
             return true;
         }
         false
+    }
+
+    /// Returns the record for `sandbox_id`, if any.
+    pub fn get(&self, sandbox_id: &str) -> Option<&SandboxRecord> {
+        self.entries.get(sandbox_id)
+    }
+
+    /// Returns `true` when `sandbox_id` is tracked and owned by `uid`.
+    pub fn is_owned_by(&self, sandbox_id: &str, uid: u32) -> bool {
+        self.entries
+            .get(sandbox_id)
+            .is_some_and(|rec| rec.owner_uid == Some(uid))
     }
 
     /// Returns all tracked records.

@@ -256,10 +256,18 @@ impl Module for AiSandboxModule {
                 .unwrap_or_else(|| rt.data_dir.join("ai-sandbox.sock"));
             let ipc_rt = Arc::clone(&rt);
             let ipc_cancel = cancel.clone();
-            let uid = current_uid();
+            // An empty allowlist means only this service's own effective UID.
+            let allowed: std::collections::BTreeSet<u32> = if rt.config.allowed_uids.is_empty() {
+                std::collections::BTreeSet::from([nix::unistd::geteuid().as_raw()])
+            } else {
+                rt.config.allowed_uids.iter().copied().collect()
+            };
+            let socket_gid = rt.config.socket_gid;
             tokio::spawn(async move {
                 let handler = Arc::new(RuntimeIpcHandler { rt: ipc_rt });
-                if let Err(err) = crate::ipc::serve_ipc(&sock_path, uid, handler, ipc_cancel).await
+                if let Err(err) =
+                    crate::ipc::serve_ipc(&sock_path, &allowed, socket_gid, handler, ipc_cancel)
+                        .await
                 {
                     tracing::warn!(error = %err, "ai-sandbox IPC server exited");
                 }
@@ -591,12 +599,30 @@ impl Module for AiSandboxModule {
                 let id = args
                     .first()
                     .ok_or_else(|| ModuleError::new("sandbox_id required"))?;
-                let mut inv = rt.inventory.lock().await;
-                let ok = inv.request_stop(id);
-                let _ = inv.save(&rt.data_dir);
+                if !crate::policy::validate_sandbox_id(id) {
+                    return Err(ModuleError::new("invalid sandbox_id"));
+                }
+                // Close the sandbox's proxy and its tunnels at once. The record
+                // moves to "stopping" and stays there until the owner confirms
+                // the end; process termination is launcher work.
+                let ok = {
+                    let mut inv = rt.inventory.lock().await;
+                    let ok = inv.begin_stop(id);
+                    if ok {
+                        inv.save(&rt.data_dir)
+                            .map_err(|e| ModuleError::new(e.to_string()))?;
+                    }
+                    ok
+                };
+                if ok {
+                    let mut proxies = rt.proxies.lock().await;
+                    if let Some(proxy) = proxies.remove(id) {
+                        proxy.stop();
+                    }
+                }
                 Ok(CommandResult {
                     output: if ok {
-                        format!("stop requested for {id}\n")
+                        format!("stopping {id}; end not yet confirmed\n")
                     } else {
                         format!("sandbox {id} is not running\n")
                     },
@@ -847,7 +873,7 @@ struct RuntimeIpcHandler {
 
 #[async_trait]
 impl IpcHandler for RuntimeIpcHandler {
-    async fn handle(&self, req: IpcRequest) -> IpcResponse {
+    async fn handle(&self, peer_uid: u32, req: IpcRequest) -> IpcResponse {
         match req {
             IpcRequest::GetPolicy => {
                 let snapshot = build_policy_snapshot(&self.rt).await;
@@ -862,6 +888,27 @@ impl IpcHandler for RuntimeIpcHandler {
                 started_at,
                 pid,
             } => {
+                if !crate::policy::validate_sandbox_id(&sandbox_id) {
+                    return IpcResponse::Error {
+                        message: "invalid sandbox_id".to_string(),
+                    };
+                }
+                let agent = match crate::policy::validate_strict_text(&agent) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        return IpcResponse::Error {
+                            message: e.to_string(),
+                        };
+                    }
+                };
+                {
+                    let inv = self.rt.inventory.lock().await;
+                    if inv.get(&sandbox_id).is_some_and(|r| r.state != "stopped") {
+                        return IpcResponse::Error {
+                            message: "sandbox id is already registered and not stopped".to_string(),
+                        };
+                    }
+                }
                 let snap = build_policy_snapshot(&self.rt).await;
                 if !snap.allow_new_sandboxes {
                     return IpcResponse::Error {
@@ -901,26 +948,39 @@ impl IpcHandler for RuntimeIpcHandler {
                 let proxy_token = proxy.auth_token.clone();
 
                 {
-                    let mut proxies = self.rt.proxies.lock().await;
-                    if let Some(old) = proxies.insert(sandbox_id.clone(), proxy) {
-                        old.stop();
-                    }
-                }
-                {
                     let mut inv = self.rt.inventory.lock().await;
+                    // Re-check under the lock that writes the record.
+                    if inv.get(&sandbox_id).is_some_and(|r| r.state != "stopped") {
+                        proxy.stop();
+                        return IpcResponse::Error {
+                            message: "sandbox id is already registered and not stopped".to_string(),
+                        };
+                    }
                     inv.upsert(SandboxRecord {
-                        sandbox_id,
+                        sandbox_id: sandbox_id.clone(),
                         agent,
                         state: "running".to_string(),
                         started_at,
                         pid,
                         pending_stop: false,
+                        owner_uid: Some(peer_uid),
                     });
-                    let _ = inv.save(&self.rt.data_dir);
+                    if let Err(e) = inv.save(&self.rt.data_dir) {
+                        proxy.stop();
+                        return IpcResponse::Error {
+                            message: format!("failed to persist sandbox record: {e}"),
+                        };
+                    }
                     self.rt
                         .metrics
                         .running_sandboxes
                         .set(inv.running_count() as i64);
+                }
+                {
+                    let mut proxies = self.rt.proxies.lock().await;
+                    if let Some(old) = proxies.insert(sandbox_id, proxy) {
+                        old.stop();
+                    }
                 }
                 IpcResponse::Registered {
                     egress_proxy_addr: proxy_addr,
@@ -928,31 +988,82 @@ impl IpcHandler for RuntimeIpcHandler {
                 }
             }
             IpcRequest::UpdateSandboxState { sandbox_id, state } => {
-                if state == "stopped" {
-                    {
-                        let mut proxies = self.rt.proxies.lock().await;
-                        if let Some(p) = proxies.remove(&sandbox_id) {
-                            p.stop();
+                if !crate::policy::validate_sandbox_id(&sandbox_id) {
+                    return IpcResponse::Error {
+                        message: "invalid sandbox_id".to_string(),
+                    };
+                }
+                if !self
+                    .rt
+                    .inventory
+                    .lock()
+                    .await
+                    .is_owned_by(&sandbox_id, peer_uid)
+                {
+                    return IpcResponse::Error {
+                        message: "sandbox is not owned by this peer".to_string(),
+                    };
+                }
+                match state.as_str() {
+                    "running" => {
+                        let inv = self.rt.inventory.lock().await;
+                        if inv.get(&sandbox_id).is_some_and(|r| r.state == "running") {
+                            IpcResponse::Ok
+                        } else {
+                            IpcResponse::Error {
+                                message: "a stopping or stopped sandbox cannot resume".to_string(),
+                            }
                         }
                     }
-                    {
-                        let mut inv = self.rt.inventory.lock().await;
-                        inv.mark_stopped(&sandbox_id);
-                        let _ = inv.save(&self.rt.data_dir);
-                        self.rt
-                            .metrics
-                            .running_sandboxes
-                            .set(inv.running_count() as i64);
+                    "stopped" => {
+                        {
+                            let mut proxies = self.rt.proxies.lock().await;
+                            if let Some(p) = proxies.remove(&sandbox_id) {
+                                p.stop();
+                            }
+                        }
+                        {
+                            let mut inv = self.rt.inventory.lock().await;
+                            inv.mark_stopped(&sandbox_id);
+                            if let Err(e) = inv.save(&self.rt.data_dir) {
+                                return IpcResponse::Error {
+                                    message: format!("failed to persist sandbox record: {e}"),
+                                };
+                            }
+                            self.rt
+                                .metrics
+                                .running_sandboxes
+                                .set(inv.running_count() as i64);
+                        }
+                        {
+                            let mut st = self.rt.state.lock().await;
+                            st.pending_stops.remove(&sandbox_id);
+                            if let Err(e) = st.save(&self.rt.data_dir) {
+                                return IpcResponse::Error {
+                                    message: format!("failed to persist module state: {e}"),
+                                };
+                            }
+                        }
+                        IpcResponse::Ok
                     }
-                    {
-                        let mut st = self.rt.state.lock().await;
-                        st.pending_stops.remove(&sandbox_id);
-                        let _ = st.save(&self.rt.data_dir);
-                    }
+                    _ => IpcResponse::Error {
+                        message: "unsupported sandbox state".to_string(),
+                    },
                 }
-                IpcResponse::Ok
             }
             IpcRequest::RecordAudit { events } => {
+                {
+                    // Every event must come from a sandbox this peer owns.
+                    let inv = self.rt.inventory.lock().await;
+                    if let Some(ev) = events
+                        .iter()
+                        .find(|ev| !inv.is_owned_by(&ev.sandbox_id, peer_uid))
+                    {
+                        return IpcResponse::Error {
+                            message: format!("audit event for unowned sandbox {}", ev.sandbox_id),
+                        };
+                    }
+                }
                 let mut q = self.rt.audit_queue.lock().await;
                 for ev in events {
                     let decision = if ev.allowed { "allowed" } else { "denied" };
@@ -1039,7 +1150,7 @@ async fn build_policy_snapshot(rt: &ModuleRuntime) -> PolicySnapshot {
 
     let mut stop_ids: std::collections::BTreeSet<String> = st_snap.pending_stops.clone();
     for rec in inv_items {
-        if rec.pending_stop && rec.state == "running" {
+        if rec.pending_stop && rec.state != "stopped" {
             stop_ids.insert(rec.sandbox_id);
         }
     }
@@ -1172,11 +1283,6 @@ async fn build_policy_snapshot(rt: &ModuleRuntime) -> PolicySnapshot {
     }
 }
 
-fn current_uid() -> Option<u32> {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata("/proc/self").ok().map(|m| m.uid())
-}
-
 fn current_flags(rt: &ModuleRuntime) -> ResolvedFlags {
     ResolvedFlags::from_license(rt.host.license().as_ref())
 }
@@ -1191,6 +1297,9 @@ fn runtime_bin_dir(rt: &ModuleRuntime) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    /// Stand-in peer UID for handler tests; the handler only compares it.
+    const TEST_OWNER_UID: u32 = 1000;
+
     use super::*;
     use penguin_sdk::{
         EventSink, LogLevel, Logger, Metrics, MetricsError, SecretError, SecretStore,
@@ -1461,12 +1570,15 @@ policy:
         let handler = RuntimeIpcHandler { rt: Arc::clone(rt) };
 
         let resp = handler
-            .handle(IpcRequest::RegisterSandbox {
-                sandbox_id: "sbx-proxy-1".to_string(),
-                agent: "claude".to_string(),
-                started_at: "2026-12-26T10:00:00Z".to_string(),
-                pid: Some(1234),
-            })
+            .handle(
+                TEST_OWNER_UID,
+                IpcRequest::RegisterSandbox {
+                    sandbox_id: "sbx-proxy-1".to_string(),
+                    agent: "claude".to_string(),
+                    started_at: "2026-12-26T10:00:00Z".to_string(),
+                    pid: Some(1234),
+                },
+            )
             .await;
         match resp {
             IpcResponse::Registered {
@@ -1480,12 +1592,186 @@ policy:
         }
 
         let stop_resp = handler
-            .handle(IpcRequest::UpdateSandboxState {
-                sandbox_id: "sbx-proxy-1".to_string(),
-                state: "stopped".to_string(),
-            })
+            .handle(
+                TEST_OWNER_UID,
+                IpcRequest::UpdateSandboxState {
+                    sandbox_id: "sbx-proxy-1".to_string(),
+                    state: "stopped".to_string(),
+                },
+            )
             .await;
         assert!(matches!(stop_resp, IpcResponse::Ok));
+    }
+
+    #[tokio::test]
+    async fn ipc_peer_only_touches_sandboxes_it_owns() {
+        let dir = TempDir::new().unwrap();
+        let host = make_host(&dir);
+        let module = AiSandboxModule::new();
+        module.init(host).await.unwrap();
+        let rt = module.rt().unwrap();
+        let handler = RuntimeIpcHandler { rt: Arc::clone(rt) };
+        let owner = TEST_OWNER_UID;
+        let other = TEST_OWNER_UID + 1;
+
+        let register = |uid: u32, id: &str| {
+            handler.handle(
+                uid,
+                IpcRequest::RegisterSandbox {
+                    sandbox_id: id.to_string(),
+                    agent: "claude".to_string(),
+                    started_at: "2026-12-26T10:00:00Z".to_string(),
+                    pid: None,
+                },
+            )
+        };
+        assert!(matches!(
+            register(owner, "sbx-own-1").await,
+            IpcResponse::Registered { .. }
+        ));
+        // A second UID cannot take over a live sandbox id.
+        assert!(matches!(
+            register(other, "sbx-own-1").await,
+            IpcResponse::Error { .. }
+        ));
+        // Invalid ids and free-text agents are refused at the boundary.
+        assert!(matches!(
+            register(owner, "../escape").await,
+            IpcResponse::Error { .. }
+        ));
+
+        // Another peer cannot change state or record audit for the sandbox.
+        let steal = handler
+            .handle(
+                other,
+                IpcRequest::UpdateSandboxState {
+                    sandbox_id: "sbx-own-1".to_string(),
+                    state: "stopped".to_string(),
+                },
+            )
+            .await;
+        assert!(matches!(steal, IpcResponse::Error { .. }));
+        let audit_event = |id: &str| AuditEvent {
+            event_id: "00000000-0000-4000-8000-000000000042".to_string(),
+            occurred_at: "2026-12-26T10:00:00Z".to_string(),
+            sandbox_id: id.to_string(),
+            host: Some("api.github.com".to_string()),
+            port: 443,
+            allowed: true,
+            reason: Some("allowed".to_string()),
+            binary_path: None,
+            matched_rule: None,
+        };
+        let forged = handler
+            .handle(
+                other,
+                IpcRequest::RecordAudit {
+                    events: vec![audit_event("sbx-own-1")],
+                },
+            )
+            .await;
+        assert!(matches!(forged, IpcResponse::Error { .. }));
+        // The owner's own audit is accepted, but an event for a sandbox the
+        // peer does not own rejects the whole batch.
+        let mixed = handler
+            .handle(
+                owner,
+                IpcRequest::RecordAudit {
+                    events: vec![audit_event("sbx-own-1"), audit_event("sbx-not-mine")],
+                },
+            )
+            .await;
+        assert!(matches!(mixed, IpcResponse::Error { .. }));
+
+        // Owner reports running -> stopped only after the stop is confirmed.
+        let resume = handler
+            .handle(
+                owner,
+                IpcRequest::UpdateSandboxState {
+                    sandbox_id: "sbx-own-1".to_string(),
+                    state: "running".to_string(),
+                },
+            )
+            .await;
+        assert!(matches!(resume, IpcResponse::Ok));
+        let unknown_state = handler
+            .handle(
+                owner,
+                IpcRequest::UpdateSandboxState {
+                    sandbox_id: "sbx-own-1".to_string(),
+                    state: "exploded".to_string(),
+                },
+            )
+            .await;
+        assert!(matches!(unknown_state, IpcResponse::Error { .. }));
+    }
+
+    #[tokio::test]
+    async fn stop_reports_stopping_and_closes_proxy_until_confirmed() {
+        let dir = TempDir::new().unwrap();
+        let host = make_host(&dir);
+        let module = AiSandboxModule::new();
+        module.init(host).await.unwrap();
+        let rt = module.rt().unwrap();
+        let handler = RuntimeIpcHandler { rt: Arc::clone(rt) };
+        let owner = TEST_OWNER_UID;
+
+        let resp = handler
+            .handle(
+                owner,
+                IpcRequest::RegisterSandbox {
+                    sandbox_id: "sbx-stop-1".to_string(),
+                    agent: "claude".to_string(),
+                    started_at: "2026-12-26T10:00:00Z".to_string(),
+                    pid: None,
+                },
+            )
+            .await;
+        let addr = match resp {
+            IpcResponse::Registered {
+                egress_proxy_addr, ..
+            } => egress_proxy_addr,
+            other => panic!("unexpected response: {other:?}"),
+        };
+        assert!(rt.proxies.lock().await.contains_key("sbx-stop-1"));
+
+        let out = module
+            .dispatch(
+                &["stop".to_string()],
+                &HashMap::new(),
+                &["sbx-stop-1".to_string()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert!(out.output.contains("end not yet confirmed"));
+
+        // The proxy is gone at once, and the record is "stopping", not "stopped".
+        assert!(!rt.proxies.lock().await.contains_key("sbx-stop-1"));
+        assert!(tokio::net::TcpStream::connect(addr.as_str()).await.is_err());
+        {
+            let inv = rt.inventory.lock().await;
+            let rec = inv.get("sbx-stop-1").unwrap();
+            assert_eq!(rec.state, "stopping");
+            assert!(rec.pending_stop);
+        }
+
+        // The snapshot keeps asking for the stop until the owner confirms it.
+        let snap = build_policy_snapshot(rt).await;
+        assert!(snap.stop_sandbox_ids.contains(&"sbx-stop-1".to_string()));
+
+        let done = handler
+            .handle(
+                owner,
+                IpcRequest::UpdateSandboxState {
+                    sandbox_id: "sbx-stop-1".to_string(),
+                    state: "stopped".to_string(),
+                },
+            )
+            .await;
+        assert!(matches!(done, IpcResponse::Ok));
+        let snap2 = build_policy_snapshot(rt).await;
+        assert!(!snap2.stop_sandbox_ids.contains(&"sbx-stop-1".to_string()));
     }
 
     #[tokio::test]
@@ -1641,46 +1927,70 @@ policy:
         let rt = module.rt().unwrap();
         let handler = RuntimeIpcHandler { rt: Arc::clone(rt) };
         let fs_resp = handler
-            .handle(IpcRequest::CheckFsAccess {
-                path: "/etc/passwd".to_string(),
-                home_dir: None,
-            })
+            .handle(
+                TEST_OWNER_UID,
+                IpcRequest::CheckFsAccess {
+                    path: "/etc/passwd".to_string(),
+                    home_dir: None,
+                },
+            )
             .await;
         assert!(matches!(fs_resp, IpcResponse::FsDecision { .. }));
 
         let mcp_resp = handler
-            .handle(IpcRequest::PlanMcpIsolation {
-                mode: crate::plugins::McpIsolationMode::Os,
-                extra_ro: vec!["/opt/docs".to_string()],
-                extra_rw: vec![],
-                ports: vec![443],
-            })
+            .handle(
+                TEST_OWNER_UID,
+                IpcRequest::PlanMcpIsolation {
+                    mode: crate::plugins::McpIsolationMode::Os,
+                    extra_ro: vec!["/opt/docs".to_string()],
+                    extra_rw: vec![],
+                    ports: vec![443],
+                },
+            )
             .await;
         assert!(matches!(mcp_resp, IpcResponse::McpPlan { .. }));
 
         let broker_resp = handler
-            .handle(IpcRequest::BrokerCall {
-                request: penguin_sdk::BrokerRequest::GitSign {
-                    payload: b"tree 123\n\nmsg".to_vec(),
+            .handle(
+                TEST_OWNER_UID,
+                IpcRequest::BrokerCall {
+                    request: penguin_sdk::BrokerRequest::GitSign {
+                        payload: b"tree 123\n\nmsg".to_vec(),
+                    },
                 },
-            })
+            )
             .await;
         assert!(matches!(broker_resp, IpcResponse::Broker { .. }));
 
-        let audit_resp = handler
-            .handle(IpcRequest::RecordAudit {
-                events: vec![AuditEvent {
-                    event_id: "00000000-0000-4000-8000-000000000099".to_string(),
-                    occurred_at: "2026-12-26T10:00:00Z".to_string(),
+        let registered = handler
+            .handle(
+                TEST_OWNER_UID,
+                IpcRequest::RegisterSandbox {
                     sandbox_id: "sbx-1".to_string(),
-                    host: Some("api.github.com".to_string()),
-                    port: 443,
-                    allowed: true,
-                    reason: Some("allowed".to_string()),
-                    binary_path: None,
-                    matched_rule: None,
-                }],
-            })
+                    agent: "claude".to_string(),
+                    started_at: "2026-12-26T10:00:00Z".to_string(),
+                    pid: None,
+                },
+            )
+            .await;
+        assert!(matches!(registered, IpcResponse::Registered { .. }));
+        let audit_resp = handler
+            .handle(
+                TEST_OWNER_UID,
+                IpcRequest::RecordAudit {
+                    events: vec![AuditEvent {
+                        event_id: "00000000-0000-4000-8000-000000000099".to_string(),
+                        occurred_at: "2026-12-26T10:00:00Z".to_string(),
+                        sandbox_id: "sbx-1".to_string(),
+                        host: Some("api.github.com".to_string()),
+                        port: 443,
+                        allowed: true,
+                        reason: Some("allowed".to_string()),
+                        binary_path: None,
+                        matched_rule: None,
+                    }],
+                },
+            )
             .await;
         assert!(matches!(audit_resp, IpcResponse::Ok));
 

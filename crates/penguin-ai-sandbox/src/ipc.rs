@@ -1,9 +1,12 @@
 //! Local Unix-domain-socket IPC between the `penguin-ai-sandbox` system
 //! module and the per-user sandbox runtime component.
 //!
-//! Enforces kernel peer-UID verification (`SO_PEERCRED` via Tokio's
-//! `UnixStream::peer_cred`) on every connection, with zero `unsafe` code.
+//! Enforces kernel peer-UID verification (`SO_PEERCRED` on Linux, `getpeereid`
+//! on macOS, both via Tokio's `UnixStream::peer_cred`) on every connection. A
+//! peer whose UID cannot be read, or is not in the allowlist, is refused on
+//! every OS. Zero `unsafe` code.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -150,7 +153,8 @@ impl IpcResponse {
 #[async_trait::async_trait]
 pub trait IpcHandler: Send + Sync {
     /// Handles a single decoded [`IpcRequest`].
-    async fn handle(&self, req: IpcRequest) -> IpcResponse;
+    /// Handles one request. `peer_uid` is the kernel-verified UID of the caller.
+    async fn handle(&self, peer_uid: u32, req: IpcRequest) -> IpcResponse;
 }
 
 /// Runs the local UDS server at `socket_path` until `cancel` is triggered.
@@ -160,10 +164,16 @@ pub trait IpcHandler: Send + Sync {
 #[cfg(unix)]
 pub async fn serve_ipc(
     socket_path: &Path,
-    allowed_uid: Option<u32>,
+    allowed_uids: &BTreeSet<u32>,
+    socket_gid: Option<u32>,
     handler: Arc<dyn IpcHandler>,
     cancel: CancellationToken,
 ) -> Result<(), AiSandboxError> {
+    if allowed_uids.is_empty() {
+        return Err(AiSandboxError::Ipc(
+            "no IPC peer UIDs allowed; refusing to serve".to_string(),
+        ));
+    }
     if let Some(parent) = socket_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -172,9 +182,9 @@ pub async fn serve_ipc(
     }
 
     let listener = UnixListener::bind(socket_path)?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o660));
+    if let Err(err) = secure_socket(socket_path, socket_gid) {
+        let _ = std::fs::remove_file(socket_path);
+        return Err(err);
     }
 
     loop {
@@ -183,18 +193,19 @@ pub async fn serve_ipc(
             accept_res = listener.accept() => {
                 match accept_res {
                     Ok((stream, _)) => {
-                        let peer_ok = match (stream.peer_cred(), allowed_uid) {
-                            (Ok(cred), Some(uid)) => cred.uid() == uid || cred.uid() == 0,
-                            (Ok(_), None) => true,
-                            (Err(_), _) => false,
-                        };
-                        if !peer_ok {
-                            continue;
+                        let peer_uid = stream.peer_cred().ok().map(|cred| cred.uid());
+                        match peer_uid {
+                            Some(uid) if allowed_uids.contains(&uid) => {
+                                let h = Arc::clone(&handler);
+                                tokio::spawn(async move {
+                                    let _ = handle_connection(stream, uid, h).await;
+                                });
+                            }
+                            other => {
+                                tracing::warn!(peer_uid = ?other, "refused ai-sandbox IPC peer");
+                                drop(stream);
+                            }
                         }
-                        let h = Arc::clone(&handler);
-                        tokio::spawn(async move {
-                            let _ = handle_connection(stream, h).await;
-                        });
                     }
                     Err(e) => {
                         return Err(AiSandboxError::Ipc(format!("accept failed: {e}")));
@@ -208,9 +219,20 @@ pub async fn serve_ipc(
     Ok(())
 }
 
+/// Sets owner-and-group-only permissions on the socket and, when configured,
+/// hands the group to `socket_gid`. Errors are returned, never ignored.
+#[cfg(unix)]
+fn secure_socket(path: &Path, socket_gid: Option<u32>) -> Result<(), AiSandboxError> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
+    std::os::unix::fs::chown(path, None, socket_gid)?;
+    Ok(())
+}
+
 #[cfg(unix)]
 async fn handle_connection(
     stream: UnixStream,
+    peer_uid: u32,
     handler: Arc<dyn IpcHandler>,
 ) -> Result<(), AiSandboxError> {
     let (reader, mut writer) = stream.into_split();
@@ -236,7 +258,7 @@ async fn handle_connection(
             continue;
         }
         let resp = match serde_json::from_str::<IpcRequest>(&line) {
-            Ok(req) => handler.handle(req).await,
+            Ok(req) => handler.handle(peer_uid, req).await,
             Err(e) => IpcResponse::Error {
                 message: format!("invalid ipc request: {e}"),
             },
@@ -297,7 +319,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl IpcHandler for DummyHandler {
-        async fn handle(&self, req: IpcRequest) -> IpcResponse {
+        async fn handle(&self, _peer_uid: u32, req: IpcRequest) -> IpcResponse {
             match req {
                 IpcRequest::GetPolicy => IpcResponse::Policy {
                     snapshot: Box::new(PolicySnapshot {
@@ -314,27 +336,31 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn ipc_roundtrips_with_current_uid() {
-        let dir = TempDir::new().unwrap();
-        let sock = dir.path().join("ai-sandbox.sock");
-        let cancel = CancellationToken::new();
-        use std::os::unix::fs::MetadataExt;
-        let uid = std::fs::metadata("/proc/self").unwrap().uid();
-
-        let srv_sock = sock.clone();
-        let srv_cancel = cancel.clone();
+    async fn start_server(
+        sock: &Path,
+        allowed: BTreeSet<u32>,
+        cancel: CancellationToken,
+    ) -> tokio::task::JoinHandle<Result<(), AiSandboxError>> {
+        let srv_sock = sock.to_path_buf();
         let task = tokio::spawn(async move {
-            serve_ipc(&srv_sock, Some(uid), Arc::new(DummyHandler), srv_cancel).await
+            serve_ipc(&srv_sock, &allowed, None, Arc::new(DummyHandler), cancel).await
         });
-
-        // Wait briefly for bind.
-        for _ in 0..20 {
+        for _ in 0..50 {
             if sock.exists() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+        task
+    }
+
+    #[tokio::test]
+    async fn ipc_roundtrips_with_current_uid() {
+        let dir = TempDir::new().unwrap();
+        let sock = dir.path().join("ai-sandbox.sock");
+        let cancel = CancellationToken::new();
+        let uid = nix::unistd::geteuid().as_raw();
+        let task = start_server(&sock, BTreeSet::from([uid]), cancel.clone()).await;
 
         let resp = send_ipc_request(&sock, &IpcRequest::GetPolicy)
             .await
@@ -343,5 +369,36 @@ mod tests {
 
         cancel.cancel();
         let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn ipc_refuses_peer_outside_allowlist() {
+        let dir = TempDir::new().unwrap();
+        let sock = dir.path().join("ai-sandbox.sock");
+        let cancel = CancellationToken::new();
+        let other = nix::unistd::geteuid().as_raw().wrapping_add(1);
+        let task = start_server(&sock, BTreeSet::from([other]), cancel.clone()).await;
+
+        let result = send_ipc_request(&sock, &IpcRequest::GetPolicy).await;
+        assert!(result.is_err(), "peer not in allowlist must be refused");
+
+        cancel.cancel();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn ipc_server_refuses_to_start_without_allowed_uids() {
+        let dir = TempDir::new().unwrap();
+        let sock = dir.path().join("ai-sandbox.sock");
+        let result = serve_ipc(
+            &sock,
+            &BTreeSet::new(),
+            None,
+            Arc::new(DummyHandler),
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(!sock.exists());
     }
 }

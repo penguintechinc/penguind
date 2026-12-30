@@ -44,6 +44,13 @@ pub struct ModuleConfig {
     pub audit_queue_capacity: usize,
     /// Optional Unix socket path for system <-> user component IPC.
     pub user_socket_path: Option<String>,
+    /// UIDs allowed to connect to the IPC socket. Empty means only the UID
+    /// this module runs as.
+    #[serde(default)]
+    pub allowed_uids: Vec<u32>,
+    /// Optional group that owns the IPC socket (for example the user group).
+    #[serde(default)]
+    pub socket_gid: Option<u32>,
     /// Directory where `runsc`, helper binaries, and `g<agent>` wrappers are
     /// installed (defaults to `<data_dir>/bin`).
     pub runtime_bin_dir: Option<String>,
@@ -79,6 +86,8 @@ impl Default for ModuleConfig {
             max_stale_s: DEFAULT_MAX_STALE_S,
             audit_queue_capacity: DEFAULT_AUDIT_QUEUE_CAPACITY,
             user_socket_path: None,
+            allowed_uids: Vec::new(),
+            socket_gid: None,
             runtime_bin_dir: None,
             runtime_asset_dir: None,
             auto_install_runtime: true,
@@ -170,6 +179,15 @@ pub const CONFIG_SCHEMA: &[u8] = br#"{
     },
     "user_socket_path": {
       "type": ["string", "null"]
+    },
+    "allowed_uids": {
+      "type": "array",
+      "items": { "type": "integer", "minimum": 0 },
+      "default": []
+    },
+    "socket_gid": {
+      "type": ["integer", "null"],
+      "minimum": 0
     },
     "runtime_bin_dir": {
       "type": ["string", "null"]
