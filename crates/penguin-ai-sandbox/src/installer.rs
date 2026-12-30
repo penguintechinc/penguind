@@ -277,7 +277,12 @@ async fn install_linux_inner(
                 local.display()
             )));
         }
-        local
+        // Copy into the private work dir first: the source directory may be
+        // writable by another user, so hashing and extracting the source would
+        // be a time-of-check/time-of-use gap. Everything below uses the copy.
+        let staged = work_dir.join(filename);
+        tokio::fs::copy(&local, &staged).await?;
+        staged
     } else {
         let dl_path = work_dir.join(filename);
         download_file(url, &dl_path).await?;
@@ -484,15 +489,39 @@ fn run_checked(cmd: &mut Command, label: &str) -> Result<(), AiSandboxError> {
     Ok(())
 }
 
+/// Script body for the `g<agent>` wrapper. Also the identity used to tell an
+/// ai-sandbox wrapper from a same-named file that someone else placed there.
+fn wrapper_script(wrapper: &str) -> String {
+    let agent = wrapper.trim_start_matches('g');
+    format!("#!/bin/sh\nset -eu\nexec gshell run --agent {agent} \"$@\"\n")
+}
+
 /// Installs lightweight `gclaude`, `gcodex`, `gagy`, and `gopencode` wrapper
 /// scripts in `bin_dir` that invoke `gshell`.
+///
+/// The wrappers exec `gshell`, so they are installed only when `gshell` is
+/// present in `bin_dir`; otherwise nothing is written. A same-named file that
+/// is not an ai-sandbox wrapper is never overwritten, and no wrapper is
+/// written if any name is taken.
 pub fn install_agent_wrappers(bin_dir: &Path) -> Result<Vec<PathBuf>, AiSandboxError> {
+    if !bin_dir.join("gshell").is_file() {
+        return Ok(Vec::new());
+    }
     fs::create_dir_all(bin_dir)?;
-    let mut installed = Vec::new();
+    let mut planned = Vec::new();
     for wrapper in AGENT_WRAPPERS {
-        let agent = wrapper.trim_start_matches('g');
-        let script = format!("#!/bin/sh\nset -eu\nexec gshell run --agent {agent} \"$@\"\n");
+        let script = wrapper_script(wrapper);
         let dest = bin_dir.join(wrapper);
+        if dest.exists() && fs::read(&dest)? != script.as_bytes() {
+            return Err(AiSandboxError::Config(format!(
+                "refusing to overwrite {}: it is not an ai-sandbox wrapper",
+                dest.display()
+            )));
+        }
+        planned.push((dest, script));
+    }
+    let mut installed = Vec::new();
+    for (dest, script) in planned {
         write_exec_script(&dest, script.as_bytes())?;
         installed.push(dest);
     }
@@ -514,7 +543,8 @@ pub fn uninstall_runtime(bin_dir: &Path) -> Result<(), AiSandboxError> {
     }
     for wrapper in AGENT_WRAPPERS {
         let p = bin_dir.join(wrapper);
-        if p.exists() {
+        // Remove only files that are still our wrapper.
+        if p.is_file() && fs::read(&p)? == wrapper_script(wrapper).as_bytes() {
             fs::remove_file(&p)?;
         }
     }
@@ -747,6 +777,7 @@ mod tests {
         assert!(bin_dir.join("runsc").is_file());
         assert!(bin_dir.join("gvisor-bin/helper").is_file());
 
+        fs::write(bin_dir.join("gshell"), b"#!/bin/sh\n").unwrap();
         install_agent_wrappers(&bin_dir).unwrap();
         assert!(bin_dir.join("gclaude").is_file());
 
@@ -754,5 +785,28 @@ mod tests {
         assert!(!bin_dir.join("runsc").exists());
         assert!(!bin_dir.join("gvisor-bin").exists());
         assert!(!bin_dir.join("gclaude").exists());
+    }
+
+    #[test]
+    fn agent_wrappers_wait_for_gshell_in_the_bundle() {
+        let tmp = TempDir::new().unwrap();
+        let installed = install_agent_wrappers(tmp.path()).unwrap();
+        assert!(installed.is_empty());
+        assert!(!tmp.path().join("gclaude").exists());
+    }
+
+    #[test]
+    fn agent_wrappers_never_overwrite_or_remove_foreign_files() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("gshell"), b"#!/bin/sh\n").unwrap();
+        fs::write(tmp.path().join("gclaude"), b"the user's own tool\n").unwrap();
+        assert!(install_agent_wrappers(tmp.path()).is_err());
+        assert_eq!(
+            fs::read(tmp.path().join("gclaude")).unwrap(),
+            b"the user's own tool\n"
+        );
+        // Uninstall leaves the same-named foreign file alone.
+        uninstall_runtime(tmp.path()).unwrap();
+        assert!(tmp.path().join("gclaude").is_file());
     }
 }

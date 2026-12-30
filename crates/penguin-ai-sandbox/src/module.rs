@@ -238,8 +238,8 @@ impl Module for AiSandboxModule {
                         install_gvisor_runtime(&bin_dir, &target, asset_dir.as_deref(), false).await
                     {
                         tracing::warn!(error = %err, "auto-install of gVisor runtime failed");
-                    } else {
-                        let _ = install_agent_wrappers(&bin_dir);
+                    } else if let Err(err) = install_agent_wrappers(&bin_dir) {
+                        tracing::warn!(error = %err, "installing agent wrappers failed");
                     }
                 }
             });
