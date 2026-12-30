@@ -451,6 +451,22 @@ fn run_cancellable(
     })
 }
 
+/// `tar` unpacking its input into `dest`. As root it would otherwise give the
+/// files whatever owner and mode (set-id bits included) the archive names; the
+/// install sets the modes it wants itself.
+fn unpack_command(dest: &Path) -> Command {
+    let mut tar = Command::new("tar");
+    tar.args([
+        "--no-same-owner",
+        "--no-same-permissions",
+        "-xjf",
+        "-",
+        "-C",
+    ]);
+    tar.arg(dest);
+    tar
+}
+
 /// Extracts `archive` into `dest` if it is the one `sha256` names. The bytes
 /// hashed are the bytes extracted, whatever happens to any file meanwhile.
 fn extract_pinned(
@@ -465,9 +481,7 @@ fn extract_pinned(
             "checksum mismatch for the gVisor archive: got {actual}, expected {sha256}"
         )));
     }
-    let mut tar = Command::new("tar");
-    tar.arg("-xjf").arg("-").arg("-C").arg(dest);
-    let status = run_cancellable(tar, archive, cancelled)
+    let status = run_cancellable(unpack_command(dest), archive, cancelled)
         .map_err(|e| mismatch(format!("failed to run tar: {e}")))?;
     if !status.success() {
         return Err(mismatch(format!(
@@ -1204,6 +1218,15 @@ mod tests {
             matches!(result, Err(AiSandboxError::Unavailable(_))),
             "{result:?}"
         );
+    }
+
+    #[test]
+    fn unpacking_takes_no_owner_or_mode_from_the_archive() {
+        let command = unpack_command(Path::new("/d"));
+        let args: Vec<_> = command.get_args().collect();
+        for flag in ["--no-same-owner", "--no-same-permissions"] {
+            assert!(args.iter().any(|a| *a == flag), "{args:?}");
+        }
     }
 
     #[cfg(unix)]
