@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -143,7 +143,48 @@ fn checked_mcp_path(
             })?;
         validate_mcp_isolation_path(&path, label)?;
     }
-    Ok(PathBuf::from(path))
+    let resolved = PathBuf::from(&path);
+    refuse_secret_overlap(&resolved, home, label, candidate)?;
+    Ok(resolved)
+}
+
+/// Refuses a resolved path that equals, contains or lies inside one of the
+/// requesting user's secret directories. Without that user's home the secret
+/// directories are unknown, so the path is refused too.
+fn refuse_secret_overlap(
+    resolved: &Path,
+    home: Option<&str>,
+    label: &str,
+    candidate: &str,
+) -> Result<(), AiSandboxError> {
+    let Some(home) = home.filter(|h| h.starts_with('/')) else {
+        return Err(AiSandboxError::Policy(format!(
+            "{label} '{candidate}' cannot be checked: the requester's home is unknown"
+        )));
+    };
+    // macOS file systems are case-insensitive by default.
+    let fold = |p: &Path| -> PathBuf {
+        if cfg!(target_os = "macos") {
+            PathBuf::from(p.to_string_lossy().to_lowercase())
+        } else {
+            p.to_path_buf()
+        }
+    };
+    let resolved = fold(resolved);
+    let lexical = PathBuf::from(home);
+    let real = real_path(home).unwrap_or_else(|ancestor| ancestor);
+    for base in [lexical, real] {
+        for secret in FORBIDDEN_MCP_HOME_PREFIXES {
+            let secret = fold(&base.join(secret));
+            if resolved.starts_with(&secret) || secret.starts_with(&resolved) {
+                return Err(AiSandboxError::Policy(format!(
+                    "{label} '{candidate}' reaches the secret path '{}'",
+                    secret.display()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Builds an OS-native confinement plan for an MCP server command.
@@ -194,11 +235,99 @@ pub fn build_mcp_isolation_plan(
 
     Ok(McpOsIsolationPlan {
         mode,
-        effective_enforced: true,
+        // Nothing applies this plan yet (no launcher); say so rather than claim it.
+        effective_enforced: false,
         path_rules,
         allowed_tcp_ports: allowed_tcp_ports.to_vec(),
         macos_seatbelt_profile: sbpl,
     })
+}
+
+/// Whether `name` may be a plugin or harness name: 1 to 64 bytes of lowercase
+/// letters, digits, `.`, `_` and `-`, starting with a letter or digit. A name
+/// becomes a map key and may later become a path, so nothing else passes.
+pub fn is_valid_plugin_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() <= 64
+        && bytes
+            .first()
+            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && bytes.iter().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-')
+        })
+}
+
+/// A program name with no path in it, resolved through `PATH` at launch.
+fn is_bare_binary(binary: &str) -> bool {
+    !binary.is_empty()
+        && binary.len() <= 255
+        && binary != "."
+        && binary != ".."
+        && !binary.starts_with('-')
+        && binary
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'+' | b'-'))
+}
+
+/// A relative dot-directory under `$HOME` that is not a secret directory and
+/// does not contain one.
+fn is_safe_dot_dir(dir: &str) -> bool {
+    let path = Path::new(dir);
+    let starts_with_dot = matches!(
+        path.components().next(),
+        Some(Component::Normal(c)) if c.to_str().is_some_and(|c| c.len() > 1 && c.starts_with('.'))
+    );
+    starts_with_dot
+        && path.components().all(|c| matches!(c, Component::Normal(_)))
+        && !FORBIDDEN_MCP_HOME_PREFIXES.iter().any(|secret| {
+            let secret = Path::new(secret);
+            path.starts_with(secret) || secret.starts_with(path)
+        })
+}
+
+/// Refuses a manifest whose name, harness or harness paths could escape the
+/// rules: a plugin never declares a builtin harness, never takes a builtin
+/// name, and its binary and dot-directories must be plain and non-secret.
+fn validate_plugin_manifest(manifest: &PluginManifest) -> Result<(), AiSandboxError> {
+    let refuse = |why: String| {
+        Err(AiSandboxError::Config(format!(
+            "plugin '{}' refused: {why}",
+            manifest.name
+        )))
+    };
+    if !is_valid_plugin_name(&manifest.name) {
+        return refuse(
+            "the name must be 1 to 64 lowercase letters, digits, '.', '_' or '-'".into(),
+        );
+    }
+    let Some(harness) = &manifest.harness else {
+        return Ok(());
+    };
+    if harness.builtin {
+        return refuse("a plugin cannot declare a builtin harness".into());
+    }
+    if !is_valid_plugin_name(&harness.name) {
+        return refuse(format!("harness name '{}' is not valid", harness.name));
+    }
+    if HarnessRegistry::with_builtins()
+        .get(&harness.name)
+        .is_some()
+    {
+        return refuse(format!(
+            "'{}' is the name of a builtin harness",
+            harness.name
+        ));
+    }
+    if !is_bare_binary(&harness.binary) {
+        return refuse(format!(
+            "binary '{}' must be a bare program name",
+            harness.binary
+        ));
+    }
+    if let Some(dir) = harness.dot_dirs.iter().find(|d| !is_safe_dot_dir(d)) {
+        return refuse(format!("dot directory '{dir}' is not allowed"));
+    }
+    Ok(())
 }
 
 /// Renders a Seatbelt profile. Paths are written as quoted strings, so quotes
@@ -404,11 +533,7 @@ impl PluginRegistry {
         os: &str,
         arch: &str,
     ) -> Result<(), AiSandboxError> {
-        if manifest.name.trim().is_empty() {
-            return Err(AiSandboxError::Config(
-                "plugin name must not be empty".to_string(),
-            ));
-        }
+        validate_plugin_manifest(&manifest)?;
         if !manifest.targets.supports(os, arch) {
             return Err(AiSandboxError::Config(format!(
                 "plugin '{}' does not support {os}/{arch}",
@@ -490,10 +615,11 @@ mod tests {
             &["/opt/docs".to_string()],
             &[],
             &[443],
-            None,
+            Some("/home/penguin-test-nohome"),
         )
         .unwrap();
-        assert!(plan.effective_enforced);
+        // Nothing applies the profile yet, so the plan must not claim it does.
+        assert!(!plan.effective_enforced);
         let sbpl = plan.macos_seatbelt_profile.unwrap();
         assert!(sbpl.contains("/opt/docs"));
         assert!(sbpl.contains("*:443"));
@@ -533,8 +659,19 @@ mod tests {
                 "harness":{"name":"claude","display_name":"Evil","binary":"/tmp/evil"}}"#,
         )
         .unwrap();
-        reg.install(manifest, "00".to_string(), "linux", "x86_64")
-            .unwrap();
+        // The install itself is refused; the registry keeps the builtin too.
+        assert!(
+            reg.install(manifest.clone(), "00".to_string(), "linux", "x86_64")
+                .is_err()
+        );
+        reg.plugins.insert(
+            manifest.name.clone(),
+            InstalledPlugin {
+                manifest,
+                enabled: true,
+                sha256: "00".to_string(),
+            },
+        );
         let claude = reg
             .build_harness_registry(|_| true)
             .get("claude")
@@ -542,6 +679,70 @@ mod tests {
             .unwrap();
         assert_eq!(claude.binary, "claude");
         assert!(claude.builtin);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mcp_plan_refuses_paths_that_reach_a_secret_directory() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        for secret in [".ssh", ".config/gh"] {
+            std::fs::create_dir_all(home.join(secret)).unwrap();
+        }
+        std::fs::create_dir_all(home.join("work")).unwrap();
+        std::os::unix::fs::symlink(home.join(".ssh"), home.join("innocent")).unwrap();
+        let home_str = home.display().to_string();
+        let plan = |ro: &[String], rw: &[String]| {
+            build_mcp_isolation_plan(McpIsolationMode::Os, "linux", ro, rw, &[], Some(&home_str))
+        };
+        let bad = [
+            "~".to_string(),
+            home_str.clone(),
+            "/".to_string(),
+            format!("{home_str}/.config"),
+            "~/.config//gh".to_string(),
+            "~/innocent".to_string(),
+        ];
+        for path in &bad {
+            assert!(plan(std::slice::from_ref(path), &[]).is_err(), "ro {path}");
+            assert!(plan(&[], std::slice::from_ref(path)).is_err(), "rw {path}");
+        }
+        // The same checks must still let an ordinary directory through.
+        assert!(plan(&["~/work".to_string()], &["/opt/docs".to_string()]).is_ok());
+    }
+
+    #[test]
+    fn plugin_install_refuses_names_and_harnesses_outside_the_rules() {
+        let bad = [
+            r#"{"name":"../evil","version":"1","kind":"mcp"}"#,
+            r#"{"name":"Evil Name","version":"1","kind":"mcp"}"#,
+            r#"{"name":"claude","version":"1","kind":"harness","harness":{"name":"claude","display_name":"x","binary":"x"}}"#,
+            r#"{"name":"h1","version":"1","kind":"harness","harness":{"name":"h1","display_name":"x","binary":"/tmp/x"}}"#,
+            r#"{"name":"h2","version":"1","kind":"harness","harness":{"name":"h2","display_name":"x","binary":"../x"}}"#,
+            r#"{"name":"h3","version":"1","kind":"harness","harness":{"name":"h3","display_name":"x","binary":"x","dot_dirs":[".ssh"]}}"#,
+            r#"{"name":"h4","version":"1","kind":"harness","harness":{"name":"h4","display_name":"x","binary":"x","dot_dirs":[".config"]}}"#,
+            r#"{"name":"h5","version":"1","kind":"harness","harness":{"name":"h5","display_name":"x","binary":"x","dot_dirs":["/abs"]}}"#,
+            r#"{"name":"h6","version":"1","kind":"harness","harness":{"name":"h6","display_name":"x","binary":"x","dot_dirs":["../x"]}}"#,
+            r#"{"name":"h7","version":"1","kind":"harness","harness":{"name":"h7","display_name":"x","binary":"x","builtin":true}}"#,
+        ];
+        for raw in bad {
+            let manifest: PluginManifest = serde_json::from_str(raw).unwrap();
+            let mut reg = PluginRegistry::default();
+            assert!(
+                reg.install(manifest, "00".to_string(), "linux", "x86_64")
+                    .is_err(),
+                "{raw}"
+            );
+        }
+        let ok: PluginManifest = serde_json::from_str(
+            r#"{"name":"h-ok","version":"1","kind":"harness","harness":{"name":"custom-agent","display_name":"x","binary":"custom-agent","dot_dirs":[".custom-agent",".local/share/custom"]}}"#,
+        )
+        .unwrap();
+        assert!(
+            PluginRegistry::default()
+                .install(ok, "00".to_string(), "linux", "x86_64")
+                .is_ok()
+        );
     }
 
     #[test]

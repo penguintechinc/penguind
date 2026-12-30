@@ -2636,7 +2636,15 @@ policy:
             let IpcResponse::McpPlan { plan } = resp else {
                 panic!("unexpected response: {resp:?}");
             };
-            assert_eq!(plan.effective_enforced, enforced, "{config:?}");
+            // The kill switch decides the requested mode. Nothing enforces the plan
+            // yet, so `effective_enforced` is false in every case.
+            let mode = if enforced {
+                crate::plugins::McpIsolationMode::Os
+            } else {
+                crate::plugins::McpIsolationMode::Host
+            };
+            assert_eq!(plan.mode, mode, "{config:?}");
+            assert!(!plan.effective_enforced, "{config:?}");
         }
     }
 
@@ -3280,7 +3288,7 @@ policy:
             std::fs::write(
                 &manifest,
                 r#"{"name":"p","version":"1.0.0","kind":"harness",
-                    "harness":{"name":"custom","display_name":"C","binary":"/tmp/custom"}}"#,
+                    "harness":{"name":"custom","display_name":"C","binary":"custom"}}"#,
             )
             .unwrap();
             let args = [manifest.display().to_string()];
@@ -3301,7 +3309,7 @@ policy:
                 .await
                 .unwrap();
             let json = String::from_utf8(res.json).unwrap();
-            assert_eq!(json.contains("/tmp/custom"), listed, "{json}");
+            assert_eq!(json.contains("\"binary\": \"custom\""), listed, "{json}");
             assert_eq!(detail(&module, "plugin_harnesses").await.is_some(), !listed);
         }
     }
