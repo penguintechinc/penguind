@@ -57,6 +57,10 @@ penguin-module-waddleai = { path = "crates/penguin-module-waddleai" }
 # WSS+TLS+JWT local edge, Code-Mode MCP, LSP, 5-harness hooks, and Tonic gRPC
 # client targeting WaddleAI's waddleai.assistant.v1.AssistantService.
 penguin-module-aa = { path = "crates/penguin-module-aa" }
+# ai-sandbox: local gVisor sandbox policy sync, audit queue, and egress proxy
+# companion to WaddleAI's /api/v1/ai-sandbox/* control plane. Completely
+# independent of penguin-module-waddleai (no crate dependency either way).
+penguin-ai-sandbox = { path = "crates/penguin-ai-sandbox" }
 # The pure tray menu model, consumed by the penguin-tray platform shells (M7.3).
 penguin-tray-model = { path = "crates/penguin-tray-model" }
 # Desktop client (Phase 2a): IPC wrapper + keychain + OAuth glue for the Tauri shell.
