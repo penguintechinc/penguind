@@ -1134,8 +1134,13 @@ async fn build_policy_snapshot(rt: &ModuleRuntime) -> PolicySnapshot {
         {
             Ok(merged) => policy = merged,
             Err(err) => {
+                // Overlays may only tighten, so a rejected one must fail
+                // closed for running sandboxes too: serve deny-all, never the
+                // partially merged policy (it could still hold entries that
+                // this overlay was meant to remove).
                 allow_new = false;
                 deny_reason = Some(format!("overlay '{ov}' rejected: {err}"));
+                policy = EffectivePolicy::default();
                 break;
             }
         }
@@ -1822,5 +1827,27 @@ policy:
         let snap = policy_snapshot(&module).await;
         assert!(!snap.allow_new_sandboxes);
         assert!(snap.deny_reason.unwrap().contains("version"));
+    }
+
+    #[tokio::test]
+    async fn broken_overlay_denies_all_instead_of_serving_a_partial_policy() {
+        let dir = TempDir::new().unwrap();
+        let secrets = Arc::new(TestSecrets::default());
+        let good = dir.path().join("good.yaml");
+        let bad = dir.path().join("bad.yaml");
+        std::fs::write(&good, "version: 1\n").unwrap();
+        std::fs::write(&bad, "not: [valid\n").unwrap();
+        let cfg = format!(
+            "{MANAGED_CFG}local_overlays: [\"{}\", \"{}\"]\n",
+            good.display(),
+            bad.display()
+        );
+        let module = AiSandboxModule::new();
+        module.init(host_with(&dir, &secrets, &cfg)).await.unwrap();
+        let snap = policy_snapshot(&module).await;
+        assert!(!snap.allow_new_sandboxes);
+        assert!(snap.deny_reason.unwrap().contains("rejected"));
+        // A rejected overlay must not leave the earlier, looser policy live.
+        assert!(snap.policy.network.endpoints.is_empty());
     }
 }
