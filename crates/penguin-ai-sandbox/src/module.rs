@@ -24,8 +24,8 @@ use crate::fd_budget::FdBudget;
 use crate::flags::ResolvedFlags;
 use crate::fs_pool::FsPool;
 use crate::installer::{
-    RuntimeInstallStatus, file_sha256, install_agent_wrappers, install_gvisor_runtime_held,
-    runtime_target_for, uninstall_runtime,
+    RuntimeInstallStatus, RuntimeTarget, file_sha256, install_agent_wrappers, runtime_target_for,
+    uninstall_runtime, write_runtime,
 };
 use crate::ipc::PolicySnapshot;
 #[cfg(any(unix, test))]
@@ -73,19 +73,51 @@ async fn join_within(tasks: Vec<JoinHandle<()>>, deadline: Duration) {
     }
 }
 
-/// Installs the runtime and the agent wrappers, one install at a time.
+/// What `setup` installs on this machine.
+fn install_target(rt: &ModuleRuntime) -> Result<RuntimeTarget, AiSandboxError> {
+    let target = runtime_target_for(std::env::consts::OS, std::env::consts::ARCH)?;
+    // A test installs the release its pin names, and never from the network.
+    #[cfg(test)]
+    let target = match (rt.runtime.pin(), target) {
+        (Some(pin), RuntimeTarget::Linux { filename, .. }) => RuntimeTarget::Linux {
+            release: pin.release,
+            url: "http://127.0.0.1:1/unused".to_string(),
+            sha256: pin.archive_sha256.clone().leak(),
+            filename,
+        },
+        (_, other) => other,
+    };
+    #[cfg(not(test))]
+    let _ = rt;
+    Ok(target)
+}
+
+/// Installs the runtime and the agent wrappers, one install at a time. Without
+/// `force`, a runtime that verifies is left alone.
 async fn install_runtime(
     rt: &ModuleRuntime,
     force: bool,
 ) -> Result<RuntimeInstallStatus, AiSandboxError> {
     let bin_dir = runtime_bin_dir(rt);
-    let target = runtime_target_for(std::env::consts::OS, std::env::consts::ARCH)?;
+    let target = install_target(rt)?;
     let asset_dir = rt.config.runtime_asset_dir.as_deref().map(PathBuf::from);
     let held = Arc::new(Arc::clone(&rt.install_lock).lock_owned().await);
+    if !force {
+        // The same cached check that health and registrations use.
+        let (checked, known) = rt.runtime.assess(false).await;
+        if checked.installed {
+            install_agent_wrappers(&bin_dir)?;
+            return Ok(checked);
+        }
+        if !known {
+            // Nothing says the runtime is bad, so it is not replaced.
+            return Err(AiSandboxError::Unavailable(
+                checked.note.unwrap_or_default(),
+            ));
+        }
+    }
     let writing = Arc::clone(&held);
-    let status =
-        install_gvisor_runtime_held(&bin_dir, &target, asset_dir.as_deref(), force, writing)
-            .await?;
+    write_runtime(&bin_dir, &target, asset_dir.as_deref(), writing).await?;
     install_agent_wrappers(&bin_dir)?;
     drop(held);
     // What the daemon accepts is what gets reported.
@@ -93,7 +125,7 @@ async fn install_runtime(
     if !checked.installed {
         return Err(AiSandboxError::Config(format!(
             "installed runtime {} did not verify: {}",
-            status.version_ref,
+            checked.version_ref,
             checked.note.unwrap_or_default()
         )));
     }
@@ -4224,6 +4256,59 @@ policy:
         ipc(&second, audit("s-loud", 2)).await;
         let queued = second.rt().unwrap().audit_queue.lock().await.len();
         assert!(queued <= 6, "{queued}");
+    }
+
+    /// The watcher and the automatic install both want to know at start.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_start_hashes_an_installed_runtime_once() {
+        let dir = TempDir::new().unwrap();
+        let module = test_module(&dir);
+        // Old enough for an answer to be kept.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let config = format!(
+            "user_socket_path: \"{}\"\n",
+            dir.path().join("s.sock").display()
+        );
+        let host = host_with(&dir, &Arc::default(), &config);
+        module.init(host).await.unwrap();
+        let rt = module.rt().unwrap();
+        // Whichever of the two asks first, the other must use its answer.
+        assert!(rt.runtime.check().await.installed);
+        module.start().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(rt.runtime.full_checks.load(Ordering::SeqCst), 1);
+        module.stop().await.unwrap();
+    }
+
+    /// `setup` installs from a directory of assets and reports what the
+    /// module's own check then says, not what was remembered before.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn setup_installs_and_refreshes_the_check() {
+        use crate::installer::test_runtime::{RUNSC, pack};
+        let dir = TempDir::new().unwrap();
+        let assets = dir.path().join("assets");
+        std::fs::create_dir(&assets).unwrap();
+        let archive = pack(RUNSC);
+        std::fs::write(assets.join("gvisor.tar.bz2"), &archive).unwrap();
+        let mut module = AiSandboxModule::new();
+        module.test_pin = Some(crate::runtime_check::Pin {
+            release: "release-test",
+            archive_sha256: file_sha256(&assets.join("gvisor.tar.bz2")).unwrap(),
+        });
+        let config = format!(
+            "runtime_asset_dir: \"{}\"\nauto_install_runtime: false\n",
+            assets.display()
+        );
+        let host = host_with(&dir, &Arc::default(), &config);
+        module.init(host).await.unwrap();
+        let rt = module.rt().unwrap();
+        assert!(!rt.runtime.check().await.installed);
+        let setup = ["setup".to_string()];
+        let result = module.dispatch(&setup, &HashMap::new(), &[]).await;
+        assert_eq!(result.unwrap().exit_code, 0);
+        assert!(rt.runtime.last().installed);
     }
 
     #[tokio::test]

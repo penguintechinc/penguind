@@ -593,7 +593,28 @@ pub async fn install_gvisor_runtime(
     asset_dir: Option<&Path>,
     force: bool,
 ) -> Result<RuntimeInstallStatus, AiSandboxError> {
-    install_gvisor_runtime_held(bin_dir, target, asset_dir, force, Arc::new(())).await
+    let linux = match target {
+        RuntimeTarget::Linux {
+            release, sha256, ..
+        } => Some((*release, *sha256)),
+        _ => None,
+    };
+    // Skip only a runtime that verifies; anything else is replaced (upgrade or
+    // repair).
+    if let Some((release, sha256)) = linux
+        && !force
+    {
+        let status = inspect_off_thread(bin_dir, release, sha256).await?;
+        if status.installed {
+            return Ok(status);
+        }
+    }
+    write_runtime(bin_dir, target, asset_dir, Arc::new(())).await?;
+    match linux {
+        Some((release, sha256)) => inspect_off_thread(bin_dir, release, sha256).await,
+        // `write_runtime` refuses every other target.
+        None => Err(macos_refusal()),
+    }
 }
 
 /// Something kept alive while an install may still write files: the threads
@@ -613,14 +634,15 @@ impl Drop for Work {
     }
 }
 
-/// [`install_gvisor_runtime`], keeping `held` until the last write has ended.
-pub(crate) async fn install_gvisor_runtime_held(
+/// Writes the runtime for `target` into `bin_dir`, keeping `held` until the
+/// last write has ended. What is there is replaced, and nothing is verified
+/// afterwards: that is the caller's.
+pub(crate) async fn write_runtime(
     bin_dir: &Path,
     target: &RuntimeTarget,
     asset_dir: Option<&Path>,
-    force: bool,
     held: Held,
-) -> Result<RuntimeInstallStatus, AiSandboxError> {
+) -> Result<(), AiSandboxError> {
     match target {
         RuntimeTarget::WindowsUnsupported { recommendation } => {
             Err(AiSandboxError::Config((*recommendation).to_string()))
@@ -631,14 +653,6 @@ pub(crate) async fn install_gvisor_runtime_held(
             sha256,
             filename,
         } => {
-            // Skip only a runtime that verifies; anything else is replaced
-            // (upgrade or repair).
-            if !force {
-                let status = inspect_linux_runtime(bin_dir, release, sha256);
-                if status.installed {
-                    return Ok(status);
-                }
-            }
             let source = Source {
                 release,
                 url,
@@ -646,12 +660,23 @@ pub(crate) async fn install_gvisor_runtime_held(
                 filename,
                 asset_dir,
             };
-            install_linux(bin_dir, &source, held, |from, to| fs::copy(from, to)).await?;
-            Ok(inspect_linux_runtime(bin_dir, release, sha256))
+            install_linux(bin_dir, &source, held, |from, to| fs::copy(from, to)).await
         }
         // No pinned hash for sentrydarwin: refuse before touching the disk.
         RuntimeTarget::MacOs { .. } => Err(macos_refusal()),
     }
+}
+
+/// [`inspect_linux_runtime`] off the async threads: it hashes every file.
+async fn inspect_off_thread(
+    bin_dir: &Path,
+    release: &'static str,
+    sha256: &'static str,
+) -> Result<RuntimeInstallStatus, AiSandboxError> {
+    let bin_dir = bin_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || inspect_linux_runtime(&bin_dir, release, sha256))
+        .await
+        .map_err(|e| AiSandboxError::Unavailable(format!("runtime check task failed: {e}")))
 }
 
 /// What to install and where to get it.

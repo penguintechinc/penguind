@@ -198,6 +198,12 @@ impl RuntimeCheck {
         }
     }
 
+    /// The release accepted.
+    #[cfg(test)]
+    pub(crate) fn pin(&self) -> Option<&Pin> {
+        self.pin.as_ref()
+    }
+
     /// The latest answer.
     pub(crate) fn last(&self) -> RuntimeInstallStatus {
         self.last
