@@ -20,6 +20,7 @@
 pub mod broker;
 pub mod config;
 pub mod error;
+mod fd_budget;
 pub mod flags;
 mod fs_pool;
 pub mod installer;

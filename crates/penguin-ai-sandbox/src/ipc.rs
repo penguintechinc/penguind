@@ -42,8 +42,11 @@ use penguin_sdk::{BrokerRequest, BrokerResponse};
 pub const MAX_IPC_LINE_BYTES: u64 = 1_048_576;
 
 #[cfg(unix)]
+use crate::fd_budget::{FdBudget, FdUse};
+
+#[cfg(unix)]
 /// Bounds on what IPC peers can hold open.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct IpcLimits {
     /// Open connections across all peers.
     pub(crate) total: usize,
@@ -51,6 +54,8 @@ pub(crate) struct IpcLimits {
     pub(crate) per_uid: usize,
     /// Longest wait for a peer to send a whole request, or to take a reply.
     pub(crate) idle: Duration,
+    /// Descriptor budget shared with every egress proxy.
+    pub(crate) budget: Arc<FdBudget>,
 }
 
 #[cfg(unix)]
@@ -60,6 +65,7 @@ impl Default for IpcLimits {
             total: 64,
             per_uid: 16,
             idle: Duration::from_secs(60),
+            budget: FdBudget::process(),
         }
     }
 }
@@ -487,6 +493,11 @@ pub(crate) fn bind_ipc(
 
 #[cfg(unix)]
 impl IpcServer {
+    /// Takes connections from `budget`, which the proxies share.
+    pub(crate) fn limit_descriptors(&mut self, budget: Arc<FdBudget>) {
+        self.limits.budget = budget;
+    }
+
     /// Accepts until `cancel`, which also closes every open connection. A
     /// failed `accept` is retried and reported, never fatal.
     pub(crate) async fn serve(
@@ -497,7 +508,7 @@ impl IpcServer {
         accept_loop(
             &self.listener,
             &self.allowed_uids,
-            self.limits,
+            self.limits.clone(),
             handler,
             cancel,
         )
@@ -576,13 +587,18 @@ async fn accept_loop(
             tracing::debug!(uid, "ai-sandbox IPC connection limit reached");
             continue;
         };
+        let Some(fd) = limits.budget.take(uid, FdUse::Ipc) else {
+            tracing::debug!(uid, "ai-sandbox descriptor budget reached");
+            continue;
+        };
         let handler = Arc::clone(&handler);
         let cancel = cancel.clone();
+        let idle = limits.idle;
         let pid = stream.peer_cred().ok().and_then(|cred| cred.pid());
         connections.spawn(async move {
-            let _permits = (own, all);
+            let _permits = (own, all, fd);
             let peer = Peer { uid, pid };
-            if let Err(err) = handle_connection(stream, peer, handler, cancel, limits.idle).await {
+            if let Err(err) = handle_connection(stream, peer, handler, cancel, idle).await {
                 tracing::debug!(uid, error = %err, "ai-sandbox IPC connection ended");
             }
         });
@@ -1076,6 +1092,23 @@ mod tests {
             assert!(freed, "{total}/{per_uid}");
             cancel.cancel();
         }
+    }
+
+    #[tokio::test]
+    async fn a_connection_takes_from_the_descriptor_budget() {
+        let dir = TempDir::new().unwrap();
+        let sock = dir.path().join("s");
+        let listener = Arc::new(UnixListener::bind(&sock).unwrap());
+        let limits = IpcLimits {
+            budget: FdBudget::new(10, 1, 0),
+            ..IpcLimits::default()
+        };
+        let cancel = serve_with(Arc::new(Shared(listener)), limits, Arc::new(DummyHandler));
+        let mut first = UnixStream::connect(&sock).await.unwrap();
+        assert!(answered(&mut first).await);
+        let mut second = UnixStream::connect(&sock).await.unwrap();
+        assert!(!answered(&mut second).await);
+        cancel.cancel();
     }
 
     /// Answers after `delay`, recording whether it finished or was dropped.

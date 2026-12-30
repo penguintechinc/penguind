@@ -21,6 +21,10 @@ ExecStart=/usr/bin/penguind --config-dir /etc/penguin --state-dir /var/lib/pengu
 Restart=on-failure
 RestartSec=5
 
+# Every sandbox egress connection is a descriptor or two. The daemon raises its
+# soft limit to this and keeps a quarter back from connections.
+LimitNOFILE=65536
+
 # Runtime + state directories (systemd creates and owns them).
 RuntimeDirectory=penguin
 RuntimeDirectoryMode=0750

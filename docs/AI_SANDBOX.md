@@ -97,6 +97,14 @@ names a process the daemon can see.
 - The reply carries the egress proxy's address and a token. The proxy demands
   the token, and on Linux admits only the registering user or root.
 
+Connections of every proxy and of the IPC socket come from one budget of file
+descriptors, sized from the process limit at start (the soft limit is raised to
+the hard one first; the shipped unit sets `LimitNOFILE=65536`). A quarter of the
+limit is kept back and one UID gets at most half of the rest. Proxy connections
+and their upstreams leave the last 16 of each share to the IPC socket. A
+connection over budget is closed, or answered `503` when its upstream cannot be
+opened.
+
 `CheckFsAccess` decides for the caller's own home, taken from the peer UID. Use
 the `resolved_path` it returns; do not open the path you sent.
 

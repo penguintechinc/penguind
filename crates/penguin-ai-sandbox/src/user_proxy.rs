@@ -22,6 +22,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::AiSandboxError;
+use crate::fd_budget::{FdBudget, FdUse};
 use crate::policy::{EffectivePolicy, check_egress, host_matches, new_uuid_v4, now_utc_z};
 use crate::store::{AuditEvent, bound_audit_strings};
 
@@ -52,7 +53,7 @@ const PROXY_TOKEN_BYTES: usize = 32;
 const RELAY_BUFFER_BYTES: usize = 8192;
 
 /// Resource limits of one proxy.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct ProxyLimits {
     pub header_timeout: Duration,
     pub preauth_slots: usize,
@@ -61,6 +62,10 @@ pub(crate) struct ProxyLimits {
     pub recheck_interval: Duration,
     /// Port on which the ClientHello SNI is checked.
     pub sni_port: u16,
+    /// Descriptor budget shared with every other proxy and the IPC server.
+    pub budget: Arc<FdBudget>,
+    /// The user whose share the connections of this proxy come from.
+    pub account: u32,
 }
 
 impl Default for ProxyLimits {
@@ -72,6 +77,8 @@ impl Default for ProxyLimits {
             idle_timeout: IDLE_TIMEOUT,
             recheck_interval: RECHECK_INTERVAL,
             sni_port: 443,
+            budget: FdBudget::process(),
+            account: 0,
         }
     }
 }
@@ -217,7 +224,11 @@ pub async fn start_egress_proxy(
     owner_uid: u32,
 ) -> Result<SandboxEgressProxy, AiSandboxError> {
     let (dropped, failures) = (Arc::default(), Arc::default());
-    start_egress_proxy_counting(sandbox_id, policy, audit_tx, owner_uid, dropped, failures).await
+    let budget = FdBudget::process();
+    start_egress_proxy_counting(
+        sandbox_id, policy, audit_tx, owner_uid, dropped, failures, budget,
+    )
+    .await
 }
 
 /// [`start_egress_proxy`] with caller-owned dropped-event and failed-login
@@ -229,8 +240,13 @@ pub(crate) async fn start_egress_proxy_counting(
     owner_uid: u32,
     audit_dropped: Arc<AtomicU64>,
     auth_failures: Arc<AuthFailures>,
+    budget: Arc<FdBudget>,
 ) -> Result<SandboxEgressProxy, AiSandboxError> {
-    let limits = ProxyLimits::default();
+    let limits = ProxyLimits {
+        budget,
+        account: owner_uid,
+        ..ProxyLimits::default()
+    };
     start_egress_proxy_with(
         sandbox_id,
         policy,
@@ -258,6 +274,7 @@ async fn start_egress_proxy_with(
     let loop_cancel = cancel.clone();
     let auth_token = generate_proxy_token();
     let preauth = Arc::new(Semaphore::new(limits.preauth_slots));
+    let tunnel_slots = Arc::new(Semaphore::new(limits.tunnel_slots));
     let shared = Arc::new(TunnelContext {
         sandbox_id,
         policy,
@@ -267,7 +284,7 @@ async fn start_egress_proxy_with(
         limits,
         listen_port: listen_addr.port(),
         auth_failures,
-        tunnel_slots: Arc::new(Semaphore::new(limits.tunnel_slots)),
+        tunnel_slots,
     });
 
     tokio::spawn(async move {
@@ -289,9 +306,14 @@ async fn start_egress_proxy_with(
                         let Ok(permit) = Arc::clone(&preauth).try_acquire_owned() else {
                             continue;
                         };
+                        let limits = &shared.limits;
+                        let Some(fd) = limits.budget.take(limits.account, FdUse::Proxy) else {
+                            continue;
+                        };
                         let ctx = Arc::clone(&shared);
                         let conn_cancel = loop_cancel.child_token();
                         tokio::spawn(async move {
+                            let _fd = fd;
                             tokio::select! {
                                 _ = conn_cancel.cancelled() => {}
                                 _ = handle_connect_client(stream, permit, &ctx) => {}
@@ -499,6 +521,12 @@ async fn handle_connect_client(
         reply_error(ctx, &mut client, 502, "no_resolved_addresses", None).await;
         return Ok(());
     }
+
+    // The upstream socket is a second descriptor of the owner's share.
+    let Some(_fd) = ctx.limits.budget.take(ctx.limits.account, FdUse::Proxy) else {
+        reply_error(ctx, &mut client, 503, "proxy_busy", None).await;
+        return Ok(());
+    };
 
     // Every candidate is checked against policy with its own IP; the first
     // allowed address that accepts the connection wins.
@@ -1594,6 +1622,45 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let mut second = TcpStream::connect(h.proxy.listen_addr).await.unwrap();
         assert!(closed(&mut second).await);
+    }
+
+    #[tokio::test]
+    async fn every_proxy_of_a_user_shares_one_descriptor_budget() {
+        let limits = ProxyLimits {
+            budget: FdBudget::new(10, 2, 0),
+            account: me(),
+            ..ProxyLimits::default()
+        };
+        let one = harness(EffectivePolicy::default(), limits.clone()).await;
+        let two = harness(EffectivePolicy::default(), limits.clone()).await;
+        let held = TcpStream::connect(one.proxy.listen_addr).await.unwrap();
+        let _other = TcpStream::connect(two.proxy.listen_addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for proxy in [&one.proxy, &two.proxy] {
+            let mut excess = TcpStream::connect(proxy.listen_addr).await.unwrap();
+            assert!(closed(&mut excess).await);
+        }
+        // A closed connection gives its descriptor back.
+        drop(held);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut next = TcpStream::connect(one.proxy.listen_addr).await.unwrap();
+        assert!(!closed(&mut next).await);
+    }
+
+    #[tokio::test]
+    async fn an_upstream_is_a_descriptor_of_the_budget_too() {
+        let (up, _rx) = sink_upstream().await;
+        for (per_uid, status) in [(1, " 503 "), (2, " 200 ")] {
+            let limits = ProxyLimits {
+                budget: FdBudget::new(10, per_uid, 0),
+                account: me(),
+                ..ProxyLimits::default()
+            };
+            let h = harness(allow("127.0.0.1", up.port(), true), limits).await;
+            let auth = bearer(&h.proxy);
+            let (_c, reply) = connect_with(h.proxy.listen_addr, &up.to_string(), &auth).await;
+            assert!(reply.contains(status), "{per_uid}: {reply}");
+        }
     }
 
     #[tokio::test]

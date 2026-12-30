@@ -19,6 +19,8 @@ use penguin_sdk::{
 use crate::broker::CoreSystemBroker;
 use crate::config::{CONFIG_SCHEMA, ModuleConfig, SandboxMode};
 use crate::error::AiSandboxError;
+#[cfg(any(unix, test))]
+use crate::fd_budget::FdBudget;
 use crate::flags::ResolvedFlags;
 use crate::fs_pool::FsPool;
 use crate::installer::{
@@ -141,6 +143,9 @@ pub fn factory() -> Box<dyn Module> {
 }
 
 struct ModuleRuntime {
+    /// Descriptors the proxies and the IPC server may hold.
+    #[cfg(any(unix, test))]
+    budget: Arc<FdBudget>,
     /// Lets a test register this process as another user's.
     #[cfg(test)]
     any_pid_owner: std::sync::atomic::AtomicBool,
@@ -192,6 +197,9 @@ pub struct AiSandboxModule {
     /// Replaces the compiled-in runtime pin.
     #[cfg(test)]
     test_pin: Option<crate::runtime_check::Pin>,
+    /// Replaces the process's descriptor budget.
+    #[cfg(test)]
+    test_budget: Option<Arc<FdBudget>>,
 }
 
 impl Default for AiSandboxModule {
@@ -210,6 +218,8 @@ impl AiSandboxModule {
             tasks: Mutex::new(Vec::new()),
             #[cfg(test)]
             test_pin: None,
+            #[cfg(test)]
+            test_budget: None,
         }
     }
 
@@ -327,7 +337,15 @@ impl Module for AiSandboxModule {
         let pin = self.test_pin.clone().or(pin);
         let runtime = RuntimeCheck::new(bin_dir_of(&config, &data_dir), pin);
 
+        // Raises the descriptor limit now, before anything is served.
+        #[cfg(any(unix, test))]
+        let budget = FdBudget::process();
+        #[cfg(test)]
+        let budget = self.test_budget.clone().unwrap_or(budget);
+
         let rt = Arc::new(ModuleRuntime {
+            #[cfg(any(unix, test))]
+            budget,
             #[cfg(test)]
             any_pid_owner: Default::default(),
             runtime,
@@ -414,7 +432,8 @@ impl Module for AiSandboxModule {
         {
             set_ipc_error(&rt, None);
             match bind_ipc_socket(&rt.config) {
-                Ok(server) => {
+                Ok(mut server) => {
+                    server.limit_descriptors(Arc::clone(&rt.budget));
                     let ipc_rt = Arc::clone(&rt);
                     let ipc_cancel = cancel.clone();
                     let task = tokio::spawn(async move {
@@ -1384,6 +1403,7 @@ impl IpcHandler for RuntimeIpcHandler {
                     peer_uid,
                     Arc::clone(&self.rt.audit_dropped),
                     Arc::clone(&self.rt.auth_failures),
+                    Arc::clone(&self.rt.budget),
                 )
                 .await
                 {
@@ -4070,6 +4090,23 @@ policy:
             .await;
             assert!(matches!(resp, IpcResponse::Error { .. }), "pid {pid:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_module_hands_its_budget_to_proxies() {
+        use tokio::io::AsyncReadExt;
+        let dir = TempDir::new().unwrap();
+        let mut module = test_module(&dir);
+        module.test_budget = Some(FdBudget::new(4, 0, 0));
+        let config = "audit_queue_capacity: 8\n";
+        let host = host_with(&dir, &Arc::default(), config);
+        module.init(host).await.unwrap();
+        let (address, _) = proxy_of(ipc(&module, register("s-1", "claude")).await);
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut byte)).await;
+        assert!(matches!(read, Ok(Ok(0) | Err(_))), "{read:?}");
     }
 
     #[tokio::test]
