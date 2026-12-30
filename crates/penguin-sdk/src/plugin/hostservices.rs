@@ -1,8 +1,6 @@
-//! [`HostServices`] implementations available to a served [`Module`]:
-//! [`RemoteHostServices`], backed by RPCs to the host's `HostService` over
-//! the broker's id=1 leg, and [`NoopHostServices`], the graceful-degradation
-//! fallback used when that leg cannot be reached (see `serve.rs`'s doc
-//! comment on why that must never be fatal).
+//! [`HostServices`] for a served [`Module`]: [`RemoteHostServices`], backed by
+//! RPCs to the host's `HostService` over the broker's id=1 leg. There is no
+//! fallback: a plugin that cannot reach the leg fails to start.
 //!
 //! [`Module`]: crate::Module
 //!
@@ -57,8 +55,7 @@ fn secret_error_from_message(message: &str) -> SecretError {
 /// Registers a metrics collector into the process-wide default prometheus
 /// registry. There is no `HostService` RPC for metrics — the Go SDK's own
 /// `HostServicesProxy.Metrics()` returns `prometheus.DefaultRegisterer`
-/// rather than proxying to the host — so [`RemoteHostServices`] and
-/// [`NoopHostServices`] share this one implementation.
+/// rather than proxying to the host.
 struct LocalMetrics;
 
 impl Metrics for LocalMetrics {
@@ -351,124 +348,6 @@ impl EventSink for RemoteEventSink {
                 tracing::debug!(error = %status, "HostService.PublishEvent failed");
             }
         });
-    }
-}
-
-/// The graceful-degradation [`HostServices`] used when the broker's id=1
-/// leg cannot be reached — an unreachable host, a host that never serves
-/// `HostService` at all, or (as happens against the frozen Go daemon) a
-/// host that serves it in plaintext and rejects our TLS ClientHello. See
-/// `serve.rs`'s doc comment for the full decision.
-pub struct NoopHostServices {
-    logger: Arc<NoopLogger>,
-    secrets: Arc<NoopSecretStore>,
-    license: Arc<NoopLicenseChecker>,
-    metrics: Arc<LocalMetrics>,
-    events: Arc<NoopEventSink>,
-}
-
-impl NoopHostServices {
-    /// Builds the no-op fallback.
-    pub fn new() -> NoopHostServices {
-        NoopHostServices {
-            logger: Arc::new(NoopLogger),
-            secrets: Arc::new(NoopSecretStore),
-            license: Arc::new(NoopLicenseChecker),
-            metrics: Arc::new(LocalMetrics),
-            events: Arc::new(NoopEventSink),
-        }
-    }
-}
-
-impl Default for NoopHostServices {
-    fn default() -> NoopHostServices {
-        NoopHostServices::new()
-    }
-}
-
-impl HostServices for NoopHostServices {
-    fn logger(&self) -> Arc<dyn Logger> {
-        self.logger.clone()
-    }
-    fn secrets(&self) -> Arc<dyn crate::host::SecretStore> {
-        self.secrets.clone()
-    }
-    fn license(&self) -> Arc<dyn LicenseChecker> {
-        self.license.clone()
-    }
-    fn metrics(&self) -> Arc<dyn Metrics> {
-        self.metrics.clone()
-    }
-    fn config(&self) -> Vec<u8> {
-        Vec::new()
-    }
-    fn data_dir(&self) -> PathBuf {
-        std::env::temp_dir()
-    }
-    fn events(&self) -> Arc<dyn EventSink> {
-        self.events.clone()
-    }
-}
-
-/// Routes to local `tracing` output so diagnostics are not silently
-/// dropped even without a reachable host.
-struct NoopLogger;
-
-impl Logger for NoopLogger {
-    fn log(&self, level: LogLevel, message: &str, fields: &[(&str, &str)]) {
-        tracing::event!(
-            target: "penguin_sdk::plugin::noop_host",
-            tracing::Level::INFO,
-            level = level.as_str(),
-            fields = ?fields,
-            "{message}"
-        );
-    }
-}
-
-struct NoopSecretStore;
-
-#[async_trait]
-impl crate::host::SecretStore for NoopSecretStore {
-    async fn get(&self, _key: &str) -> Result<Vec<u8>, SecretError> {
-        Err(SecretError::Other(
-            "host services unavailable: broker leg was not reachable".to_string(),
-        ))
-    }
-    async fn set(&self, _key: &str, _value: &[u8]) -> Result<(), SecretError> {
-        Err(SecretError::Other(
-            "host services unavailable: broker leg was not reachable".to_string(),
-        ))
-    }
-    async fn delete(&self, _key: &str) -> Result<(), SecretError> {
-        Err(SecretError::Other(
-            "host services unavailable: broker leg was not reachable".to_string(),
-        ))
-    }
-}
-
-struct NoopLicenseChecker;
-
-impl LicenseChecker for NoopLicenseChecker {
-    fn feature_enabled(&self, _key: &str) -> bool {
-        false
-    }
-    fn tier(&self) -> String {
-        String::new()
-    }
-}
-
-struct NoopEventSink;
-
-impl EventSink for NoopEventSink {
-    fn publish(&self, event: Event) {
-        tracing::event!(
-            target: "penguin_sdk::plugin::noop_host",
-            tracing::Level::DEBUG,
-            module = %event.module,
-            event_type = event.event_type.as_str(),
-            "dropped event (no host services): {}", event.message
-        );
     }
 }
 

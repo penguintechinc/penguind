@@ -22,19 +22,18 @@
 //!    the host's side). The single health check `PluginProcess::launch`
 //!    performs would otherwise race step 6 below and could fail spuriously.
 //! 6. Concurrently: dial the host's `HostService` over the broker's id=1
-//!    leg and call [`Module::init`] with it — or, if that leg cannot be
-//!    reached within a bounded timeout (as happens against the frozen Go
-//!    daemon, which serves it in plaintext), degrade to
-//!    [`crate::plugin::hostservices::NoopHostServices`] and call `init` with
-//!    that instead. Either way, once this step finishes the readiness gate
-//!    opens and `ModuleServiceImpl`'s `start`/`stop`/`status`/`health`/
-//!    `dispatch` handlers — which were blocked waiting for it — proceed.
-//!    This is the ordering guarantee: `Module::init` always completes before
-//!    the module is usable, without delaying the health check that proves
-//!    the plugin started at all.
+//!    leg and call [`Module::init`] with it. If that leg cannot be reached
+//!    within a bounded timeout, `init` is not called and `start` fails. Either
+//!    way, once this step finishes the readiness gate opens and
+//!    `ModuleServiceImpl`'s `start`/`stop`/`status`/`health`/`dispatch`
+//!    handlers — which were blocked waiting for it — proceed. This is the
+//!    ordering guarantee: `Module::init` always completes before the module is
+//!    usable, without delaying the health check that proves the plugin started
+//!    at all.
 //! 7. Wait for `GRPCController.Shutdown` (or the server future ending on its
 //!    own) and exit.
 
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -54,17 +53,15 @@ use crate::module::Module;
 use crate::plugin::broker::{self, BrokerService, BrokerState, HOST_SERVICE_BROKER_ID};
 use crate::plugin::error::PluginError;
 use crate::plugin::handshake;
-use crate::plugin::hostservices::{NoopHostServices, RemoteHostServices};
+use crate::plugin::hostservices::RemoteHostServices;
 use crate::plugin::mtls::{self, PluginIdentity};
 use crate::plugin::services::{ControllerImpl, ModuleServiceImpl, StdioImpl};
 use crate::plugin::tls_incoming::TlsIncoming;
 
 /// Overall budget for "dial broker id 1, complete TLS, prefetch cached
-/// `HostServices` state" before giving up and degrading to
-/// [`NoopHostServices`]. Generous enough for a real host under load, short
-/// enough that a plugin loaded by a host that never serves this leg (or
-/// serves it in plaintext, like the frozen Go daemon) still becomes usable
-/// quickly.
+/// `HostServices` state" before failing. Generous enough for a real host under
+/// load, short enough that a plugin loaded by a host that never serves this leg
+/// reports it quickly.
 const HOST_SERVICES_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// The go-plugin server (plugin-process) entry point: builds a private
@@ -173,11 +170,11 @@ async fn serve_async(module: Arc<dyn Module>) {
     let _ = server_handle.await;
 }
 
-/// Dials the host's `HostService` (or degrades to a no-op), calls
-/// [`Module::init`], and opens the readiness gate every `ModuleServiceImpl`
-/// handler but `info`/`commands`/`config_schema` is waiting on. When the host
-/// is reachable but its config cannot be fetched, `init` is not called and
-/// `host_error` makes `start` fail.
+/// Dials the host's `HostService`, calls [`Module::init`], and opens the
+/// readiness gate every `ModuleServiceImpl` handler but
+/// `info`/`commands`/`config_schema` is waiting on. When the host cannot be
+/// reached, or does not deliver the config and data directory, `init` is not
+/// called and `host_error` makes `start` fail.
 async fn run_init_sequence(
     module: Arc<dyn Module>,
     broker_state: Arc<BrokerState>,
@@ -186,7 +183,7 @@ async fn run_init_sequence(
     ready_tx: watch::Sender<bool>,
     host_error: Arc<OnceLock<String>>,
 ) {
-    match build_host_services_or_noop(broker_state, &identity, host_cert).await {
+    match build_host_services(broker_state, &identity, host_cert).await {
         Ok(host_services) => {
             if let Err(e) = module.init(host_services).await {
                 // A module whose init fails must still become "usable" — it is
@@ -205,33 +202,28 @@ async fn run_init_sequence(
     let _ = ready_tx.send(true);
 }
 
-/// Attempts the broker id=1 dial and TLS connect within
-/// [`HOST_SERVICES_TIMEOUT`]; if the host cannot be reached, logs why and
-/// returns [`NoopHostServices`] instead. This is the graceful-degradation
-/// path that makes loading under the frozen Go daemon possible: that host
-/// serves this leg in plaintext, so our TLS ClientHello is rejected — never a
-/// crash, and never a hang past the timeout. A host that accepts the
-/// connection but cannot deliver the config is an error instead.
-async fn build_host_services_or_noop(
+/// Attempts the broker id=1 dial and TLS connect and prefetches over it,
+/// within [`HOST_SERVICES_TIMEOUT`]. A host that cannot be reached is an
+/// error: running on empty config and a temporary data directory would replace
+/// the operator's settings, and the module's recorded state, with defaults.
+async fn build_host_services(
     broker_state: Arc<BrokerState>,
     identity: &PluginIdentity,
     host_cert: CertificateDer<'static>,
 ) -> Result<Arc<dyn HostServices>, PluginError> {
     let deadline = Instant::now() + HOST_SERVICES_TIMEOUT;
     let attempt = connect_host(broker_state, identity, host_cert);
-    match tokio::time::timeout_at(deadline, attempt).await {
-        Ok(Ok(channel)) => remote_host_services(channel, deadline).await,
-        Ok(Err(e)) => {
-            tracing::warn!(error = %e, "HostService broker leg unavailable; degrading to no-op HostServices");
-            Ok(Arc::new(NoopHostServices::new()))
-        }
-        Err(_) => {
-            tracing::warn!(
-                "HostService broker leg dial timed out; degrading to no-op HostServices"
-            );
-            Ok(Arc::new(NoopHostServices::new()))
-        }
-    }
+    host_services_over(attempt, deadline).await
+}
+
+async fn host_services_over(
+    attempt: impl Future<Output = Result<Channel, PluginError>>,
+    deadline: Instant,
+) -> Result<Arc<dyn HostServices>, PluginError> {
+    let channel = tokio::time::timeout_at(deadline, attempt)
+        .await
+        .map_err(|_| PluginError::HostConnect("timed out".to_string()))??;
+    remote_host_services(channel, deadline).await
 }
 
 async fn connect_host(
@@ -345,6 +337,18 @@ fn set_private_permissions(dir: &std::path::Path) -> Result<(), PluginError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_unreachable_host_service_is_an_error_not_a_no_op_host() {
+        let refused = async { Err(PluginError::HostConnect("refused".to_string())) };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let res = host_services_over(refused, deadline).await;
+        assert!(matches!(res, Err(PluginError::HostConnect(_))));
+
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let res = host_services_over(std::future::pending(), deadline).await;
+        assert!(matches!(res, Err(PluginError::HostConnect(_))));
+    }
 
     #[tokio::test]
     async fn a_failed_config_fetch_is_an_error_not_an_empty_config() {
