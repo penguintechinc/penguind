@@ -65,6 +65,9 @@ pub struct ModuleConfig {
     /// Inline sandbox policy pushed by `penguind`'s `hub-api` via
     /// `HostServices::config()`.
     pub policy: Option<LocalPolicyInput>,
+    /// Version tag of the managed policy above (64 hex characters), shown in
+    /// `status` as the applied policy version.
+    pub policy_etag: Option<String>,
 }
 
 impl Default for ModuleConfig {
@@ -85,6 +88,7 @@ impl Default for ModuleConfig {
             mcp_isolation_mode: McpIsolationMode::Host,
             hot_reload_interval_s: 5,
             policy: None,
+            policy_etag: None,
         }
     }
 }
@@ -188,6 +192,9 @@ pub const CONFIG_SCHEMA: &[u8] = br#"{
     },
     "policy": {
       "type": ["object", "null"]
+    },
+    "policy_etag": {
+      "type": ["string", "null"]
     }
   }
 }"#;

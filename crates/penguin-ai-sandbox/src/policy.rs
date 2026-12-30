@@ -35,6 +35,12 @@ pub struct EffectivePolicy {
     pub credentials: Vec<String>,
     /// Allowed MCP server names.
     pub mcp_servers: Vec<String>,
+    /// Allowed plugin names. Empty means no plugin is allowed under this policy.
+    #[serde(default)]
+    pub plugins: Vec<String>,
+    /// Allowed harness names. Empty means no harness is allowed under this policy.
+    #[serde(default)]
+    pub harnesses: Vec<String>,
     /// Compute resource ceilings.
     pub resources: ResourceLimits,
     /// Mandatory gVisor hardening controls.
@@ -50,6 +56,8 @@ impl Default for EffectivePolicy {
             env: EnvPolicy::default(),
             credentials: Vec::new(),
             mcp_servers: Vec::new(),
+            plugins: Vec::new(),
+            harnesses: Vec::new(),
             resources: ResourceLimits::default(),
             gvisor: GvisorControls::default(),
         }
@@ -66,6 +74,7 @@ pub struct NetworkPolicy {
 
 /// One outbound network endpoint rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EndpointRule {
     /// Exact hostname or wildcard `*.domain`.
     pub host: String,
@@ -109,6 +118,7 @@ impl Default for FilesystemPolicy {
 
 /// Environment variable pass-through policy.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EnvPolicy {
     /// Variable names forwarded into the sandbox.
     #[serde(default)]
@@ -183,6 +193,10 @@ pub struct LocalPolicyInput {
     pub credentials: Option<Vec<String>>,
     /// Optional MCP server names.
     pub mcp_servers: Option<Vec<String>>,
+    /// Optional plugin names (managed: intersect only).
+    pub plugins: Option<Vec<String>>,
+    /// Optional harness names (managed: intersect only).
+    pub harnesses: Option<Vec<String>>,
     /// Optional resource limits.
     pub resources: Option<LocalResourceInput>,
 }
@@ -335,6 +349,12 @@ pub fn apply_managed_overlay(
         out.credentials = intersect_strings(&out.credentials, creds);
     }
 
+    if let Some(plugins) = &overlay.plugins {
+        out.plugins = intersect_strings(&out.plugins, plugins);
+    }
+    if let Some(harnesses) = &overlay.harnesses {
+        out.harnesses = intersect_strings(&out.harnesses, harnesses);
+    }
     if let Some(mcps) = &overlay.mcp_servers {
         let allowed: BTreeSet<&str> = out.mcp_servers.iter().map(String::as_str).collect();
         for m in mcps {
@@ -410,6 +430,12 @@ pub fn compile_policy_input(input: LocalPolicyInput) -> Result<EffectivePolicy, 
     }
     if let Some(mcps) = input.mcp_servers {
         out.mcp_servers = mcps;
+    }
+    if let Some(plugins) = input.plugins {
+        out.plugins = plugins;
+    }
+    if let Some(harnesses) = input.harnesses {
+        out.harnesses = harnesses;
     }
     if let Some(res) = input.resources {
         if let Some(c) = res.cpus {
@@ -1125,5 +1151,36 @@ mod tests {
             format_utc_z(UNIX_EPOCH + std::time::Duration::from_secs(secs as u64)),
             ts
         );
+    }
+
+    #[test]
+    fn plugins_and_harnesses_compile_and_default_to_none() {
+        let p = compile_unmanaged_policy("plugins: [github-mcp]\nharnesses: [claude]\n").unwrap();
+        assert_eq!(p.plugins, vec!["github-mcp".to_string()]);
+        assert_eq!(p.harnesses, vec!["claude".to_string()]);
+        let empty = compile_unmanaged_policy("version: 1\n").unwrap();
+        assert!(empty.plugins.is_empty());
+        assert!(empty.harnesses.is_empty());
+    }
+
+    #[test]
+    fn overlay_can_only_intersect_plugins_and_harnesses() {
+        let base = compile_unmanaged_policy("plugins: [a, b]\nharnesses: [x]\n").unwrap();
+        let narrowed = apply_managed_overlay(&base, "plugins: [b, c]\n").unwrap();
+        assert_eq!(narrowed.plugins, vec!["b".to_string()]);
+        assert_eq!(narrowed.harnesses, vec!["x".to_string()]);
+        let cleared = apply_managed_overlay(&base, "harnesses: [y]\n").unwrap();
+        assert!(cleared.harnesses.is_empty());
+    }
+
+    #[test]
+    fn endpoint_and_env_entries_reject_unknown_keys() {
+        assert!(
+            compile_unmanaged_policy(
+                "network:\n  endpoints:\n    - host: a.example\n      port: 443\n      bogus: 1\n"
+            )
+            .is_err()
+        );
+        assert!(compile_unmanaged_policy("env:\n  pass_through: [A]\n  bogus: 1\n").is_err());
     }
 }

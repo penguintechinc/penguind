@@ -271,7 +271,7 @@ impl Module for AiSandboxModule {
             inv.running_count().to_string(),
         );
         detail.insert("audit_queue_depth".to_string(), q.len().to_string());
-        if let Some(etag) = &st.policy_etag {
+        if let Some(etag) = rt.config.policy_etag.as_ref().or(st.policy_etag.as_ref()) {
             detail.insert("applied_policy_etag".to_string(), etag.clone());
         }
 
@@ -617,6 +617,13 @@ impl Module for AiSandboxModule {
                             .map_err(|e| ModuleError::new(e.to_string()))?;
                         let manifest: PluginManifest = serde_json::from_str(&raw)
                             .map_err(|e| ModuleError::new(e.to_string()))?;
+                        let snap = build_policy_snapshot(rt).await;
+                        if !managed_allows(&snap, &snap.policy.plugins, &manifest.name) {
+                            return Err(ModuleError::new(format!(
+                                "plugin '{}' is not allowed by the managed policy",
+                                manifest.name
+                            )));
+                        }
                         if let Some(allowlist) = &rt.config.allowed_plugins
                             && !allowlist.iter().any(|a| a == &manifest.name)
                         {
@@ -656,6 +663,14 @@ impl Module for AiSandboxModule {
                             return Err(ModuleError::new(format!(
                                 "plugin '{name}' is not in hub-api allowed_plugins"
                             )));
+                        }
+                        if enable {
+                            let snap = build_policy_snapshot(rt).await;
+                            if !managed_allows(&snap, &snap.policy.plugins, name) {
+                                return Err(ModuleError::new(format!(
+                                    "plugin '{name}' is not allowed by the managed policy"
+                                )));
+                            }
                         }
                         let mut reg = rt.plugins.lock().await;
                         let ok = reg.set_enabled(name, enable);
@@ -707,10 +722,12 @@ impl Module for AiSandboxModule {
                         } else {
                             crate::plugins::HarnessRegistry::with_builtins()
                         };
+                        let snap = build_policy_snapshot(rt).await;
                         let harnesses: Vec<_> = base
                             .list()
                             .into_iter()
                             .filter(|h| !rt.config.disabled_harnesses.contains(&h.name))
+                            .filter(|h| managed_allows(&snap, &snap.policy.harnesses, &h.name))
                             .collect();
                         let json = serde_json::to_vec_pretty(&harnesses)
                             .map_err(|e| ModuleError::new(e.to_string()))?;
@@ -943,6 +960,12 @@ impl IpcHandler for RuntimeIpcHandler {
             }
         }
     }
+}
+
+/// Returns whether `name` passes a managed allow-list. Unmanaged machines are
+/// not restricted by the policy lists; managed machines allow only listed names.
+fn managed_allows(snap: &PolicySnapshot, allowed: &[String], name: &str) -> bool {
+    !snap.managed || allowed.iter().any(|a| a == name)
 }
 
 async fn build_policy_snapshot(rt: &ModuleRuntime) -> PolicySnapshot {
@@ -1562,5 +1585,67 @@ policy:
         assert!(matches!(audit_resp, IpcResponse::Ok));
 
         module.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn configured_policy_etag_is_reported_as_applied_policy_version() {
+        let dir = TempDir::new().unwrap();
+        let host = Arc::new(TestHost {
+            dir: dir.path().to_path_buf(),
+            secrets: Arc::new(TestSecrets::default()),
+            metrics: Arc::new(TestMetrics {
+                registry: prometheus::Registry::new(),
+            }),
+            config: format!("policy_etag: {}\n", "ab".repeat(32)).into_bytes(),
+        });
+        let module = AiSandboxModule::new();
+        module.init(host).await.unwrap();
+        let status = module.status().await.unwrap();
+        assert_eq!(
+            status.detail.get("applied_policy_etag").map(String::as_str),
+            Some("ab".repeat(32).as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_policy_allowlists_harnesses_and_plugins() {
+        let dir = TempDir::new().unwrap();
+        let host = Arc::new(TestHost {
+            dir: dir.path().to_path_buf(),
+            secrets: Arc::new(TestSecrets::default()),
+            metrics: Arc::new(TestMetrics {
+                registry: prometheus::Registry::new(),
+            }),
+            config: b"plugins_enabled: true\npolicy:\n  version: 1\n  harnesses: [claude]\n"
+                .to_vec(),
+        });
+        let module = AiSandboxModule::new();
+        module.init(host).await.unwrap();
+
+        let res = module
+            .dispatch(
+                &["harness".to_string(), "list".to_string()],
+                &HashMap::new(),
+                &[],
+            )
+            .await
+            .unwrap();
+        let names: Vec<String> = serde_json::from_slice::<Vec<serde_json::Value>>(&res.json)
+            .unwrap()
+            .iter()
+            .map(|h| h["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(names, vec!["claude".to_string()]);
+
+        // The managed policy lists no plugins, so enabling one must be refused.
+        let err = module
+            .dispatch(
+                &["plugin".to_string(), "enable".to_string()],
+                &HashMap::new(),
+                &["github-mcp".to_string()],
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("managed policy"), "{err}");
     }
 }
