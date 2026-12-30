@@ -318,8 +318,15 @@ pub fn apply_managed_overlay(
     }
 
     if let Some(fs) = &overlay.filesystem {
+        // Read-only protection is monotonic: an overlay may add read-only
+        // paths (downgrading access) but can never drop a managed entry,
+        // which may be the only thing protecting a read_write subtree.
         if let Some(ro) = &fs.read_only {
-            out.filesystem.read_only = intersect_strings(&out.filesystem.read_only, ro);
+            let mut set: BTreeSet<String> = out.filesystem.read_only.iter().cloned().collect();
+            for p in ro {
+                set.insert(p.clone());
+            }
+            out.filesystem.read_only = set.into_iter().collect();
         }
         if let Some(rw) = &fs.read_write {
             out.filesystem.read_write = intersect_strings(&out.filesystem.read_write, rw);
@@ -1182,5 +1189,31 @@ mod tests {
             .is_err()
         );
         assert!(compile_unmanaged_policy("env:\n  pass_through: [A]\n  bogus: 1\n").is_err());
+    }
+
+    #[test]
+    fn overlay_cannot_remove_managed_read_only_protection() {
+        let managed = compile_unmanaged_policy(
+            "filesystem:\n  read_write: [/work]\n  read_only: [/work/prod-config]\n",
+        )
+        .unwrap();
+        let out = apply_managed_overlay(&managed, "filesystem:\n  read_only: []\n").unwrap();
+        assert!(
+            out.filesystem
+                .read_only
+                .contains(&"/work/prod-config".to_string())
+        );
+    }
+
+    #[test]
+    fn overlay_read_only_entries_are_added_not_discarded() {
+        let managed = compile_unmanaged_policy("filesystem:\n  read_write: [/work]\n").unwrap();
+        let out =
+            apply_managed_overlay(&managed, "filesystem:\n  read_only: [/work/vendor]\n").unwrap();
+        assert!(
+            out.filesystem
+                .read_only
+                .contains(&"/work/vendor".to_string())
+        );
     }
 }
