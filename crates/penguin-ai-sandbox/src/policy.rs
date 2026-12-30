@@ -465,6 +465,16 @@ pub fn apply_managed_overlay(
     Ok(out)
 }
 
+/// Whether `raw` is a whole local policy document, whatever it says. An empty
+/// file is what a writer truncating in place leaves, so it is not one.
+pub(crate) fn check_local_document(raw: &str) -> Result<(), AiSandboxError> {
+    if raw.trim().is_empty() {
+        return Err(AiSandboxError::Policy("the file is empty".to_string()));
+    }
+    serde_norway::from_str::<LocalPolicyInput>(raw)?;
+    Ok(())
+}
+
 /// Compiles an [`EffectivePolicy`] from a local policy file in unmanaged mode.
 pub fn compile_unmanaged_policy(raw: &str) -> Result<EffectivePolicy, AiSandboxError> {
     let input: LocalPolicyInput = serde_norway::from_str(raw)?;

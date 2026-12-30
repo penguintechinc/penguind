@@ -26,6 +26,7 @@ use crate::installer::{
     install_gvisor_runtime_held, runtime_target_for, uninstall_runtime,
 };
 use crate::ipc::{IpcHandler, IpcRequest, IpcResponse, PolicySnapshot};
+use crate::local_files::LocalFiles;
 use crate::metrics::AiSandboxMetrics;
 use crate::plugins::{ManagedMcp, PluginManifest, PluginRegistry, build_mcp_isolation_plan};
 use crate::policy::{
@@ -116,6 +117,8 @@ struct ModuleRuntime {
     fs: Arc<FsPool>,
     /// Held while anything writes the runtime.
     install_lock: Arc<Mutex<()>>,
+    /// The local policy and overlay files.
+    local_files: LocalFiles,
     proxies: Mutex<HashMap<String, SandboxEgressProxy>>,
     auth_failures: Arc<AuthFailures>,
     /// Set by `stop`; written and read only while `proxies` is locked, so no
@@ -282,6 +285,7 @@ impl Module for AiSandboxModule {
             proxies: Mutex::new(HashMap::new()),
             fs: Arc::new(FsPool::standard()),
             install_lock: Arc::default(),
+            local_files: LocalFiles::default(),
             auth_failures: Arc::default(),
             stopped: AtomicBool::new(false),
             ipc_error: std::sync::Mutex::new(None),
@@ -507,7 +511,7 @@ impl Module for AiSandboxModule {
                 checked_at: SystemTime::now(),
             };
         }
-        let stuck = rt.fs.stuck();
+        let stuck = rt.fs.stuck() + rt.local_files.stuck();
         if stuck > 0 {
             return HealthReport {
                 level: HealthLevel::Degraded,
@@ -1659,11 +1663,24 @@ async fn build_policy_snapshot(rt: &ModuleRuntime) -> PolicySnapshot {
     }
     if !rt.managed {
         let flags = current_flags(rt);
-        let mut policy = if let Some(path) = &rt.config.local_policy_path {
-            match std::fs::read_to_string(path)
-                .map_err(|e| AiSandboxError::Policy(e.to_string()))
-                .and_then(|raw| compile_unmanaged_policy(&raw))
-            {
+        let local = rt.config.local_policy_path.as_ref();
+        let paths = local.into_iter().chain(&rt.config.local_overlays);
+        let mut contents = rt.local_files.read(paths.clone().cloned().collect()).await;
+        // Unmanaged only: a managed machine fails closed at once.
+        for (path, content) in paths.zip(&mut contents) {
+            let read = std::mem::replace(content, Ok(String::new()));
+            *content = rt.local_files.or_last_good(path, read);
+        }
+        let mut contents = contents
+            .into_iter()
+            .map(|content| content.map_err(AiSandboxError::Policy));
+        let mut next = move || {
+            contents
+                .next()
+                .unwrap_or_else(|| Err(AiSandboxError::Policy("the file was not read".to_string())))
+        };
+        let mut policy = if let Some(path) = local {
+            match next().and_then(|raw| compile_unmanaged_policy(&raw)) {
                 Ok(p) => p,
                 Err(err) => {
                     return PolicySnapshot {
@@ -1683,10 +1700,7 @@ async fn build_policy_snapshot(rt: &ModuleRuntime) -> PolicySnapshot {
         policy.gvisor.enforce_binary_identity = flags.binary_check;
         policy.gvisor.guest_landlock = flags.guest_landlock;
         for ov in &rt.config.local_overlays {
-            match std::fs::read_to_string(ov)
-                .map_err(|e| AiSandboxError::Policy(e.to_string()))
-                .and_then(|raw| apply_managed_overlay(&policy, &raw))
-            {
+            match next().and_then(|raw| apply_managed_overlay(&policy, &raw)) {
                 Ok(merged) => policy = merged,
                 Err(err) => {
                     return PolicySnapshot {
@@ -1736,9 +1750,10 @@ async fn build_policy_snapshot(rt: &ModuleRuntime) -> PolicySnapshot {
         ),
     };
 
-    for ov in &rt.config.local_overlays {
-        match std::fs::read_to_string(ov)
-            .map_err(|e| AiSandboxError::Policy(e.to_string()))
+    let overlays = rt.local_files.read(rt.config.local_overlays.clone()).await;
+    for (ov, content) in rt.config.local_overlays.iter().zip(overlays) {
+        match content
+            .map_err(AiSandboxError::Policy)
             .and_then(|raw| apply_managed_overlay(&policy, &raw))
         {
             Ok(merged) => policy = merged,
@@ -3294,6 +3309,58 @@ policy:
             "{}",
             health.message
         );
+    }
+
+    /// A writer replacing a local file in place is seen half way. The last
+    /// version that parsed keeps applying; a version that parses and is
+    /// rejected does not get that grace.
+    #[tokio::test]
+    async fn a_local_file_caught_mid_write_keeps_the_last_good_version() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("policy.yaml");
+        let good = "version: 1\nnetwork:\n  endpoints:\n    - host: a.example\n      port: 443\n";
+        std::fs::write(&path, good).unwrap();
+        let config = format!("local_policy_path: \"{}\"\n", path.display());
+        let module = module_with(&dir, &Arc::default(), &config).await;
+        let hosts = |snap: &PolicySnapshot| snap.policy.network.endpoints.len();
+        assert_eq!(hosts(&policy_snapshot(&module).await), 1);
+
+        for partial in ["", "version: 1\nnetwork:\n  endpoints: [ {host: "] {
+            std::fs::write(&path, partial).unwrap();
+            let snap = policy_snapshot(&module).await;
+            assert!(
+                snap.allow_new_sandboxes,
+                "{partial:?}: {:?}",
+                snap.deny_reason
+            );
+            assert_eq!(hosts(&snap), 1, "{partial:?}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(hosts(&policy_snapshot(&module).await), 1);
+
+        std::fs::write(&path, "version: 2\n").unwrap();
+        let snap = policy_snapshot(&module).await;
+        assert!(!snap.allow_new_sandboxes);
+        assert_eq!(hosts(&snap), 0);
+    }
+
+    /// A read that hangs must not hang the async runtime with it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn policy_files_are_read_off_the_async_runtime() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("policy.yaml");
+        let config = format!("local_policy_path: \"{}\"\n", path.display());
+        let module = module_with(&dir, &Arc::default(), &config).await;
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            drop(std::fs::OpenOptions::new().write(true).open(path));
+        });
+        let other_work = tokio::spawn(tokio::time::sleep(Duration::from_millis(50)));
+        policy_snapshot(&module).await;
+        assert!(other_work.is_finished(), "the runtime was blocked");
+        writer.join().unwrap();
     }
 
     async fn ipc_as(module: &AiSandboxModule, uid: u32, req: IpcRequest) -> IpcResponse {

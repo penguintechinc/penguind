@@ -24,6 +24,7 @@ pub mod flags;
 mod fs_pool;
 pub mod installer;
 pub mod ipc;
+mod local_files;
 pub mod metrics;
 pub mod module;
 #[cfg(target_os = "linux")]
