@@ -19,7 +19,9 @@ tauri-build = "2.0"
 tauri = { version = "2.0", features = ["custom-protocol"] }
 tauri-plugin-deep-link = "2.0"
 tauri-plugin-opener = "2.0"
-tauri-plugin-updater = "2.10"
+# Default zip feature dropped: it only unpacks zipped Windows installers. Updates must ship
+# as plain .exe, .msi or .AppImage, not zipped, until Tauri can use zip 9.
+tauri-plugin-updater = { version = "2.10", default-features = false, features = ["rustls-tls"] }
 
 # Core dependencies (penguin-desktop-core provides the Session API)
 penguin-desktop-core = { path = "../../crates/penguin-desktop-core" }
