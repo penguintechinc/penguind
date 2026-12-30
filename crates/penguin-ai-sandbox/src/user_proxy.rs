@@ -129,6 +129,13 @@ impl SandboxEgressProxy {
     }
 }
 
+/// A proxy nobody holds any more must not keep serving.
+impl Drop for SandboxEgressProxy {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
 /// Per-sandbox state shared by every tunnel task of one proxy.
 struct TunnelContext {
     sandbox_id: String,
@@ -1570,6 +1577,15 @@ mod tests {
         assert_eq!(failures.record(start + Duration::from_secs(59)), None);
         assert_eq!(failures.record(start + Duration::from_secs(60)), Some(3));
         assert_eq!(failures.total(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_proxy_handle_stops_listening() {
+        let h = harness(EffectivePolicy::default(), ProxyLimits::default()).await;
+        let address = h.proxy.listen_addr;
+        drop(h.proxy);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(TcpStream::connect(address).await.is_err());
     }
 
     #[test]

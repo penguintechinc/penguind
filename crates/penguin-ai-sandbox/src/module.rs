@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
@@ -70,6 +70,11 @@ struct ModuleRuntime {
     plugins: Mutex<PluginRegistry>,
     proxies: Mutex<HashMap<String, SandboxEgressProxy>>,
     auth_failures: Arc<AuthFailures>,
+    /// Set by `stop`; written and read only while `proxies` is locked, so no
+    /// proxy can be added after `stop` has emptied the table.
+    stopped: AtomicBool,
+    /// Why the IPC server is not serving.
+    ipc_error: std::sync::Mutex<Option<String>>,
     shared_policy: Arc<RwLock<EffectivePolicy>>,
     audit_tx: Mutex<Option<mpsc::Sender<AuditEvent>>>,
     metrics: AiSandboxMetrics,
@@ -200,8 +205,14 @@ impl Module for AiSandboxModule {
             config.audit_queue_max_bytes,
         )
         .map_err(|e| ModuleError::new(e.to_string()))?;
-        let inventory =
+        let mut inventory =
             SandboxInventory::load(&data_dir).map_err(|e| ModuleError::new(e.to_string()))?;
+        // A previous run's sandboxes lost their proxies with that run.
+        if inventory.recover() {
+            inventory
+                .save(&data_dir)
+                .map_err(|e| ModuleError::new(e.to_string()))?;
+        }
         let plugins =
             PluginRegistry::load(&data_dir).map_err(|e| ModuleError::new(e.to_string()))?;
         let metrics = AiSandboxMetrics::register(host.metrics().as_ref());
@@ -222,6 +233,8 @@ impl Module for AiSandboxModule {
             plugins: Mutex::new(plugins),
             proxies: Mutex::new(HashMap::new()),
             auth_failures: Arc::default(),
+            stopped: AtomicBool::new(false),
+            ipc_error: std::sync::Mutex::new(None),
             shared_policy: Arc::new(RwLock::new(EffectivePolicy::default())),
             audit_tx: Mutex::new(None),
             metrics,
@@ -290,33 +303,35 @@ impl Module for AiSandboxModule {
             });
         }
 
+        rt.stopped.store(false, Ordering::SeqCst);
+        let refresh = tokio::spawn(refresh_policy(Arc::clone(&rt), cancel.clone()));
+        self.tasks.lock().await.push(refresh);
+
         // Start local UDS IPC server if on Unix, enforcing kernel peer UID.
+        // It is bound before `start` returns, so a failure shows in health.
         #[cfg(unix)]
         {
-            let sock_path = rt
-                .config
-                .user_socket_path
-                .as_ref()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| rt.data_dir.join("ai-sandbox.sock"));
-            let ipc_rt = Arc::clone(&rt);
-            let ipc_cancel = cancel.clone();
-            // An empty allowlist means only this service's own effective UID.
-            let allowed: std::collections::BTreeSet<u32> = if rt.config.allowed_uids.is_empty() {
-                std::collections::BTreeSet::from([nix::unistd::geteuid().as_raw()])
-            } else {
-                rt.config.allowed_uids.iter().copied().collect()
-            };
-            let socket_gid = rt.config.socket_gid;
-            tokio::spawn(async move {
-                let handler = Arc::new(RuntimeIpcHandler { rt: ipc_rt });
-                if let Err(err) =
-                    crate::ipc::serve_ipc(&sock_path, &allowed, socket_gid, handler, ipc_cancel)
-                        .await
-                {
-                    tracing::warn!(error = %err, "ai-sandbox IPC server exited");
+            set_ipc_error(&rt, None);
+            match bind_ipc_socket(&rt.config) {
+                Ok(server) => {
+                    let ipc_rt = Arc::clone(&rt);
+                    let ipc_cancel = cancel.clone();
+                    let task = tokio::spawn(async move {
+                        let handler = Arc::new(RuntimeIpcHandler {
+                            rt: Arc::clone(&ipc_rt),
+                        });
+                        if let Err(err) = server.serve(handler, ipc_cancel).await {
+                            tracing::error!(error = %err, "ai-sandbox IPC server exited");
+                            set_ipc_error(&ipc_rt, Some(err.to_string()));
+                        }
+                    });
+                    self.tasks.lock().await.push(task);
                 }
-            });
+                Err(err) => {
+                    tracing::error!(error = %err, "ai-sandbox IPC server did not start");
+                    set_ipc_error(&rt, Some(err.to_string()));
+                }
+            }
         }
 
         Ok(())
@@ -328,16 +343,23 @@ impl Module for AiSandboxModule {
             cancel.cancel();
         }
         self.running.store(false, Ordering::SeqCst);
+        let mut saved = Ok(());
         if let Some(rt) = self.runtime.get() {
             rt.metrics.up.set(0);
             *rt.audit_tx.lock().await = None;
             let mut proxies = rt.proxies.lock().await;
+            rt.stopped.store(true, Ordering::SeqCst);
             for (_, proxy) in proxies.drain() {
                 proxy.stop();
             }
+            // Their egress is gone; only their owners can confirm they ended.
+            let mut inv = rt.inventory.lock().await;
+            if inv.recover() {
+                saved = inv.save(&rt.data_dir);
+            }
         }
         self.join_tasks().await;
-        Ok(())
+        saved.map_err(|e| ModuleError::new(e.to_string()))
     }
 
     async fn status(&self) -> Result<Status, ModuleError> {
@@ -409,6 +431,18 @@ impl Module for AiSandboxModule {
             return HealthReport {
                 level: HealthLevel::Degraded,
                 message: "module stopped; egress enforcement inactive".to_string(),
+                checked_at: SystemTime::now(),
+            };
+        }
+        let ipc_error = rt
+            .ipc_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(err) = ipc_error {
+            return HealthReport {
+                level: HealthLevel::Unhealthy,
+                message: format!("IPC server not serving: {err}"),
                 checked_at: SystemTime::now(),
             };
         }
@@ -945,6 +979,66 @@ impl Module for AiSandboxModule {
     }
 }
 
+/// Sandboxes one user may have that are not yet stopped.
+const MAX_SANDBOXES_PER_UID: usize = 64;
+/// How often the policy of live proxies is rebuilt, so that tightening it does
+/// not depend on a sandbox polling.
+const POLICY_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Whether `uid` may register `sandbox_id` now.
+fn may_register(inv: &SandboxInventory, sandbox_id: &str, uid: u32) -> Result<(), String> {
+    if inv.get(sandbox_id).is_some_and(|r| r.state != "stopped") {
+        return Err("sandbox id is already registered and not stopped".to_string());
+    }
+    if inv.active_count(uid) >= MAX_SANDBOXES_PER_UID {
+        return Err(format!(
+            "this user already has {MAX_SANDBOXES_PER_UID} sandboxes not yet stopped"
+        ));
+    }
+    Ok(())
+}
+
+/// Keeps the live proxies' policy current until `cancel`.
+async fn refresh_policy(rt: Arc<ModuleRuntime>, cancel: CancellationToken) {
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(POLICY_REFRESH_INTERVAL) => {}
+        }
+        if rt.proxies.lock().await.is_empty() {
+            continue;
+        }
+        let snapshot = build_policy_snapshot(&rt).await;
+        *rt.shared_policy.write().await = snapshot.policy;
+    }
+}
+
+#[cfg(unix)]
+fn set_ipc_error(rt: &ModuleRuntime, error: Option<String>) {
+    *rt.ipc_error.lock().unwrap_or_else(PoisonError::into_inner) = error;
+}
+
+/// Binds the IPC socket the configuration names, or the platform default.
+#[cfg(unix)]
+fn bind_ipc_socket(config: &ModuleConfig) -> Result<crate::ipc::IpcServer, AiSandboxError> {
+    let euid = nix::unistd::geteuid().as_raw();
+    let allowed = crate::ipc::effective_allowlist(&config.allowed_uids, euid);
+    let path = match &config.user_socket_path {
+        Some(path) => PathBuf::from(path),
+        None => {
+            let dir = crate::ipc::default_socket_dir(
+                std::env::var("RUNTIME_DIRECTORY").ok().as_deref(),
+                std::env::var("XDG_RUNTIME_DIR").ok().as_deref(),
+                euid,
+                config.allowed_uids.is_empty(),
+            );
+            crate::ipc::prepare_socket_dir(&dir)?;
+            dir.join("ai-sandbox.sock")
+        }
+    };
+    crate::ipc::bind_ipc(&path, allowed, config.socket_gid)
+}
+
 struct RuntimeIpcHandler {
     rt: Arc<ModuleRuntime>,
 }
@@ -954,8 +1048,14 @@ impl IpcHandler for RuntimeIpcHandler {
     async fn handle(&self, peer_uid: u32, req: IpcRequest) -> IpcResponse {
         match req {
             IpcRequest::GetPolicy => {
-                let snapshot = build_policy_snapshot(&self.rt).await;
+                let mut snapshot = build_policy_snapshot(&self.rt).await;
                 *self.rt.shared_policy.write().await = snapshot.policy.clone();
+                {
+                    let inv = self.rt.inventory.lock().await;
+                    snapshot
+                        .stop_sandbox_ids
+                        .retain(|id| inv.is_owned_by(id, peer_uid));
+                }
                 IpcResponse::Policy {
                     snapshot: Box::new(snapshot),
                 }
@@ -982,13 +1082,15 @@ impl IpcHandler for RuntimeIpcHandler {
                         };
                     }
                 };
+                if !crate::store::valid_timestamp(&started_at) {
+                    return IpcResponse::Error {
+                        message: "invalid started_at".to_string(),
+                    };
+                }
+                if let Err(message) =
+                    may_register(&*self.rt.inventory.lock().await, &sandbox_id, peer_uid)
                 {
-                    let inv = self.rt.inventory.lock().await;
-                    if inv.get(&sandbox_id).is_some_and(|r| r.state != "stopped") {
-                        return IpcResponse::Error {
-                            message: "sandbox id is already registered and not stopped".to_string(),
-                        };
-                    }
+                    return IpcResponse::Error { message };
                 }
                 let snap = build_policy_snapshot(&self.rt).await;
                 if !snap.allow_new_sandboxes {
@@ -1042,13 +1144,20 @@ impl IpcHandler for RuntimeIpcHandler {
                 let proxy_token = proxy.auth_token.clone();
 
                 {
-                    let mut inv = self.rt.inventory.lock().await;
-                    // Re-check under the lock that writes the record.
-                    if inv.get(&sandbox_id).is_some_and(|r| r.state != "stopped") {
+                    // Held until the proxy is in the table: `stop` takes the
+                    // same lock, so it sees either both or neither.
+                    let mut proxies = self.rt.proxies.lock().await;
+                    if self.rt.stopped.load(Ordering::SeqCst) {
                         proxy.stop();
                         return IpcResponse::Error {
-                            message: "sandbox id is already registered and not stopped".to_string(),
+                            message: "module is stopped; new sandboxes refused".to_string(),
                         };
+                    }
+                    let mut inv = self.rt.inventory.lock().await;
+                    // Re-check under the lock that writes the record.
+                    if let Err(message) = may_register(&inv, &sandbox_id, peer_uid) {
+                        proxy.stop();
+                        return IpcResponse::Error { message };
                     }
                     inv.upsert(SandboxRecord {
                         sandbox_id: sandbox_id.clone(),
@@ -1069,9 +1178,6 @@ impl IpcHandler for RuntimeIpcHandler {
                         .metrics
                         .running_sandboxes
                         .set(inv.running_count() as i64);
-                }
-                {
-                    let mut proxies = self.rt.proxies.lock().await;
                     if let Some(old) = proxies.insert(sandbox_id, proxy) {
                         old.stop();
                     }
@@ -1971,8 +2077,9 @@ policy:
         let ov_path = dir.path().join("good_ov.yaml");
         std::fs::write(&ov_path, "resources:\n  cpus: 2\n").unwrap();
         let cfg = format!(
-            "local_overlays: [\"{}\"]\nauto_install_runtime: false\n",
-            ov_path.display()
+            "local_overlays: [\"{}\"]\nauto_install_runtime: false\nuser_socket_path: \"{}\"\n",
+            ov_path.display(),
+            dir.path().join("s.sock").display()
         );
 
         let host = Arc::new(TestHost {
@@ -2588,7 +2695,10 @@ policy:
             if corrupt_state {
                 std::fs::write(dir.path().join("policy_state.json"), b"{not json").unwrap();
             }
-            let config = format!("{config}auto_install_runtime: false\n");
+            let config = format!(
+                "{config}auto_install_runtime: false\nuser_socket_path: \"{}\"\n",
+                dir.path().join("s.sock").display()
+            );
             let module = module_with(&dir, &Arc::default(), &config).await;
             module.start().await.unwrap();
             let health = module.health().await;
@@ -2754,6 +2864,225 @@ policy:
             detail(&module, "proxy_auth_failures").await.as_deref(),
             Some("1")
         );
+    }
+
+    /// Starts a module with its socket inside `dir`.
+    async fn started(dir: &TempDir, extra: &str) -> AiSandboxModule {
+        let config = format!(
+            "auto_install_runtime: false\nuser_socket_path: \"{}\"\n{extra}",
+            dir.path().join("s.sock").display()
+        );
+        let module = module_with(dir, &Arc::default(), &config).await;
+        module.start().await.unwrap();
+        module
+    }
+
+    async fn ipc_as(module: &AiSandboxModule, uid: u32, req: IpcRequest) -> IpcResponse {
+        let handler = RuntimeIpcHandler {
+            rt: Arc::clone(module.rt().unwrap()),
+        };
+        handler.handle(uid, req).await
+    }
+
+    fn proxy_of(reply: IpcResponse) -> (String, String) {
+        match reply {
+            IpcResponse::Registered {
+                egress_proxy_addr,
+                proxy_token,
+            } => (egress_proxy_addr, proxy_token),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn reads_eof(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> bool {
+        use tokio::io::AsyncReadExt;
+        let mut buf = [0u8; 64];
+        matches!(
+            tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await,
+            Ok(Ok(0) | Err(_))
+        )
+    }
+
+    async fn refuses_connections(address: &str) -> bool {
+        for _ in 0..100 {
+            if tokio::net::TcpStream::connect(address).await.is_err() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn module_stop_closes_proxies_and_refuses_later_registration() {
+        let dir = TempDir::new().unwrap();
+        let module = started(&dir, "").await;
+        let (address, _) = proxy_of(ipc(&module, register("s-stop", "claude")).await);
+        module.stop().await.unwrap();
+        assert!(refuses_connections(&address).await);
+        assert!(matches!(
+            ipc(&module, register("s-late", "claude")).await,
+            IpcResponse::Error { .. }
+        ));
+        let rt = module.rt().unwrap();
+        assert!(rt.proxies.lock().await.is_empty());
+        let inv = rt.inventory.lock().await;
+        assert_eq!(inv.get("s-stop").unwrap().state, "stopping");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn module_stop_closes_open_ipc_connections() {
+        let dir = TempDir::new().unwrap();
+        let module = started(&dir, "").await;
+        let sock = dir.path().join("s.sock");
+        let mut client = None;
+        for _ in 0..100 {
+            if let Ok(stream) = tokio::net::UnixStream::connect(&sock).await {
+                client = Some(stream);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut client = client.expect("IPC server listening");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        module.stop().await.unwrap();
+        assert!(reads_eof(&mut client).await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_ipc_socket_that_cannot_be_bound_is_unhealthy() {
+        let dir = TempDir::new().unwrap();
+        // The socket path is a directory, so bind fails.
+        let config = format!(
+            "auto_install_runtime: false\nuser_socket_path: \"{}\"\n",
+            dir.path().display()
+        );
+        let module = module_with(&dir, &Arc::default(), &config).await;
+        module.start().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let health = module.health().await;
+        assert_eq!(health.level, HealthLevel::Unhealthy, "{}", health.message);
+        assert!(health.message.contains("IPC"), "{}", health.message);
+    }
+
+    #[tokio::test]
+    async fn a_tightened_policy_file_closes_tunnels_without_any_client_poll() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up = upstream.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _held = upstream.accept().await;
+            std::future::pending::<()>().await;
+        });
+        let dir = TempDir::new().unwrap();
+        let policy = dir.path().join("policy.yaml");
+        std::fs::write(
+            &policy,
+            format!(
+                "version: 1\nnetwork:\n  endpoints:\n    - host: 127.0.0.1\n      port: {}\n      allow_private: true\n",
+                up.port()
+            ),
+        )
+        .unwrap();
+        let module = started(
+            &dir,
+            &format!("local_policy_path: \"{}\"\n", policy.display()),
+        )
+        .await;
+        let (address, token) = proxy_of(ipc(&module, register("s-tight", "claude")).await);
+        let mut client = tokio::net::TcpStream::connect(&address).await.unwrap();
+        client
+            .write_all(
+                format!("CONNECT {up} HTTP/1.1\r\nProxy-Authorization: Bearer {token}\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut reply = [0u8; 39];
+        client.read_exact(&mut reply).await.unwrap();
+        assert!(reply.starts_with(b"HTTP/1.1 200"));
+        std::fs::write(&policy, "version: 1\n").unwrap();
+        assert!(reads_eof(&mut client).await);
+    }
+
+    #[tokio::test]
+    async fn stop_ids_are_only_shown_to_their_owner() {
+        let dir = TempDir::new().unwrap();
+        let module = module_with(&dir, &Arc::default(), "audit_queue_capacity: 8\n").await;
+        ipc(&module, register("s-mine", "claude")).await;
+        module
+            .dispatch(
+                &["stop".to_string()],
+                &HashMap::new(),
+                &["s-mine".to_string()],
+            )
+            .await
+            .unwrap();
+        for (uid, expected) in [(TEST_OWNER_UID, 1), (TEST_OWNER_UID + 1, 0)] {
+            let reply = ipc_as(&module, uid, IpcRequest::GetPolicy).await;
+            let IpcResponse::Policy { snapshot } = reply else {
+                panic!("{reply:?}");
+            };
+            assert_eq!(snapshot.stop_sandbox_ids.len(), expected, "uid {uid}");
+        }
+    }
+
+    #[tokio::test]
+    async fn each_uid_has_a_sandbox_cap() {
+        let dir = TempDir::new().unwrap();
+        let module = module_with(&dir, &Arc::default(), "audit_queue_capacity: 8\n").await;
+        for n in 0..MAX_SANDBOXES_PER_UID {
+            proxy_of(ipc(&module, register(&format!("s-{n}"), "claude")).await);
+        }
+        assert!(matches!(
+            ipc(&module, register("s-over", "claude")).await,
+            IpcResponse::Error { .. }
+        ));
+        proxy_of(ipc_as(&module, TEST_OWNER_UID + 1, register("s-other", "claude")).await);
+    }
+
+    #[tokio::test]
+    async fn register_refuses_a_bad_started_at() {
+        let dir = TempDir::new().unwrap();
+        let module = module_with(&dir, &Arc::default(), "audit_queue_capacity: 8\n").await;
+        for started_at in ["", "yesterday", "2026-12-26T10:00:00Z\nforged"] {
+            let reply = ipc(
+                &module,
+                IpcRequest::RegisterSandbox {
+                    sandbox_id: "s-time".to_string(),
+                    agent: "claude".to_string(),
+                    started_at: started_at.to_string(),
+                    pid: None,
+                },
+            )
+            .await;
+            assert!(matches!(reply, IpcResponse::Error { .. }), "{started_at:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_mode_without_a_policy_refuses_registration() {
+        let dir = TempDir::new().unwrap();
+        let module = module_with(&dir, &Arc::default(), "mode: managed\n").await;
+        assert!(matches!(
+            ipc(&module, register("s-new", "claude")).await,
+            IpcResponse::Error { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn records_left_running_are_stopping_after_a_restart() {
+        let dir = TempDir::new().unwrap();
+        {
+            let module = module_with(&dir, &Arc::default(), "audit_queue_capacity: 8\n").await;
+            proxy_of(ipc(&module, register("s-left", "claude")).await);
+        }
+        let module = module_with(&dir, &Arc::default(), "audit_queue_capacity: 8\n").await;
+        let inv = module.rt().unwrap().inventory.lock().await;
+        assert_eq!(inv.get("s-left").unwrap().state, "stopping");
+        assert!(inv.get("s-left").unwrap().pending_stop);
     }
 
     #[tokio::test]

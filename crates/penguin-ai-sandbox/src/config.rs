@@ -41,13 +41,20 @@ pub struct ModuleConfig {
     pub audit_queue_capacity: usize,
     /// Maximum bytes of queued audit events persisted on disk.
     pub audit_queue_max_bytes: usize,
-    /// Optional Unix socket path for system <-> user component IPC.
+    /// Unix socket (mode 0660) for system <-> user component IPC. Unset: a
+    /// `penguin-ai-sandbox` directory, outside the data directory, under
+    /// `RUNTIME_DIRECTORY`, `XDG_RUNTIME_DIR` (unprivileged service with
+    /// `allowed_uids` empty) or `/run` (`/var/run` on macOS).
+    ///
+    /// For another user to connect, all three settings must agree: the path
+    /// must be traversable by that user, `socket_gid` a group the user belongs
+    /// to, and `allowed_uids` must list the user.
     pub user_socket_path: Option<String>,
-    /// UIDs allowed to connect to the IPC socket. Empty means only the UID
-    /// this module runs as.
+    /// UIDs allowed to connect to the socket. Empty means only the UID this
+    /// module runs as; root is not implied. See `user_socket_path`.
     #[serde(default)]
     pub allowed_uids: Vec<u32>,
-    /// Optional group that owns the IPC socket (for example the user group).
+    /// Group given to the socket. See `user_socket_path`.
     #[serde(default)]
     pub socket_gid: Option<u32>,
     /// Directory where `runsc`, helper binaries, and `g<agent>` wrappers are
@@ -169,15 +176,18 @@ pub const CONFIG_SCHEMA: &[u8] = br#"{
       "default": 67108864
     },
     "user_socket_path": {
-      "type": ["string", "null"]
+      "type": ["string", "null"],
+      "description": "IPC socket (mode 0660). Unset: a penguin-ai-sandbox directory under RUNTIME_DIRECTORY, XDG_RUNTIME_DIR (unprivileged, allowed_uids empty) or /run. A peer needs to traverse to it, hold write access through socket_gid and be in allowed_uids."
     },
     "allowed_uids": {
       "type": "array",
+      "description": "UIDs served. Empty: only the service's own. Another user's UID also needs socket_gid set to a group it belongs to.",
       "items": { "type": "integer", "minimum": 0 },
       "default": []
     },
     "socket_gid": {
       "type": ["integer", "null"],
+      "description": "Group given to the socket so that other users listed in allowed_uids can connect.",
       "minimum": 0
     },
     "runtime_bin_dir": {

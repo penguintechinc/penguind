@@ -447,6 +447,9 @@ pub struct SandboxRecord {
     pub owner_uid: Option<u32>,
 }
 
+/// Stopped sandbox records kept for listing.
+const MAX_STOPPED_RECORDS: usize = 100;
+
 /// In-memory + persisted inventory of sandboxes on this machine.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct SandboxInventory {
@@ -461,7 +464,8 @@ impl SandboxInventory {
             return Ok(Self::default());
         }
         let bytes = fs::read(&path)?;
-        let inv: Self = serde_json::from_slice(&bytes)?;
+        let mut inv: Self = serde_json::from_slice(&bytes)?;
+        inv.prune_stopped(MAX_STOPPED_RECORDS);
         Ok(inv)
     }
 
@@ -482,6 +486,7 @@ impl SandboxInventory {
         if let Some(rec) = self.entries.get_mut(sandbox_id) {
             rec.state = "stopped".to_string();
             rec.pending_stop = false;
+            self.prune_stopped(MAX_STOPPED_RECORDS);
             true
         } else {
             false
@@ -499,6 +504,46 @@ impl SandboxInventory {
             return true;
         }
         false
+    }
+
+    /// Moves every running record to `"stopping"`: nothing enforces its egress
+    /// any more, and only its owner can confirm that it ended. Returns whether
+    /// anything changed.
+    pub fn recover(&mut self) -> bool {
+        let mut changed = false;
+        for rec in self.entries.values_mut() {
+            if rec.state == "running" {
+                rec.state = "stopping".to_string();
+                rec.pending_stop = true;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Forgets all but the `keep` most recently started stopped records.
+    /// Returns whether anything was removed.
+    pub fn prune_stopped(&mut self, keep: usize) -> bool {
+        let mut stopped: Vec<(String, String)> = self
+            .entries
+            .values()
+            .filter(|r| r.state == "stopped")
+            .map(|r| (r.started_at.clone(), r.sandbox_id.clone()))
+            .collect();
+        stopped.sort();
+        let excess = stopped.len().saturating_sub(keep);
+        for (_, sandbox_id) in stopped.into_iter().take(excess) {
+            self.entries.remove(&sandbox_id);
+        }
+        excess > 0
+    }
+
+    /// Number of `uid`'s sandboxes that are not yet stopped.
+    pub fn active_count(&self, uid: u32) -> usize {
+        self.entries
+            .values()
+            .filter(|r| r.owner_uid == Some(uid) && r.state != "stopped")
+            .count()
     }
 
     /// Returns the record for `sandbox_id`, if any.
@@ -570,6 +615,31 @@ mod tests {
             binary_path: None,
             matched_rule: None,
         }
+    }
+
+    #[test]
+    fn only_the_newest_stopped_records_are_kept() {
+        let dir = TempDir::new().unwrap();
+        let mut inv = SandboxInventory::default();
+        let record = |n: usize, state: &str| SandboxRecord {
+            sandbox_id: format!("s-{n:04}"),
+            agent: "claude".to_string(),
+            state: state.to_string(),
+            started_at: format!("2026-12-26T10:{:02}:{:02}Z", n / 60, n % 60),
+            pid: None,
+            pending_stop: false,
+            owner_uid: Some(1),
+        };
+        for n in 0..MAX_STOPPED_RECORDS + 5 {
+            inv.upsert(record(n, "stopped"));
+        }
+        inv.upsert(record(9000, "stopping"));
+        inv.save(dir.path()).unwrap();
+        let loaded = SandboxInventory::load(dir.path()).unwrap();
+        assert_eq!(loaded.list().len(), MAX_STOPPED_RECORDS + 1);
+        assert!(loaded.get("s-0004").is_none());
+        assert!(loaded.get("s-0005").is_some());
+        assert!(loaded.get("s-9000").is_some());
     }
 
     #[test]

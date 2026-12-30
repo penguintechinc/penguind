@@ -7,7 +7,7 @@
 //! every OS. Zero `unsafe` code.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -188,18 +188,86 @@ pub trait IpcHandler: Send + Sync {
     async fn handle(&self, peer_uid: u32, req: IpcRequest) -> IpcResponse;
 }
 
-/// Runs the local UDS server at `socket_path` until `cancel` is triggered.
-///
-/// Connections whose kernel peer UID is neither `allowed_uid` nor `0` (root)
-/// are immediately rejected.
+/// The peers served: the configured UIDs, or only this service's own UID.
+/// Root is not implied.
 #[cfg(unix)]
-pub async fn serve_ipc(
+pub(crate) fn effective_allowlist(configured: &[u32], euid: u32) -> BTreeSet<u32> {
+    if configured.is_empty() {
+        BTreeSet::from([euid])
+    } else {
+        configured.iter().copied().collect()
+    }
+}
+
+/// A peer whose UID cannot be read is refused.
+#[cfg(unix)]
+fn peer_allowed(peer_uid: Option<u32>, allowed: &BTreeSet<u32>) -> Option<u32> {
+    peer_uid.filter(|uid| allowed.contains(uid))
+}
+
+/// Directory for the socket when `user_socket_path` is unset. It is outside the
+/// private data directory so that a sandbox's user can reach the socket:
+/// systemd's `RuntimeDirectory=` if set; else the user's `XDG_RUNTIME_DIR` when
+/// an unprivileged service serves only itself; else a directory under `/run`
+/// (`/var/run` on macOS), which the service must be able to create.
+#[cfg(unix)]
+pub(crate) fn default_socket_dir(
+    runtime_directory: Option<&str>,
+    xdg_runtime_dir: Option<&str>,
+    euid: u32,
+    serves_only_itself: bool,
+) -> PathBuf {
+    const NAME: &str = "penguin-ai-sandbox";
+    let absolute = |value: Option<&str>| {
+        value
+            .and_then(|v| v.split(':').next())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    let run = if cfg!(target_os = "macos") {
+        "/var/run"
+    } else {
+        "/run"
+    };
+    absolute(runtime_directory)
+        .or_else(|| absolute(xdg_runtime_dir).filter(|_| euid != 0 && serves_only_itself))
+        .unwrap_or_else(|| PathBuf::from(run))
+        .join(NAME)
+}
+
+/// Creates the default socket directory, traversable by the sandbox's user and
+/// writable only by this service. An existing one must be a real directory the
+/// service owns.
+#[cfg(unix)]
+pub(crate) fn prepare_socket_dir(dir: &Path) -> Result<(), AiSandboxError> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    std::fs::create_dir_all(dir)?;
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || meta.uid() != nix::unistd::geteuid().as_raw() {
+        return Err(AiSandboxError::Ipc(format!(
+            "socket directory '{}' is not a directory owned by this service",
+            dir.display()
+        )));
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
+/// A bound, secured IPC socket that is not yet serving.
+#[cfg(unix)]
+pub(crate) struct IpcServer {
+    listener: UnixListener,
+    path: PathBuf,
+    allowed_uids: BTreeSet<u32>,
+}
+
+/// Binds `socket_path` for the peers in `allowed_uids`.
+#[cfg(unix)]
+pub(crate) fn bind_ipc(
     socket_path: &Path,
-    allowed_uids: &BTreeSet<u32>,
+    allowed_uids: BTreeSet<u32>,
     socket_gid: Option<u32>,
-    handler: Arc<dyn IpcHandler>,
-    cancel: CancellationToken,
-) -> Result<(), AiSandboxError> {
+) -> Result<IpcServer, AiSandboxError> {
     if allowed_uids.is_empty() {
         return Err(AiSandboxError::Ipc(
             "no IPC peer UIDs allowed; refusing to serve".to_string(),
@@ -217,37 +285,61 @@ pub async fn serve_ipc(
         let _ = std::fs::remove_file(socket_path);
         return Err(err);
     }
+    Ok(IpcServer {
+        listener,
+        path: socket_path.to_path_buf(),
+        allowed_uids,
+    })
+}
 
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => break,
-            accept_res = listener.accept() => {
-                match accept_res {
-                    Ok((stream, _)) => {
-                        let peer_uid = stream.peer_cred().ok().map(|cred| cred.uid());
-                        match peer_uid {
-                            Some(uid) if allowed_uids.contains(&uid) => {
-                                let h = Arc::clone(&handler);
-                                tokio::spawn(async move {
-                                    let _ = handle_connection(stream, uid, h).await;
-                                });
-                            }
-                            other => {
-                                tracing::warn!(peer_uid = ?other, "refused ai-sandbox IPC peer");
-                                drop(stream);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        return Err(AiSandboxError::Ipc(format!("accept failed: {e}")));
-                    }
+#[cfg(unix)]
+impl IpcServer {
+    /// Accepts until `cancel`, which also closes every open connection.
+    pub(crate) async fn serve(
+        self,
+        handler: Arc<dyn IpcHandler>,
+        cancel: CancellationToken,
+    ) -> Result<(), AiSandboxError> {
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                accept_res = self.listener.accept() => {
+                    let (stream, _) = accept_res
+                        .map_err(|e| AiSandboxError::Ipc(format!("accept failed: {e}")))?;
+                    let peer_uid = stream.peer_cred().ok().map(|cred| cred.uid());
+                    let Some(uid) = peer_allowed(peer_uid, &self.allowed_uids) else {
+                        tracing::warn!(?peer_uid, "refused ai-sandbox IPC peer");
+                        continue;
+                    };
+                    let h = Arc::clone(&handler);
+                    let conn_cancel = cancel.clone();
+                    tokio::spawn(async move {
+                        let _ = handle_connection(stream, uid, h, conn_cancel).await;
+                    });
                 }
             }
         }
-    }
 
-    let _ = std::fs::remove_file(socket_path);
-    Ok(())
+        let _ = std::fs::remove_file(&self.path);
+        Ok(())
+    }
+}
+
+/// Runs the local UDS server at `socket_path` until `cancel` is triggered.
+///
+/// Connections whose kernel peer UID is not in `allowed_uids` are rejected.
+#[cfg(unix)]
+pub async fn serve_ipc(
+    socket_path: &Path,
+    allowed_uids: &BTreeSet<u32>,
+    socket_gid: Option<u32>,
+    handler: Arc<dyn IpcHandler>,
+    cancel: CancellationToken,
+) -> Result<(), AiSandboxError> {
+    bind_ipc(socket_path, allowed_uids.clone(), socket_gid)?
+        .serve(handler, cancel)
+        .await
 }
 
 /// Sets owner-and-group-only permissions on the socket and, when configured,
@@ -265,15 +357,19 @@ async fn handle_connection(
     stream: UnixStream,
     peer_uid: u32,
     handler: Arc<dyn IpcHandler>,
+    cancel: CancellationToken,
 ) -> Result<(), AiSandboxError> {
     let (reader, mut writer) = stream.into_split();
     let mut buf_reader = BufReader::new(reader);
     loop {
         let mut line = String::new();
-        let n = (&mut buf_reader)
-            .take(MAX_IPC_LINE_BYTES + 1)
-            .read_line(&mut line)
-            .await?;
+        // A request already being handled runs to completion, so that no
+        // change is left half made; waiting on the peer does not.
+        let mut bounded = (&mut buf_reader).take(MAX_IPC_LINE_BYTES + 1);
+        let n = tokio::select! {
+            _ = cancel.cancelled() => break,
+            n = bounded.read_line(&mut line) => n?,
+        };
         if n == 0 {
             break;
         }
@@ -296,7 +392,10 @@ async fn handle_connection(
         };
         let mut encoded = serde_json::to_vec(&resp)?;
         encoded.push(b'\n');
-        writer.write_all(&encoded).await?;
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            written = writer.write_all(&encoded) => written?,
+        }
     }
     Ok(())
 }
@@ -427,6 +526,74 @@ mod tests {
 
         cancel.cancel();
         let _ = task.await;
+    }
+
+    #[test]
+    fn the_default_allowlist_is_only_the_service_itself() {
+        assert_eq!(effective_allowlist(&[], 1000), BTreeSet::from([1000]));
+        assert_eq!(effective_allowlist(&[], 0), BTreeSet::from([0]));
+        assert_eq!(effective_allowlist(&[7], 1000), BTreeSet::from([7]));
+    }
+
+    #[test]
+    fn a_peer_without_a_readable_uid_is_refused() {
+        let allowed = BTreeSet::from([0, 1000]);
+        assert_eq!(peer_allowed(None, &allowed), None);
+        assert_eq!(peer_allowed(Some(7), &allowed), None);
+        assert_eq!(peer_allowed(Some(1000), &allowed), Some(1000));
+    }
+
+    #[tokio::test]
+    async fn the_socket_is_open_to_its_owner_and_group_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let sock = dir.path().join("ai-sandbox.sock");
+        let _server = bind_ipc(&sock, BTreeSet::from([1]), None).unwrap();
+        let mode = std::fs::metadata(&sock).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o660);
+    }
+
+    #[test]
+    fn the_default_socket_directory_is_reachable_and_platform_placed() {
+        let run = if cfg!(target_os = "macos") {
+            "/var/run/penguin-ai-sandbox"
+        } else {
+            "/run/penguin-ai-sandbox"
+        };
+        let dir = |rt, xdg, euid, own| default_socket_dir(rt, xdg, euid, own);
+        assert_eq!(dir(None, None, 0, true), Path::new(run));
+        assert_eq!(dir(None, Some("/run/user/0"), 0, true), Path::new(run));
+        assert_eq!(dir(None, Some("/run/user/5"), 5, false), Path::new(run));
+        assert_eq!(dir(Some("relative"), None, 5, true), Path::new(run));
+        assert_eq!(
+            dir(None, Some("/run/user/5"), 5, true),
+            Path::new("/run/user/5/penguin-ai-sandbox")
+        );
+        assert_eq!(
+            dir(
+                Some("/run/penguind:/run/other"),
+                Some("/run/user/5"),
+                5,
+                true
+            ),
+            Path::new("/run/penguind/penguin-ai-sandbox")
+        );
+    }
+
+    #[test]
+    fn the_default_socket_directory_is_traversable_and_not_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = TempDir::new().unwrap();
+        let dir = base.path().join("sock");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        prepare_socket_dir(&dir).unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+
+        let link = base.path().join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(prepare_socket_dir(&link).is_err());
     }
 
     #[tokio::test]
