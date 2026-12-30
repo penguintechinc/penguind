@@ -1067,6 +1067,10 @@ struct RuntimeIpcHandler {
 
 #[async_trait]
 impl IpcHandler for RuntimeIpcHandler {
+    fn accept_state(&self, error: Option<String>) {
+        set_ipc_error(&self.rt, error);
+    }
+
     async fn handle(&self, peer_uid: u32, req: IpcRequest) -> IpcResponse {
         match req {
             IpcRequest::GetPolicy => {
@@ -2933,6 +2937,21 @@ policy:
         let module = module_with(dir, &Arc::default(), &config).await;
         module.start().await.unwrap();
         module
+    }
+
+    #[tokio::test]
+    async fn health_says_when_the_ipc_server_cannot_accept() {
+        let dir = TempDir::new().unwrap();
+        let module = started(&dir, "").await;
+        let handler = RuntimeIpcHandler {
+            rt: Arc::clone(module.rt().unwrap()),
+        };
+        handler.accept_state(Some("accept failed: too many open files".to_string()));
+        let health = module.health().await;
+        assert_eq!(health.level, HealthLevel::Unhealthy);
+        assert!(health.message.contains("too many open files"));
+        handler.accept_state(None);
+        assert_ne!(module.health().await.level, HealthLevel::Unhealthy);
     }
 
     async fn ipc_as(module: &AiSandboxModule, uid: u32, req: IpcRequest) -> IpcResponse {

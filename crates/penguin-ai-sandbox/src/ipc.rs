@@ -6,14 +6,17 @@
 //! peer whose UID cannot be read, or is not in the allowlist, is refused on
 //! every OS. Zero `unsafe` code.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
+#[cfg(unix)]
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::AiSandboxError;
@@ -24,6 +27,32 @@ use penguin_sdk::{BrokerRequest, BrokerResponse};
 
 /// Maximum single-line IPC message size (1 MiB) to prevent unbounded memory growth.
 pub const MAX_IPC_LINE_BYTES: u64 = 1_048_576;
+
+/// Bounds on what IPC peers can hold open.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct IpcLimits {
+    /// Open connections across all peers.
+    pub(crate) total: usize,
+    /// Open connections of one UID; below `total`, so no UID can take it all.
+    pub(crate) per_uid: usize,
+    /// Longest wait for a peer to send a whole request, or to take a reply.
+    pub(crate) idle: Duration,
+}
+
+impl Default for IpcLimits {
+    fn default() -> Self {
+        Self {
+            total: 64,
+            per_uid: 16,
+            idle: Duration::from_secs(60),
+        }
+    }
+}
+
+/// First and longest pause after a failed `accept`.
+const ACCEPT_BACKOFF: (Duration, Duration) = (Duration::from_millis(50), Duration::from_secs(1));
+/// An `accept` that only waits this long after a failure is working again.
+const ACCEPT_RECOVERED_AFTER: Duration = Duration::from_millis(200);
 
 /// Request sent by the user component to the system module over the local UDS.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -193,6 +222,25 @@ pub trait IpcHandler: Send + Sync {
     /// Handles a single decoded [`IpcRequest`].
     /// Handles one request. `peer_uid` is the kernel-verified UID of the caller.
     async fn handle(&self, peer_uid: u32, req: IpcRequest) -> IpcResponse;
+
+    /// Told when the server starts failing to accept connections (with the
+    /// reason) and when it accepts again (`None`).
+    fn accept_state(&self, _error: Option<String>) {}
+}
+
+/// Where connections come from; a seam so that tests can make `accept` fail.
+#[cfg(unix)]
+#[async_trait::async_trait]
+trait Accept: Send + Sync {
+    async fn accept(&self) -> std::io::Result<UnixStream>;
+}
+
+#[cfg(unix)]
+#[async_trait::async_trait]
+impl Accept for UnixListener {
+    async fn accept(&self) -> std::io::Result<UnixStream> {
+        UnixListener::accept(self).await.map(|(stream, _)| stream)
+    }
 }
 
 /// The peers served: the configured UIDs, or only this service's own UID.
@@ -266,6 +314,7 @@ pub(crate) struct IpcServer {
     listener: UnixListener,
     path: PathBuf,
     allowed_uids: BTreeSet<u32>,
+    limits: IpcLimits,
 }
 
 /// Binds `socket_path` for the peers in `allowed_uids`.
@@ -296,40 +345,102 @@ pub(crate) fn bind_ipc(
         listener,
         path: socket_path.to_path_buf(),
         allowed_uids,
+        limits: IpcLimits::default(),
     })
 }
 
 #[cfg(unix)]
 impl IpcServer {
-    /// Accepts until `cancel`, which also closes every open connection.
+    /// Accepts until `cancel`, which also closes every open connection. A
+    /// failed `accept` is retried and reported, never fatal.
     pub(crate) async fn serve(
         self,
         handler: Arc<dyn IpcHandler>,
         cancel: CancellationToken,
     ) -> Result<(), AiSandboxError> {
-        loop {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => break,
-                accept_res = self.listener.accept() => {
-                    let (stream, _) = accept_res
-                        .map_err(|e| AiSandboxError::Ipc(format!("accept failed: {e}")))?;
-                    let peer_uid = stream.peer_cred().ok().map(|cred| cred.uid());
-                    let Some(uid) = peer_allowed(peer_uid, &self.allowed_uids) else {
-                        tracing::warn!(?peer_uid, "refused ai-sandbox IPC peer");
-                        continue;
-                    };
-                    let h = Arc::clone(&handler);
-                    let conn_cancel = cancel.clone();
-                    tokio::spawn(async move {
-                        let _ = handle_connection(stream, uid, h, conn_cancel).await;
-                    });
-                }
-            }
-        }
-
+        accept_loop(
+            &self.listener,
+            &self.allowed_uids,
+            self.limits,
+            handler,
+            cancel,
+        )
+        .await;
         let _ = std::fs::remove_file(&self.path);
         Ok(())
+    }
+}
+
+#[cfg(unix)]
+async fn accept_loop(
+    listener: &dyn Accept,
+    allowed_uids: &BTreeSet<u32>,
+    limits: IpcLimits,
+    handler: Arc<dyn IpcHandler>,
+    cancel: CancellationToken,
+) {
+    let total = Arc::new(Semaphore::new(limits.total));
+    // One entry per allowed UID that has connected.
+    let mut per_uid: HashMap<u32, Arc<Semaphore>> = HashMap::new();
+    let mut backoff: Option<Duration> = None;
+    loop {
+        let accepted = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            accepted = async {
+                match backoff {
+                    None => Some(listener.accept().await),
+                    Some(delay) => {
+                        tokio::time::sleep(delay).await;
+                        tokio::time::timeout(ACCEPT_RECOVERED_AFTER, listener.accept())
+                            .await
+                            .ok()
+                    }
+                }
+            } => accepted,
+        };
+        let stream = match accepted {
+            Some(Err(err)) => {
+                if backoff.is_none() {
+                    tracing::error!(error = %err, "ai-sandbox IPC accept is failing");
+                    handler.accept_state(Some(format!("accept failed: {err}")));
+                }
+                backoff = Some(backoff.map_or(ACCEPT_BACKOFF.0, |d| (d * 2).min(ACCEPT_BACKOFF.1)));
+                continue;
+            }
+            other => {
+                if backoff.take().is_some() {
+                    handler.accept_state(None);
+                }
+                match other {
+                    Some(Ok(stream)) => stream,
+                    _ => continue,
+                }
+            }
+        };
+        let peer_uid = stream.peer_cred().ok().map(|cred| cred.uid());
+        let Some(uid) = peer_allowed(peer_uid, allowed_uids) else {
+            tracing::warn!(?peer_uid, "refused ai-sandbox IPC peer");
+            continue;
+        };
+        let own = per_uid
+            .entry(uid)
+            .or_insert_with(|| Arc::new(Semaphore::new(limits.per_uid)));
+        let (Ok(own), Ok(all)) = (
+            Arc::clone(own).try_acquire_owned(),
+            Arc::clone(&total).try_acquire_owned(),
+        ) else {
+            tracing::debug!(uid, "ai-sandbox IPC connection limit reached");
+            continue;
+        };
+        let handler = Arc::clone(&handler);
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            let _permits = (own, all);
+            if let Err(err) = handle_connection(stream, uid, handler, cancel, limits.idle).await {
+                tracing::debug!(uid, error = %err, "ai-sandbox IPC connection ended");
+            }
+        });
     }
 }
 
@@ -365,6 +476,7 @@ async fn handle_connection(
     peer_uid: u32,
     handler: Arc<dyn IpcHandler>,
     cancel: CancellationToken,
+    idle: Duration,
 ) -> Result<(), AiSandboxError> {
     let (reader, mut writer) = stream.into_split();
     let mut buf_reader = BufReader::new(reader);
@@ -375,7 +487,10 @@ async fn handle_connection(
         let mut bounded = (&mut buf_reader).take(MAX_IPC_LINE_BYTES + 1);
         let n = tokio::select! {
             _ = cancel.cancelled() => break,
-            n = bounded.read_line(&mut line) => n?,
+            n = tokio::time::timeout(idle, bounded.read_line(&mut line)) => match n {
+                Ok(n) => n?,
+                Err(_) => break,
+            },
         };
         if n == 0 {
             break;
@@ -401,7 +516,10 @@ async fn handle_connection(
         encoded.push(b'\n');
         tokio::select! {
             _ = cancel.cancelled() => break,
-            written = writer.write_all(&encoded) => written?,
+            written = tokio::time::timeout(idle, writer.write_all(&encoded)) => match written {
+                Ok(written) => written?,
+                Err(_) => break,
+            },
         }
     }
     Ok(())
@@ -617,5 +735,174 @@ mod tests {
         .await;
         assert!(result.is_err());
         assert!(!sock.exists());
+    }
+
+    /// A listener whose `accept` fails while `failing` is set, as it does when
+    /// the process is out of file descriptors.
+    struct Flaky {
+        listener: UnixListener,
+        failing: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl Accept for Flaky {
+        async fn accept(&self) -> std::io::Result<UnixStream> {
+            if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(std::io::Error::from_raw_os_error(24));
+            }
+            Accept::accept(&self.listener).await
+        }
+    }
+
+    #[derive(Default)]
+    struct States(std::sync::Mutex<Vec<Option<String>>>);
+
+    #[async_trait::async_trait]
+    impl IpcHandler for States {
+        async fn handle(&self, _peer_uid: u32, _req: IpcRequest) -> IpcResponse {
+            IpcResponse::Ok
+        }
+        fn accept_state(&self, error: Option<String>) {
+            self.0.lock().unwrap().push(error);
+        }
+    }
+
+    async fn until(mut done: impl FnMut() -> bool) {
+        for _ in 0..500 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("condition not reached");
+    }
+
+    fn serve_with(
+        listener: Arc<dyn Accept>,
+        limits: IpcLimits,
+        handler: Arc<dyn IpcHandler>,
+    ) -> CancellationToken {
+        let cancel = CancellationToken::new();
+        let allowed = BTreeSet::from([nix::unistd::geteuid().as_raw()]);
+        let server_cancel = cancel.clone();
+        tokio::spawn(async move {
+            accept_loop(&*listener, &allowed, limits, handler, server_cancel).await;
+        });
+        cancel
+    }
+
+    #[tokio::test]
+    async fn accept_errors_are_reported_and_the_server_recovers() {
+        let dir = TempDir::new().unwrap();
+        let sock = dir.path().join("s");
+        let flaky = Arc::new(Flaky {
+            listener: UnixListener::bind(&sock).unwrap(),
+            failing: true.into(),
+        });
+        let states = Arc::new(States::default());
+        let cancel = serve_with(flaky.clone(), IpcLimits::default(), states.clone());
+
+        until(|| !states.0.lock().unwrap().is_empty()).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        {
+            let seen = states.0.lock().unwrap();
+            assert_eq!(seen.len(), 1, "one report, not one per retry: {seen:?}");
+            assert!(seen[0].as_deref().unwrap().contains("accept failed"));
+        }
+
+        // Recovers with nobody connecting, and then serves.
+        flaky
+            .failing
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        until(|| states.0.lock().unwrap().last() == Some(&None)).await;
+        let reply = send_ipc_request(&sock, &IpcRequest::GetPolicy).await;
+        assert!(matches!(reply, Ok(IpcResponse::Ok)), "{reply:?}");
+        cancel.cancel();
+    }
+
+    /// Whether the server answers on an already open connection.
+    async fn answered(stream: &mut UnixStream) -> bool {
+        if stream
+            .write_all(b"{\"op\":\"get_policy\"}\n")
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        let mut buf = [0u8; 16];
+        matches!(
+            tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await,
+            Ok(Ok(n)) if n > 0
+        )
+    }
+
+    #[tokio::test]
+    async fn connections_are_capped_per_uid_and_in_total() {
+        for (total, per_uid) in [(8, 2), (2, 8)] {
+            let dir = TempDir::new().unwrap();
+            let sock = dir.path().join("s");
+            let listener = Arc::new(UnixListener::bind(&sock).unwrap());
+            let limits = IpcLimits {
+                total,
+                per_uid,
+                ..IpcLimits::default()
+            };
+            let cancel = serve_with(Arc::new(Shared(listener)), limits, Arc::new(DummyHandler));
+
+            let mut first = UnixStream::connect(&sock).await.unwrap();
+            let mut second = UnixStream::connect(&sock).await.unwrap();
+            assert!(answered(&mut first).await && answered(&mut second).await);
+            let mut third = UnixStream::connect(&sock).await.unwrap();
+            assert!(!answered(&mut third).await, "{total}/{per_uid}");
+
+            // A closed connection gives its slot back.
+            drop(first);
+            let mut freed = false;
+            for _ in 0..100 {
+                let mut next = UnixStream::connect(&sock).await.unwrap();
+                if answered(&mut next).await {
+                    freed = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(freed, "{total}/{per_uid}");
+            cancel.cancel();
+        }
+    }
+
+    struct Shared(Arc<UnixListener>);
+
+    #[async_trait::async_trait]
+    impl Accept for Shared {
+        async fn accept(&self) -> std::io::Result<UnixStream> {
+            Accept::accept(&*self.0).await
+        }
+    }
+
+    #[test]
+    fn one_uid_cannot_take_every_connection_by_default() {
+        let limits = IpcLimits::default();
+        assert!(limits.per_uid < limits.total);
+    }
+
+    #[tokio::test]
+    async fn an_idle_connection_is_closed() {
+        let dir = TempDir::new().unwrap();
+        let sock = dir.path().join("s");
+        let listener = Arc::new(UnixListener::bind(&sock).unwrap());
+        let limits = IpcLimits {
+            idle: Duration::from_millis(100),
+            ..IpcLimits::default()
+        };
+        let cancel = serve_with(Arc::new(Shared(listener)), limits, Arc::new(DummyHandler));
+        for sent in [&b""[..], b"{\"op\":"] {
+            let mut stream = UnixStream::connect(&sock).await.unwrap();
+            stream.write_all(sent).await.unwrap();
+            let mut buf = [0u8; 16];
+            let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await;
+            assert!(matches!(read, Ok(Ok(0))), "{sent:?}: {read:?}");
+        }
+        cancel.cancel();
     }
 }
