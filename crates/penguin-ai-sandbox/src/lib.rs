@@ -26,6 +26,8 @@ pub mod installer;
 pub mod ipc;
 pub mod metrics;
 pub mod module;
+#[cfg(target_os = "linux")]
+mod peer_uid;
 pub mod plugins;
 pub mod policy;
 pub mod store;

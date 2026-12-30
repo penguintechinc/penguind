@@ -76,18 +76,62 @@ impl Default for ProxyLimits {
     }
 }
 
+/// Looks up the UID of a connecting socket, given its address and ours.
+type PeerLookup = Arc<dyn Fn(SocketAddr, SocketAddr) -> Option<u32> + Send + Sync>;
+
+/// Who may connect to one proxy: the sandbox's owner and root. Loopback is
+/// open to every local user, so without this any of them could hold all the
+/// pre-login slots.
+#[derive(Clone)]
+struct PeerAccess {
+    owner_uid: u32,
+    lookup: PeerLookup,
+}
+
+impl PeerAccess {
+    /// The check for this platform. Only Linux can name a loopback peer's UID;
+    /// elsewhere the token is the only control.
+    fn for_owner(owner_uid: u32) -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            Some(Self {
+                owner_uid,
+                lookup: Arc::new(crate::peer_uid::peer_uid),
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = owner_uid;
+            None
+        }
+    }
+
+    /// A peer whose UID cannot be established is refused.
+    async fn permits(&self, peer: SocketAddr, local: SocketAddr) -> bool {
+        let lookup = Arc::clone(&self.lookup);
+        let uid = tokio::task::spawn_blocking(move || lookup(peer, local)).await;
+        matches!(uid, Ok(Some(uid)) if uid == self.owner_uid || uid == 0)
+    }
+}
+
 /// Failed proxy logins, shared by every proxy of a module: a total, plus the
 /// failures not yet reported in a summary event.
 #[derive(Debug, Default)]
 pub(crate) struct AuthFailures {
     total: AtomicU64,
     window: Mutex<(Option<Instant>, u64)>,
+    peers_refused: AtomicU64,
 }
 
 impl AuthFailures {
     /// Number of failed logins since start.
     pub(crate) fn total(&self) -> u64 {
         self.total.load(Ordering::Relaxed)
+    }
+
+    /// Connections closed because another user made them.
+    pub(crate) fn peers_refused(&self) -> u64 {
+        self.peers_refused.load(Ordering::Relaxed)
     }
 
     /// Counts one failure. Returns how many to report when a summary is due.
@@ -149,7 +193,11 @@ struct TunnelContext {
     tunnel_slots: Arc<Semaphore>,
 }
 
-/// Starts a loopback HTTP `CONNECT` egress proxy for `sandbox_id`.
+/// Starts a loopback HTTP `CONNECT` egress proxy for `sandbox_id`, owned by
+/// `owner_uid`.
+///
+/// On Linux a connection made by any UID but `owner_uid` or root, or by one
+/// that cannot be established, is closed before anything is read from it.
 ///
 /// Every outbound connection is:
 /// 1. Authenticated with the per-sandbox bearer token (`407` otherwise).
@@ -166,9 +214,10 @@ pub async fn start_egress_proxy(
     sandbox_id: String,
     policy: Arc<RwLock<EffectivePolicy>>,
     audit_tx: mpsc::Sender<AuditEvent>,
+    owner_uid: u32,
 ) -> Result<SandboxEgressProxy, AiSandboxError> {
     let (dropped, failures) = (Arc::default(), Arc::default());
-    start_egress_proxy_counting(sandbox_id, policy, audit_tx, dropped, failures).await
+    start_egress_proxy_counting(sandbox_id, policy, audit_tx, owner_uid, dropped, failures).await
 }
 
 /// [`start_egress_proxy`] with caller-owned dropped-event and failed-login
@@ -177,6 +226,7 @@ pub(crate) async fn start_egress_proxy_counting(
     sandbox_id: String,
     policy: Arc<RwLock<EffectivePolicy>>,
     audit_tx: mpsc::Sender<AuditEvent>,
+    owner_uid: u32,
     audit_dropped: Arc<AtomicU64>,
     auth_failures: Arc<AuthFailures>,
 ) -> Result<SandboxEgressProxy, AiSandboxError> {
@@ -188,6 +238,7 @@ pub(crate) async fn start_egress_proxy_counting(
         audit_dropped,
         auth_failures,
         limits,
+        PeerAccess::for_owner(owner_uid),
     )
     .await
 }
@@ -199,6 +250,7 @@ async fn start_egress_proxy_with(
     audit_dropped: Arc<AtomicU64>,
     auth_failures: Arc<AuthFailures>,
     limits: ProxyLimits,
+    access: Option<PeerAccess>,
 ) -> Result<SandboxEgressProxy, AiSandboxError> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let listen_addr = listener.local_addr()?;
@@ -225,7 +277,14 @@ async fn start_egress_proxy_with(
                 biased;
                 _ = loop_cancel.cancelled() => break,
                 res = listener.accept() => match res {
-                    Ok((stream, _peer)) => {
+                    Ok((stream, peer)) => {
+                        // Before a slot is taken. Dropping the stream closes it.
+                        if let Some(access) = &access
+                            && !access.permits(peer, listen_addr).await
+                        {
+                            shared.auth_failures.peers_refused.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
                         // Dropping the stream closes it: no task for the excess.
                         let Ok(permit) = Arc::clone(&preauth).try_acquire_owned() else {
                             continue;
@@ -1020,6 +1079,17 @@ pub fn start_policy_reloader<F>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn me() -> u32 {
+        #[cfg(unix)]
+        {
+            nix::unistd::geteuid().as_raw()
+        }
+        #[cfg(not(unix))]
+        {
+            1000
+        }
+    }
     use crate::policy::EndpointRule;
     use tempfile::TempDir;
 
@@ -1246,7 +1316,7 @@ mod tests {
         });
         let lock = Arc::new(RwLock::new(pol));
         let (tx, _rx) = mpsc::channel(AUDIT_CHANNEL_CAPACITY);
-        let proxy = start_egress_proxy("sbx-auth".to_string(), lock, tx)
+        let proxy = start_egress_proxy("sbx-auth".to_string(), lock, tx, me())
             .await
             .unwrap();
         assert_eq!(proxy.auth_token.len(), 64);
@@ -1299,7 +1369,7 @@ mod tests {
         });
         let lock = Arc::new(RwLock::new(pol));
         let (tx, _rx) = mpsc::channel(AUDIT_CHANNEL_CAPACITY);
-        let proxy = start_egress_proxy("sbx-stop".to_string(), lock, tx)
+        let proxy = start_egress_proxy("sbx-stop".to_string(), lock, tx, me())
             .await
             .unwrap();
         let mut c = TcpStream::connect(proxy.listen_addr).await.unwrap();
@@ -1346,7 +1416,7 @@ mod tests {
         });
         let lock = Arc::new(RwLock::new(pol));
         let (tx, mut rx) = mpsc::channel(AUDIT_CHANNEL_CAPACITY);
-        let proxy = start_egress_proxy("sbx-test".to_string(), lock, tx)
+        let proxy = start_egress_proxy("sbx-test".to_string(), lock, tx, me())
             .await
             .unwrap();
         let auth = format!("Proxy-Authorization: Bearer {}\r\n", proxy.auth_token);
@@ -1428,6 +1498,7 @@ mod tests {
             Arc::default(),
             Arc::default(),
             limits,
+            PeerAccess::for_owner(me()),
         )
         .await
         .unwrap();
@@ -1716,5 +1787,105 @@ mod tests {
         pol.filesystem.read_only = vec![root.display().to_string()];
         expand_version_manager_binaries(&mut pol, &root, None).unwrap();
         assert_eq!(pol.network.endpoints[0].binaries.len(), 1);
+    }
+
+    /// A proxy with `slots` pre-login slots, owned by UID 1000, where the UID
+    /// of a peer is whatever `lookup` says.
+    async fn proxy_seeing(
+        slots: usize,
+        lookup: PeerLookup,
+        failures: Arc<AuthFailures>,
+    ) -> SandboxEgressProxy {
+        let limits = ProxyLimits {
+            preauth_slots: slots,
+            ..ProxyLimits::default()
+        };
+        let (tx, _rx) = mpsc::channel(8);
+        start_egress_proxy_with(
+            "sbx-peer".to_string(),
+            Arc::default(),
+            tx,
+            Arc::default(),
+            failures,
+            limits,
+            Some(PeerAccess {
+                owner_uid: 1000,
+                lookup,
+            }),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// What the proxy answers to an unauthenticated CONNECT; empty if it
+    /// closed the connection without reading.
+    async fn answer(stream: &mut TcpStream) -> String {
+        let _ = stream.write_all(b"CONNECT a:443 HTTP/1.1\r\n\r\n").await;
+        let mut reply = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut reply)).await;
+        String::from_utf8_lossy(&reply).into_owned()
+    }
+
+    #[tokio::test]
+    async fn only_the_owner_and_root_get_as_far_as_the_login() {
+        for (uid, allowed) in [
+            (Some(1000), true),
+            (Some(0), true),
+            (Some(1001), false),
+            (None, false),
+        ] {
+            let failures = Arc::new(AuthFailures::default());
+            let proxy = proxy_seeing(4, Arc::new(move |_, _| uid), Arc::clone(&failures)).await;
+            let mut stream = TcpStream::connect(proxy.listen_addr).await.unwrap();
+            let reply = answer(&mut stream).await;
+            // The token is still required of everyone let in.
+            assert_eq!(
+                reply.starts_with("HTTP/1.1 407"),
+                allowed,
+                "{uid:?} {reply}"
+            );
+            assert_eq!(reply.is_empty(), !allowed, "{uid:?} {reply}");
+            assert_eq!(failures.peers_refused(), u64::from(!allowed), "{uid:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn another_users_connections_take_no_slot() {
+        // The owner's port is picked before connecting; everyone else is UID 1001.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let owner_port = socket.local_addr().unwrap().port();
+        let lookup: PeerLookup = Arc::new(move |peer, _| {
+            Some(if peer.port() == owner_port {
+                1000
+            } else {
+                1001
+            })
+        });
+        let proxy = proxy_seeing(2, lookup, Arc::default()).await;
+
+        let mut flood = Vec::new();
+        for _ in 0..16 {
+            flood.push(TcpStream::connect(proxy.listen_addr).await.unwrap());
+        }
+        let mut owner = socket.connect(proxy.listen_addr).await.unwrap();
+        assert!(answer(&mut owner).await.starts_with("HTTP/1.1 407"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_kernels_answer_is_used_on_a_real_connection() {
+        if me() == 0 {
+            // Root is allowed everywhere, so there is nothing to refuse.
+            return;
+        }
+        let (tx, _rx) = mpsc::channel(8);
+        for (owner, served) in [(me(), true), (me() + 1, false)] {
+            let proxy = start_egress_proxy("sbx-k".to_string(), Arc::default(), tx.clone(), owner)
+                .await
+                .unwrap();
+            let mut stream = TcpStream::connect(proxy.listen_addr).await.unwrap();
+            assert_eq!(!answer(&mut stream).await.is_empty(), served, "{owner}");
+        }
     }
 }

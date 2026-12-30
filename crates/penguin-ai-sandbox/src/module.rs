@@ -410,6 +410,10 @@ impl Module for AiSandboxModule {
         }
         let auth_failures = rt.auth_failures.total();
         detail.insert("proxy_auth_failures".to_string(), auth_failures.to_string());
+        detail.insert(
+            "proxy_peers_refused".to_string(),
+            rt.auth_failures.peers_refused().to_string(),
+        );
         if rt.audit_loss_unknown {
             detail.insert("audit_loss_unknown".to_string(), "true".to_string());
         }
@@ -1154,6 +1158,7 @@ impl IpcHandler for RuntimeIpcHandler {
                     sandbox_id.clone(),
                     Arc::clone(&self.rt.shared_policy),
                     audit_tx,
+                    peer_uid,
                     Arc::clone(&self.rt.audit_dropped),
                     Arc::clone(&self.rt.auth_failures),
                 )
@@ -1625,8 +1630,18 @@ fn runtime_bin_dir(rt: &ModuleRuntime) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    /// Stand-in peer UID for handler tests; the handler only compares it.
-    const TEST_OWNER_UID: u32 = 1000;
+    /// Peer UID for handler tests: this process's own, so that connections
+    /// the tests make to a sandbox's proxy come from its owner.
+    fn test_owner_uid() -> u32 {
+        #[cfg(unix)]
+        {
+            nix::unistd::geteuid().as_raw()
+        }
+        #[cfg(not(unix))]
+        {
+            1000
+        }
+    }
 
     use super::*;
     use penguin_sdk::{
@@ -1905,7 +1920,7 @@ policy:
 
         let resp = handler
             .handle(
-                TEST_OWNER_UID,
+                test_owner_uid(),
                 IpcRequest::RegisterSandbox {
                     sandbox_id: "sbx-proxy-1".to_string(),
                     agent: "claude".to_string(),
@@ -1927,7 +1942,7 @@ policy:
 
         let stop_resp = handler
             .handle(
-                TEST_OWNER_UID,
+                test_owner_uid(),
                 IpcRequest::UpdateSandboxState {
                     sandbox_id: "sbx-proxy-1".to_string(),
                     state: "stopped".to_string(),
@@ -1945,8 +1960,8 @@ policy:
         module.init(host).await.unwrap();
         let rt = module.rt().unwrap();
         let handler = RuntimeIpcHandler { rt: Arc::clone(rt) };
-        let owner = TEST_OWNER_UID;
-        let other = TEST_OWNER_UID + 1;
+        let owner = test_owner_uid();
+        let other = test_owner_uid() + 1;
 
         let register = |uid: u32, id: &str| {
             handler.handle(
@@ -2048,7 +2063,7 @@ policy:
         module.init(host).await.unwrap();
         let rt = module.rt().unwrap();
         let handler = RuntimeIpcHandler { rt: Arc::clone(rt) };
-        let owner = TEST_OWNER_UID;
+        let owner = test_owner_uid();
 
         let resp = handler
             .handle(
@@ -2275,7 +2290,7 @@ policy:
         let handler = RuntimeIpcHandler { rt: Arc::clone(rt) };
         let fs_resp = handler
             .handle(
-                TEST_OWNER_UID,
+                test_owner_uid(),
                 IpcRequest::CheckFsAccess {
                     path: "/etc/passwd".to_string(),
                 },
@@ -2285,7 +2300,7 @@ policy:
 
         let mcp_resp = handler
             .handle(
-                TEST_OWNER_UID,
+                test_owner_uid(),
                 IpcRequest::PlanMcpIsolation {
                     mode: crate::plugins::McpIsolationMode::Os,
                     extra_ro: vec!["/opt/docs".to_string()],
@@ -2298,7 +2313,7 @@ policy:
 
         let broker_resp = handler
             .handle(
-                TEST_OWNER_UID,
+                test_owner_uid(),
                 IpcRequest::BrokerCall {
                     request: penguin_sdk::BrokerRequest::GitSign {
                         payload: b"tree 123\n\nmsg".to_vec(),
@@ -2314,7 +2329,7 @@ policy:
 
         let registered = handler
             .handle(
-                TEST_OWNER_UID,
+                test_owner_uid(),
                 IpcRequest::RegisterSandbox {
                     sandbox_id: "sbx-1".to_string(),
                     agent: "claude".to_string(),
@@ -2326,7 +2341,7 @@ policy:
         assert!(matches!(registered, IpcResponse::Registered { .. }));
         let audit_resp = handler
             .handle(
-                TEST_OWNER_UID,
+                test_owner_uid(),
                 IpcRequest::RecordAudit {
                     events: vec![AuditEvent {
                         event_id: "00000000-0000-4000-8000-000000000099".to_string(),
@@ -2599,7 +2614,7 @@ policy:
         let handler = RuntimeIpcHandler {
             rt: Arc::clone(module.rt().unwrap()),
         };
-        handler.handle(TEST_OWNER_UID, req).await
+        handler.handle(test_owner_uid(), req).await
     }
 
     fn register(id: &str, agent: &str) -> IpcRequest {
@@ -3097,7 +3112,7 @@ policy:
             )
             .await
             .unwrap();
-        for (uid, expected) in [(TEST_OWNER_UID, 1), (TEST_OWNER_UID + 1, 0)] {
+        for (uid, expected) in [(test_owner_uid(), 1), (test_owner_uid() + 1, 0)] {
             let reply = ipc_as(&module, uid, IpcRequest::GetPolicy).await;
             let IpcResponse::Policy { snapshot } = reply else {
                 panic!("{reply:?}");
@@ -3117,7 +3132,7 @@ policy:
             ipc(&module, register("s-over", "claude")).await,
             IpcResponse::Error { .. }
         ));
-        proxy_of(ipc_as(&module, TEST_OWNER_UID + 1, register("s-other", "claude")).await);
+        proxy_of(ipc_as(&module, test_owner_uid() + 1, register("s-other", "claude")).await);
     }
 
     #[tokio::test]
@@ -3411,7 +3426,9 @@ policy:
         });
         let started = std::time::Instant::now();
         let record =
-            tokio::spawn(async move { handler.handle(TEST_OWNER_UID, audit("s-audit", 1)).await });
+            tokio::spawn(
+                async move { handler.handle(test_owner_uid(), audit("s-audit", 1)).await },
+            );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(
             started.elapsed() < std::time::Duration::from_secs(1),
