@@ -625,6 +625,16 @@ impl Module for AiSandboxModule {
                 })
             }
             "uninstall" => {
+                // Ending managed mode is an administrator action. Dispatch
+                // carries no caller identity, so a managed machine refuses
+                // uninstall outright rather than trusting any daemon-group
+                // member. Lifting this needs the SDK to pass the peer uid.
+                if rt.managed {
+                    return Err(ModuleError::new(
+                        "uninstall is refused on a managed machine: an administrator must \
+                         remove the managed policy first (dispatch has no caller identity)",
+                    ));
+                }
                 let _ = self.stop().await;
                 uninstall_runtime(&runtime_bin_dir(rt))
                     .map_err(|e| ModuleError::new(e.to_string()))?;
@@ -1849,5 +1859,23 @@ policy:
         assert!(snap.deny_reason.unwrap().contains("rejected"));
         // A rejected overlay must not leave the earlier, looser policy live.
         assert!(snap.policy.network.endpoints.is_empty());
+    }
+
+    #[tokio::test]
+    async fn uninstall_is_refused_on_a_managed_machine() {
+        let dir = TempDir::new().unwrap();
+        let secrets = Arc::new(TestSecrets::default());
+        let module = AiSandboxModule::new();
+        module
+            .init(host_with(&dir, &secrets, MANAGED_CFG))
+            .await
+            .unwrap();
+        let err = module
+            .dispatch(&["uninstall".to_string()], &HashMap::new(), &[])
+            .await
+            .expect_err("uninstall must be refused on a managed machine");
+        assert!(err.to_string().contains("administrator"), "{err}");
+        // The refusal happens before anything is stopped or removed.
+        assert!(policy_snapshot(&module).await.allow_new_sandboxes);
     }
 }
