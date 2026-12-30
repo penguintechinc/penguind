@@ -48,7 +48,7 @@ jobs:
       - name: test
         # Bound concurrent test threads to keep peak RSS within dal2-alpha-ci
         # runner pod limits.
-        run: cargo test --workspace --locked -- --test-threads=2
+        run: bash scripts/ci/annotate-test-failures.sh cargo test --workspace --locked -- --test-threads=2
       - name: smoke-test
         # Reuses this job's build (smoke-test depends on `build`); a separate
         # job would rebuild the whole workspace from scratch for no benefit.
@@ -197,7 +197,7 @@ jobs:
           echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
       - name: clippy penguin-ai-sandbox (warnings = errors)
         shell: bash
-        run: cargo clippy -p penguin-ai-sandbox --all-targets --locked -- -D warnings
+        run: bash scripts/ci/annotate-test-failures.sh cargo clippy -p penguin-ai-sandbox --all-targets --locked -- -D warnings
       - name: build penguin-ai-sandbox
         shell: bash
         run: cargo build -p penguin-ai-sandbox --locked

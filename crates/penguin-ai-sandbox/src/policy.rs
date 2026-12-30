@@ -1124,6 +1124,7 @@ fn expand_home(path: &str, home: Option<&str>) -> Option<String> {
 /// Longest path accepted from a request or a policy.
 const MAX_PATH_BYTES: usize = 4096;
 /// Symlinks followed while resolving one path.
+#[cfg(unix)]
 const MAX_SYMLINK_HOPS: usize = 40;
 
 /// Paths that mean something different in every process: resolving one here

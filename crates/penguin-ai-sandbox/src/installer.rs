@@ -1408,22 +1408,52 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn the_current_release_is_usable_at_every_moment_of_an_upgrade() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let (_tmp, bin, _, new, new_sha) = upgradable().await;
         let done = Arc::new(AtomicBool::new(false));
-        let (watched, stop) = (bin.join("current/runsc"), Arc::clone(&done));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (watched, stop, reads_bg) = (
+            bin.join("current/runsc"),
+            Arc::clone(&done),
+            Arc::clone(&reads),
+        );
         let watcher = std::thread::spawn(move || {
-            let mut missing = 0;
+            let mut errors = Vec::new();
             while !stop.load(Ordering::SeqCst) {
-                missing += usize::from(fs::read(&watched).is_err());
+                if let Err(err) = fs::read(&watched) {
+                    errors.push(err.to_string());
+                }
+                reads_bg.fetch_add(1, Ordering::SeqCst);
             }
-            missing
+            errors
         });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while reads.load(Ordering::SeqCst) < 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "watcher did not start reading"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
         for _ in 0..5 {
             install(&bin, &new, &new_sha).await.unwrap();
+            // Let the watcher complete two reads after each swap so a preempted
+            // thread cannot still hold release N-1 when the next upgrade deletes it.
+            let after = reads.load(Ordering::SeqCst);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while reads.load(Ordering::SeqCst) < after + 2 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "watcher stalled at {} reads (wanted {})",
+                    reads.load(Ordering::SeqCst),
+                    after + 2
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
         }
         done.store(true, Ordering::SeqCst);
-        assert_eq!(watcher.join().unwrap(), 0);
+        let errors = watcher.join().unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     /// The disk fills while the archive is being staged.
