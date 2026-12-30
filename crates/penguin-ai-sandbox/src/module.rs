@@ -83,6 +83,9 @@ async fn install_runtime(
 
 /// How long `stop` spends storing events the proxies had already queued.
 const AUDIT_DRAIN_DEADLINE: Duration = Duration::from_secs(5);
+/// How long the sink then waits to save the drop count. With the drain, within
+/// [`TASK_STOP_DEADLINE`].
+const AUDIT_FLUSH_DEADLINE: Duration = Duration::from_secs(2);
 const MODULE_NAME: &str = "penguin-ai-sandbox";
 const MODULE_VERSION: &str = "0.1.0";
 /// Secret written once a managed policy is accepted. Its presence keeps the
@@ -316,16 +319,7 @@ impl Module for AiSandboxModule {
         let audit_rt = Arc::clone(&rt);
         let audit_cancel = cancel.clone();
         let sink = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = audit_cancel.cancelled() => break,
-                    maybe_ev = rx.recv() => {
-                        let Some(ev) = maybe_ev else { break };
-                        record_proxy_event(&audit_rt, ev).await;
-                    }
-                }
-            }
-            drain_audit(&audit_rt, rx).await;
+            sink_audit(&audit_rt, rx, audit_cancel).await;
         });
         self.tasks.lock().await.push(sink);
 
@@ -1509,34 +1503,75 @@ async fn record_proxy_event(rt: &ModuleRuntime, event: AuditEvent) {
     let _ = enqueue_audit(rt, vec![event]).await;
 }
 
-/// Stores what the proxies had already queued, within a deadline, counting
-/// anything left behind.
-async fn drain_audit(rt: &ModuleRuntime, mut rx: mpsc::Receiver<AuditEvent>) {
-    rx.close();
-    let drain = async {
+/// Stores the proxies' events until `stopping`, then what they had already
+/// queued. Both end [`AUDIT_DRAIN_DEADLINE`] after `stopping`, whatever the
+/// queue is doing; what is left is counted as dropped.
+async fn sink_audit(
+    rt: &ModuleRuntime,
+    mut rx: mpsc::Receiver<AuditEvent>,
+    stopping: CancellationToken,
+) {
+    let deadline = async {
+        stopping.cancelled().await;
+        tokio::time::sleep(AUDIT_DRAIN_DEADLINE).await;
+    };
+    let store = async {
+        loop {
+            tokio::select! {
+                _ = stopping.cancelled() => break,
+                maybe_event = rx.recv() => {
+                    let Some(event) = maybe_event else { break };
+                    record_proxy_event(rt, event).await;
+                }
+            }
+        }
+        rx.close();
         while let Some(event) = rx.recv().await {
             record_proxy_event(rt, event).await;
         }
     };
-    if tokio::time::timeout(AUDIT_DRAIN_DEADLINE, drain)
-        .await
-        .is_err()
-    {
-        rt.audit_dropped
-            .fetch_add(rx.len() as u64, Ordering::Relaxed);
+    tokio::select! {
+        biased;
+        _ = store => {}
+        _ = deadline => {}
     }
-    let queue = Arc::clone(&rt.audit_queue).lock_owned().await;
-    let flushed = tokio::task::spawn_blocking(move || queue.flush()).await;
-    if !matches!(flushed, Ok(Ok(()))) {
-        tracing::warn!(?flushed, "failed to persist the audit drop count");
+    rx.close();
+    count_lost(rt, rx.len() as u64);
+    let flush = async {
+        let queue = Arc::clone(&rt.audit_queue).lock_owned().await;
+        tokio::task::spawn_blocking(move || queue.flush()).await
+    };
+    match tokio::time::timeout(AUDIT_FLUSH_DEADLINE, flush).await {
+        Ok(Ok(Ok(()))) => {}
+        failed => tracing::warn!(?failed, "failed to persist the audit drop count"),
+    }
+}
+
+fn count_lost(rt: &ModuleRuntime, events: u64) {
+    rt.audit_dropped.fetch_add(events, Ordering::Relaxed);
+    rt.metrics.audit_dropped_total.inc_by(events);
+}
+
+/// Counts events as dropped if whoever waits to store them gives up.
+struct Unstored<'a> {
+    rt: &'a ModuleRuntime,
+    events: u64,
+}
+
+impl Drop for Unstored<'_> {
+    fn drop(&mut self) {
+        count_lost(self.rt, self.events);
     }
 }
 
 /// Appends `events` to the audit queue on a blocking thread: a full queue
 /// rewrites and syncs its log, which must not stall the async runtime.
 async fn enqueue_audit(rt: &ModuleRuntime, events: Vec<AuditEvent>) -> Result<(), String> {
-    let mut queue = Arc::clone(&rt.audit_queue).lock_owned().await;
     let count = events.len() as u64;
+    let mut unstored = Unstored { rt, events: count };
+    let mut queue = Arc::clone(&rt.audit_queue).lock_owned().await;
+    // From here the blocking thread keeps them, awaited or not.
+    unstored.events = 0;
     let written = tokio::task::spawn_blocking(move || {
         let before = queue.dropped();
         let mut failure = None;
@@ -3887,6 +3922,34 @@ policy:
         }
         module.stop().await.unwrap();
         assert_eq!(detail(&module, "audit_queue_depth").await.unwrap(), "300");
+    }
+
+    /// The queue is stuck, as behind a hung disk. `stop` still returns, and
+    /// every event, the one already taken included, is counted.
+    #[tokio::test]
+    async fn a_stuck_audit_queue_loses_nothing_silently_and_does_not_block_stop() {
+        let dir = TempDir::new().unwrap();
+        let module = started(&dir, "").await;
+        let rt = Arc::clone(module.rt().unwrap());
+        let stuck = Arc::clone(&rt.audit_queue).lock_owned().await;
+        let tx = rt.audit_tx.lock().await.clone().unwrap();
+        let IpcRequest::RecordAudit { events } = audit("s-audit", 10) else {
+            unreachable!()
+        };
+        for event in events {
+            tx.try_send(event).unwrap();
+        }
+        // Let the sink take the first one.
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        drop(tx);
+        tokio::time::timeout(TASK_STOP_DEADLINE - Duration::from_secs(1), module.stop())
+            .await
+            .expect("stop is blocked by the audit queue")
+            .unwrap();
+        assert_eq!(rt.audit_dropped.load(Ordering::Relaxed), 10);
+        drop(stuck);
     }
 
     #[tokio::test]
