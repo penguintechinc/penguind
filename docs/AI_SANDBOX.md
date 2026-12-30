@@ -100,7 +100,8 @@ names a process the daemon can see.
   process given the same pid is not taken for it. A pidfd is not used: it cannot
   be kept across a daemon restart.
 - When that process ends, the sandbox is marked stopped and its proxy closed.
-  The id stays in `stop_sandbox_ids` until its owner reports it `stopped`, in
+  The id stays in `stop_sandbox_ids` (the newest 100 such ids of each user are
+  kept) until its owner reports it `stopped`, in
   case only the registered process ended. Until then another UID cannot take
   the id.
 - A record of an earlier boot is marked stopped and owes no such report.

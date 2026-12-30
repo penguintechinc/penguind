@@ -1,7 +1,7 @@
 //! Durable on-disk state for `penguin-ai-sandbox`: cached policy/sync state,
 //! bounded audit queue, and sandbox inventory.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -735,22 +735,36 @@ impl SandboxInventory {
         ended.into_iter().map(|(id, _)| id).collect()
     }
 
-    /// Forgets all but the `keep` most recently started stopped records, those
-    /// still owed a stop request last.
+    /// Forgets all but the `keep` most recently started stopped records. Those
+    /// still owed a stop request are counted apart and for each owner, so that
+    /// one user cannot push another's out.
     /// Returns whether anything was removed.
     pub fn prune_stopped(&mut self, keep: usize) -> bool {
-        let mut stopped: Vec<(bool, String, String)> = self
+        let mut stopped: Vec<(&str, &str, Option<Option<u32>>)> = self
             .entries
             .values()
             .filter(|r| r.state == "stopped")
-            .map(|r| (r.pending_stop, r.started_at.clone(), r.sandbox_id.clone()))
+            .map(|r| {
+                let owed_to = r.pending_stop.then_some(r.owner_uid);
+                (r.started_at.as_str(), r.sandbox_id.as_str(), owed_to)
+            })
             .collect();
-        stopped.sort();
-        let excess = stopped.len().saturating_sub(keep);
-        for (_, _, sandbox_id) in stopped.into_iter().take(excess) {
-            self.entries.remove(&sandbox_id);
+        // Newest first.
+        stopped.sort_unstable_by(|a, b| b.cmp(a));
+        let mut kept: HashMap<Option<Option<u32>>, usize> = HashMap::new();
+        let excess: Vec<String> = stopped
+            .into_iter()
+            .filter(|(_, _, owed_to)| {
+                let count = kept.entry(*owed_to).or_default();
+                *count += 1;
+                *count > keep
+            })
+            .map(|(_, id, _)| id.to_string())
+            .collect();
+        for id in &excess {
+            self.entries.remove(id);
         }
-        excess > 0
+        !excess.is_empty()
     }
 
     /// Number of `uid`'s sandboxes that are not yet stopped.
@@ -915,6 +929,37 @@ mod tests {
         assert!(loaded.get("s-0004").is_none());
         assert!(loaded.get("s-0005").is_some());
         assert!(loaded.get("s-9000").is_some());
+    }
+
+    #[test]
+    fn owed_stop_requests_are_capped_for_each_owner() {
+        let mut inv = SandboxInventory::default();
+        let record = |id: String, owner: u32, n: usize, owed: bool| SandboxRecord {
+            sandbox_id: id,
+            agent: "claude".to_string(),
+            state: "stopped".to_string(),
+            started_at: format!("2026-12-26T10:00:{n:02}Z"),
+            pid: None,
+            pending_stop: owed,
+            owner_uid: Some(owner),
+            boot_id: None,
+            pid_seen: false,
+            pid_started: None,
+        };
+        // The quiet user's one record is the oldest of all.
+        inv.upsert(record("quiet".to_string(), 2, 0, true));
+        for n in 1..=5 {
+            inv.upsert(record(format!("busy-{n}"), 1, n, true));
+            inv.upsert(record(format!("done-{n}"), 1, n, false));
+        }
+        assert!(inv.prune_stopped(3));
+        let left: Vec<_> = inv.list().iter().map(|r| r.sandbox_id.clone()).collect();
+        assert_eq!(
+            left,
+            [
+                "busy-3", "busy-4", "busy-5", "done-3", "done-4", "done-5", "quiet"
+            ]
+        );
     }
 
     #[test]
