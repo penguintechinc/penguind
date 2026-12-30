@@ -1,12 +1,10 @@
-//! Independent, cryptographically-verified installer and remover for the local
-//! gVisor runtime (`runsc` from upstream gVisor on Linux, `sentrydarwin` from
-//! `mrene/gvisor` on macOS, and Ubuntu-on-WSL2 guidance on Windows) plus agent
-//! wrapper shims.
+//! Installer, verifier and remover for the pinned gVisor runtime (`runsc` on
+//! Linux) and the agent wrapper shims.
 //!
-//! Uses immutable pinned references (SHA-256 tarballs on Linux, pinned commit
-//! SHA on `mrene/gvisor` for macOS) matching
-//! `experiments/gvisor-sandbox/scripts/setup-gshell.sh`. Never fetches mutable
-//! `latest`/`main` refs without verification.
+//! The only runtime accepted is the one in the archive whose SHA-256 is
+//! compiled in here. Releases live side by side under `releases/`, and the
+//! `current` link names the one in use. macOS has no pinned binary and is
+//! refused; on Windows the runtime belongs inside WSL2.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -522,12 +520,10 @@ pub fn inspect_linux_runtime(
 
 /// Installs the gVisor runtime for `target` into `bin_dir`.
 ///
-/// - **Linux**: downloads (or reads from `asset_dir`) `gvisor.tar.bz2`,
-///   verifies SHA-256, and installs `runsc` + `gvisor-bin/*`.
-/// - **macOS**: verifies offline `sentrydarwin` + `sentrydarwin.sha256` from
-///   `asset_dir`, or clones `mrene/gvisor` at pinned `SENTRYDARWIN_COMMIT`,
-///   builds via `nix` or `bazel`, and ad-hoc codesigns with Hypervisor.framework
-///   entitlements.
+/// - **Linux**: downloads (or copies from `asset_dir`) `gvisor.tar.bz2`,
+///   verifies its SHA-256, and installs it as a new release. Without `force`,
+///   an install that already verifies is left alone.
+/// - **macOS**: refused, as there is no pinned binary.
 /// - **Windows**: fails with [`WINDOWS_WSL_RECOMMENDATION`].
 pub async fn install_gvisor_runtime(
     bin_dir: &Path,

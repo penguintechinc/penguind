@@ -57,8 +57,9 @@ pub struct ModuleConfig {
     /// Group given to the socket. See `user_socket_path`.
     #[serde(default)]
     pub socket_gid: Option<u32>,
-    /// Directory where `runsc`, helper binaries, and `g<agent>` wrappers are
-    /// installed (defaults to `<data_dir>/bin`).
+    /// Directory holding the runtime releases and `g<agent>` wrappers
+    /// (defaults to `<data_dir>/bin`). Neither it nor anything checked inside
+    /// may be writable by another user.
     pub runtime_bin_dir: Option<String>,
     /// Optional directory containing pre-staged `gvisor.tar.bz2` (still
     /// SHA256-verified before extraction).

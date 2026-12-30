@@ -2,9 +2,9 @@
 //! core and `penguin-ai-sandbox`.
 //!
 //! Ensures sandboxed modules only invoke the narrow host capabilities granted
-//! to their module identity (no cross-module privilege escalation), validates
-//! git-sign payloads and hook-config paths, and provides Linux `runsc`, macOS
-//! `sentrydarwin`, and Windows WSL2 Ubuntu launch plans.
+//! to their module identity (no cross-module privilege escalation). No host
+//! operation is performed by this build: requests are checked and refused, and
+//! only a Linux `runsc` or Windows WSL2 launch plan is returned.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};

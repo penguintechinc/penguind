@@ -1,20 +1,52 @@
 # penguin-ai-sandbox
 
-The `penguin-ai-sandbox` module runs agent processes inside gVisor (`runsc`) on
-Linux, through `sentrydarwin` on macOS when a pinned build exists, and refuses
-to run where it has none. The user-side client (webui, CLI, MCP) talks to
-penguind's hub-api, which talks to this module over a Unix socket.
+The `penguin-ai-sandbox` module holds the policy, egress proxies, audit queue
+and pinned gVisor (`runsc`) runtime for sandboxed AI agents.
+
+**No launcher exists.** Nothing runs a sandbox through this module yet, on any
+operating system. The module answers requests from a per-user component; that
+component, or a launcher, has to start and confine the process.
+
+- The per-user component talks to the module over a Unix socket.
+- Configuration, including the managed policy, comes from penguind through
+  `HostServices::config()`; penguind's hub-api supplies it. The module has no
+  server connection of its own.
+- Commands such as `status`, `setup` and `plugin` reach it through penguind's
+  command dispatch.
+
+## Platforms
+
+| OS | State |
+|---|---|
+| Linux (x86_64, aarch64) | Runtime pinned and installable. |
+| macOS | The module runs, but no runtime is pinned, so every registration is refused. |
+| Windows | The binary prints that it runs inside WSL2 and exits non-zero. |
 
 ## Settings
 
+An unknown key is refused.
+
 | Setting | Default | Meaning |
 |---|---|---|
+| `mode` | `auto` | `auto`, `managed` or `unmanaged`. |
+| `policy` | unset | The managed policy (`version: 1`). |
+| `policy_etag` | unset | Its version, 64 lowercase hex characters; shown in `status`. |
+| `local_policy_path` | unset | Policy file for an unmanaged machine. |
+| `local_overlays` | empty | Overlay files; they may only tighten. |
 | `user_socket_path` | unset | Socket path (mode 0660). Unset: a `penguin-ai-sandbox` directory (see below). |
 | `allowed_uids` | empty | UIDs that may connect. Empty means only the UID the module runs as. Root is not implied. |
 | `socket_gid` | unset | Group given to the socket. |
-| `runtime_bin_dir` | unset | Where `runsc`, helpers and `g<agent>` wrappers are installed. |
-| `runtime_asset_dir` | unset | Directory with a pre-staged gVisor archive (no download). |
-| `auto_install_runtime` | false | Install the pinned runtime on start if it is missing or does not verify. |
+| `runtime_bin_dir` | `<data_dir>/bin` | Where the runtime releases and `g<agent>` wrappers are installed. |
+| `runtime_asset_dir` | unset | Directory holding `gvisor.tar.bz2`, used instead of downloading. |
+| `auto_install_runtime` | `true` | Install the pinned runtime on start if it is missing or does not verify. |
+| `audit_queue_capacity` | 10000 | Audit events kept on disk; at least 1. |
+| `audit_queue_max_bytes` | 67108864 | Bytes of audit events kept on disk; at least 1. |
+| `plugins_enabled` | `true` | Allow plugins and their harnesses. |
+| `allowed_plugins` | unset | Plugin names allowed; unset allows any. |
+| `disabled_harnesses` | empty | Harness names refused. |
+| `mcp_isolation_mode` | `host` | `host` or `os`. |
+
+## The socket
 
 For a user other than the module's own user to connect, the socket path must be
 traversable by that user, `socket_gid` must be a group the user belongs to, and
@@ -27,39 +59,111 @@ Only one instance serves a socket path: a `<socket>.lock` file beside it is
 held while serving and stays on disk. A socket that something still listens on
 is never removed.
 
-### Default socket directory
-
 When `user_socket_path` is unset, the socket goes in a `penguin-ai-sandbox`
 directory, in this order:
 
-1. systemd `RuntimeDirectory=`, if set;
-2. `XDG_RUNTIME_DIR`, only for a non-root service that serves only its own user;
+1. under systemd's `RUNTIME_DIRECTORY`, if set;
+2. under `XDG_RUNTIME_DIR`, only for a non-root service with `allowed_uids` empty;
 3. `/run/penguin-ai-sandbox` (`/var/run/penguin-ai-sandbox` on macOS).
 
-A non-root service in case 3 must be able to create that directory. It is
-created with traversal for the sandbox's user and is writable only by the service.
+A non-root service in case 3 must be able to create that directory. The service
+creates it mode 0755.
 
-## Sandboxes, connections and shutdown
+IPC connections are capped at 64 in total and 16 per UID, and idle ones are
+closed after 60 seconds. A failing `accept` is retried and shows as degraded.
 
-- Each sandbox's egress proxy admits only the registering user or root
-  (Linux; elsewhere the proxy token is the only check).
-- A UID holds at most 64 sandboxes that are not stopped. A record is marked
-  stopped on its own only when it was made in an earlier boot, or the process
-  registered with it no longer exists. The `pid` must therefore be the process
-  that lives as long as the sandbox.
-- IPC connections are capped at 64 in total and 16 per UID, and idle ones are
-  closed after 60 seconds. A failing `accept` is retried and shows as degraded.
-- Filesystem checks run on 8 threads, at most 2 per UID. A check stuck past
-  its deadline is refused and shows in health as degraded.
-- `stop` waits a bounded time for requests, installs and queued audit events.
-  Events a stuck queue cannot take are counted as dropped. `uninstall` waits
-  for an install that is still writing. A later start installs again if
-  `auto_install_runtime` is on.
-- In an audit batch, events for sandboxes the sender does not own are refused
-  and counted. The rest are stored and the reply is an error saying how many
-  were refused, so do not resend the whole batch.
+## Sandboxes
 
-## Local policy files
+`RegisterSandbox` is refused unless all of these hold: the id and agent are
+valid and the policy allows the agent, the runtime verifies (below), and `pid`
+names a process the daemon can see.
+
+- **`pid` must be the process that lives as long as the sandbox**, not a wrapper
+  or shell that exits while the sandbox runs on. When that process ends, the
+  sandbox is marked stopped and its proxy closed. The daemon records the
+  process's start time with the pid (Linux), so a later process given the same
+  pid is not taken for it. A client in another PID namespace cannot name one.
+- A record is otherwise marked stopped on its own only when it was made in an
+  earlier boot.
+- A UID holds at most 64 sandboxes that are not stopped.
+- The reply carries the egress proxy's address and a token. The proxy demands
+  the token, and on Linux admits only the registering user or root.
+
+`CheckFsAccess` decides for the caller's own home, taken from the peer UID. Use
+the `resolved_path` it returns; do not open the path you sent.
+
+`stop` waits a bounded time for requests, installs and queued audit events.
+Events a stuck queue cannot take are counted as dropped. Filesystem checks run
+on 8 threads, at most 2 per UID; a check stuck past its deadline is refused and
+shows in health as degraded.
+
+## Audit batches
+
+`RecordAudit` replies `ok` with `audit: {accepted, refused, refused_positions}`.
+Do not send the accepted events again. Events are refused when the sender does
+not own the sandbox, when one is too large for the queue, or when its write
+fails. The reply is an error only when nothing was stored. One event with an
+invalid field refuses the whole batch, so nothing from it is stored.
+
+## The gVisor runtime
+
+### Install
+
+`setup` installs the pinned release; `setup --force` reinstalls it. The same
+happens on start when `auto_install_runtime` is on (unless the
+`ai-sandbox.disable-auto-install` flag is set). Without network access, put the
+release's `gvisor.tar.bz2` in `runtime_asset_dir`; it is checked against the pin
+like a download.
+
+```
+<runtime_bin_dir>/
+  releases/<release>-<id>/   gvisor.tar.bz2  runsc  gvisor-bin/
+  current -> releases/<release>-<id>
+```
+
+A release is built and verified beside the ones in use, then taken into use by
+replacing the `current` link. A failed or interrupted install leaves the old one
+as it was, and the next install removes what it left. The replaced release is
+kept until the install after. `setup`, the automatic install and `uninstall`
+share one lock within the daemon. `uninstall` removes the releases, the link,
+leftovers and wrappers, and reports whatever it could not remove. It is refused
+on a managed machine.
+
+A newer daemon with a newer pin accepts only the new release: until that is
+installed, registrations are refused.
+
+### Verification
+
+The pinned archive digest is compiled in (`installer.rs`). The installed archive
+is kept, checked against the pin, and the expected hash of every file is derived
+from it. Nothing else written beside the runtime is trusted. The check refuses:
+
+- a missing or different archive, `runsc` or helper;
+- an extra entry in the release directory or `gvisor-bin`;
+- a link in place of any of them (`current` is the only link allowed);
+- `runtime_bin_dir`, or anything checked inside it, owned by someone other than
+  the module's user or root, or writable by group or others. Directories above
+  `runtime_bin_dir` are not checked.
+
+It runs when the module starts, on every registration, after `setup` and every
+30 seconds. Files are hashed again only when their inode, size, mtime, ctime,
+mode or owner changed. `status` and `health` show the last result.
+
+**Sandboxes already registered when a check fails are left running.** Their
+proxies keep enforcing the current policy; only new registrations are refused,
+and health is degraded. End them with `stop <sandbox_id>` if you distrust them.
+
+### Open question for the launcher
+
+The default `runtime_bin_dir` is inside the module's data directory, which
+penguind creates mode 0700. Components running as other users cannot reach
+`runsc` there. Whether the launcher runs it as the module's user, or
+`runtime_bin_dir` must point somewhere world-readable, is not decided.
+
+## Policy
+
+On a managed machine a policy with no `harnesses` refuses every agent, and one
+with no `mcp_servers` allows no MCP server.
 
 Replace policy and overlay files atomically: write a temporary file in the same
 directory, then rename it over the old one. A file half written in place can
@@ -73,55 +177,78 @@ rejected takes effect at once. A managed machine gets no grace period.
 ## MCP isolation plans
 
 `PlanMcpIsolation` returns a plan; nothing in this module applies it, and the
-plan reports itself as not enforced. On a managed machine the request must name
-a `server` listed in `mcp_servers`, ports must be among the policy's endpoints,
-and every path must be a grant the policy allows.
+plan reports itself as not enforced. An extra path may not reach a secret
+directory (`.ssh`, `.gnupg`, `.aws`, `.kube`, `.config/gh`, `.config/gshell`,
+`.config/gcloud`, `.docker`, `.netrc`, `.git-credentials`) of any user or of
+root. Users are those in `/etc/passwd` and the directories in `/home` and
+`/Users`. On a managed machine the request must name a `server` listed in
+`mcp_servers`, ports must be among the policy's endpoints, and every path must
+be a grant the policy allows.
 
-## External plugins
+## Plugins
 
-penguind serves each external plugin its own `HostService` connection, so
-`penguin-sdk` plugins can start. A plugin still runs as the daemon's user: the
-connection limits what it is handed, not what that user can read.
+Plugin manifests are checked on `plugin install` and again each time they are
+loaded. A stored entry that fails is disabled, cannot be enabled, and is listed
+under `plugin_warnings` in `status`; the others work. Only the hash of the
+manifest is recorded. No plugin binary is hashed. Harnesses from plugins are
+ignored on managed machines.
 
-## Runtime verification
+penguind serves each external penguind plugin its own `HostService` connection.
+A plugin still runs as the daemon's user: the connection limits what it is
+handed, not what that user can read.
 
-- Linux: the pinned gVisor archive digest lives in `installer.rs`. A
-  `runtime-manifest.json` written last by the installer records the release,
-  the verified archive digest and a SHA-256 for every installed file. The
-  runtime is reported installed only when the manifest and pin match and every
-  file re-hashes to its recorded value. A mismatch refuses sandboxes.
-- macOS: no pinned binary hash exists in this build, so the runtime is refused.
-  A checksum file beside the binary is never trusted.
-- Windows: gVisor is not run natively. Use WSL2 (Ubuntu).
+## Host broker
 
-Limitation: the per-file hashes in the manifest come from the verified archive.
-They are not separate pinned constants, so a process that can write
-`bin_dir` can also rewrite the manifest.
+Only the `SandboxExec` launch plan succeeds, and not on macOS. `GitSign`,
+`HostConfigPatch`, `McpGateway`, `DnsForward` and `TunnelNet` return "not
+supported", and `broker capabilities` does not list them.
 
-## Breaking changes in this batch
+## Breaking changes
 
-- `CheckFsAccess` no longer accepts `home_dir`. The caller's home comes from the
-  kernel-checked peer UID. An unknown home is denied.
-- Broker operations this build does not perform (`GitSign`, `HostConfigPatch`,
-  `McpGateway`, `DnsForward`, `TunnelNet`) return a "not supported" error
-  instead of success.
-- Plugin manifests are validated on install: name, bare binary, safe dot
-  directory, and no builtin harness name or `builtin: true`.
-- MCP paths that reach secret directories (`~/.ssh`, and similar) are refused.
-- macOS runtime installs are refused, and a Linux runtime without a
-  manifest is no longer reported installed. Existing installs must be
-  reinstalled (`install` with force).
+Daemon-wide:
 
-- `RegisterSandbox` requires `pid`, a running process the daemon can see.
-- A policy resource limit (`cpus`, `mem_mib`, `pids_max`, `nofile`) of 0 is
-  refused.
+- A module config file that is not a YAML mapping now fails that module's load,
+  as does one that fails the module's schema, for every module with a schema.
+  Neither starts on defaults.
+
+This module:
+
+- Config keys `max_stale_s` and `hot_reload_interval_s` are refused, as is any
+  unknown key.
+- Metrics `sync_total` and `sync_latency_seconds` are removed.
+- New settings `allowed_uids`, `socket_gid`, `user_socket_path`; only the
+  module's own UID connects by default.
+- A managed policy without `harnesses` refuses all agents; an empty MCP server
+  list denies all servers.
+- `mode: unmanaged` on a machine under a managed policy refuses new sandboxes.
+- Overlay and path rules are stricter: overlays never widen access, and paths
+  through `/proc`, `/sys` or `/dev/fd` are refused.
+- The egress proxy requires its token.
+- `CheckFsAccess` no longer accepts `home_dir`.
+- `RegisterSandbox` requires `pid`, alive and visible to the daemon, and a
+  verified runtime.
+- A resource limit (`cpus`, `mem_mib`, `pids_max`, `nofile`) of 0 is refused.
+- `PlanMcpIsolation` requires `server` on a managed machine, and refuses more
+  secret paths, of every user.
+- Policy files: a broken one is covered for 10 seconds on unmanaged machines
+  only (above). A socket that allowed users cannot reach is an error.
+- `RecordAudit` replies `ok` with counts for a partly refused batch. The wire
+  format of `ok` is unchanged apart from the added `audit` field; in Rust,
+  `IpcResponse::Ok` is now a struct variant.
+- Broker operations listed above fail instead of reporting success.
+- Runtime installs use the `releases/` layout. An earlier flat install is not
+  accepted: run `setup`, or let the automatic install do it.
+- macOS runtime installs are refused.
+- Plugin manifests are validated; stored ones that fail are disabled.
 
 ## Limits
 
-- There is no launcher. Callers must go through `CheckFsAccess` and use the
-  `resolved_path` it returns. Do not open the path you sent.
-- Plugin binaries recorded at install are not re-hashed before each run.
 - Events the egress proxies dropped are counted in memory and saved with the
   audit queue; a crash loses the counts not yet saved.
-- CI builds and tests the crate on Linux, macOS and Windows (`ai-sandbox-platforms`
-  in `.github/workflows/ci.yml`). This has not been run on those platforms yet.
+- Verification unpacks the archive under the system temporary directory, which
+  needs room for the runtime.
+- The install assumes `runsc` at the top of the archive (or under `gvisor/`) and
+  plain files in `gvisor-bin/`; other entries are not installed.
+- CI lints, builds and tests the crate on Linux, macOS and Windows
+  (`ai-sandbox-platforms` in `.github/workflows/ci.yml`). This has not been run
+  on those platforms yet.
