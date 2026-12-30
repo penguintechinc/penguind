@@ -3086,6 +3086,49 @@ policy:
     }
 
     #[tokio::test]
+    async fn a_refusing_policy_refuses_registration_of_an_allowed_harness() {
+        // Unmanaged, so the harness itself is allowed: only the refusal of new
+        // sandboxes stands in the way.
+        let dir = TempDir::new().unwrap();
+        let module = module_with(&dir, &Arc::default(), "local_policy_path: /nonexistent\n").await;
+        let reply = ipc(&module, register("s-new", "claude")).await;
+        let IpcResponse::Error { message } = reply else {
+            panic!("{reply:?}");
+        };
+        assert!(message.contains("invalid"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_reported_stopped_loses_its_proxy_and_a_stopping_one_cannot_resume() {
+        let dir = TempDir::new().unwrap();
+        let module = module_with(&dir, &Arc::default(), "audit_queue_capacity: 8\n").await;
+        let update = |state: &str| IpcRequest::UpdateSandboxState {
+            sandbox_id: "s-end".to_string(),
+            state: state.to_string(),
+        };
+        let (address, _) = proxy_of(ipc(&module, register("s-end", "claude")).await);
+        assert!(matches!(
+            ipc(&module, update("stopped")).await,
+            IpcResponse::Ok
+        ));
+        assert!(refuses_connections(&address).await);
+
+        proxy_of(ipc(&module, register("s-end", "claude")).await);
+        module
+            .dispatch(
+                &["stop".to_string()],
+                &HashMap::new(),
+                &["s-end".to_string()],
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            ipc(&module, update("running")).await,
+            IpcResponse::Error { .. }
+        ));
+    }
+
+    #[tokio::test]
     async fn status_reports_the_audit_dropped_count() {
         let dir = TempDir::new().unwrap();
         let module = module_with(&dir, &Arc::default(), "audit_queue_capacity: 1\n").await;
