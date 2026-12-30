@@ -309,7 +309,7 @@ This module:
   audit queue; a crash loses the counts not yet saved.
 - Verification unpacks the archive under the system temporary directory, which
   needs room for the runtime.
-- The install assumes `runsc` at the top of the archive (or under `gvisor/`) and
+- The install assumes `runsc` at the top of the archive and
   plain files in `gvisor-bin/`; other entries are not installed.
 - CI lints, builds and tests the crate on Linux, macOS and Windows
   (`ai-sandbox-platforms` in `.github/workflows/ci.yml`). This has not been run

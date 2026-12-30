@@ -493,8 +493,12 @@ fn extract_pinned(
 
 /// The runtime files of an extracted archive: `runsc` and the helpers.
 fn extracted_files(root: &Path) -> Result<BTreeMap<String, PathBuf>, AiSandboxError> {
-    let runsc = find_runsc_binary(root)
-        .ok_or_else(|| mismatch("runsc binary not found inside gVisor archive".to_string()))?;
+    let runsc = root.join("runsc");
+    if !runsc.is_file() {
+        return Err(mismatch(
+            "no runsc at the top of the gVisor archive".to_string(),
+        ));
+    }
     let mut files = BTreeMap::from([("runsc".to_string(), runsc)]);
     let helpers = root.join(HELPER_DIR);
     if fs::symlink_metadata(&helpers).is_ok_and(|m| m.is_dir()) {
@@ -1096,18 +1100,6 @@ async fn download_file(url: &str, dest: &Path) -> Result<(), AiSandboxError> {
     Ok(())
 }
 
-fn find_runsc_binary(extract_dir: &Path) -> Option<PathBuf> {
-    let direct = extract_dir.join("runsc");
-    if direct.is_file() {
-        return Some(direct);
-    }
-    let nested = extract_dir.join("gvisor").join("runsc");
-    if nested.is_file() {
-        return Some(nested);
-    }
-    None
-}
-
 fn write_exec_script(dst: &Path, bytes: &[u8]) -> Result<(), AiSandboxError> {
     use rand::RngCore;
     use std::io::Write;
@@ -1218,6 +1210,16 @@ mod tests {
             matches!(result, Err(AiSandboxError::Unavailable(_))),
             "{result:?}"
         );
+    }
+
+    #[test]
+    fn runsc_is_taken_from_the_top_of_the_archive_only() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::create_dir(dir.path().join("gvisor")).unwrap();
+        fs::write(dir.path().join("gvisor/runsc"), "x").unwrap();
+        assert!(extracted_files(dir.path()).is_err());
+        fs::write(dir.path().join("runsc"), "x").unwrap();
+        assert!(extracted_files(dir.path()).is_ok());
     }
 
     #[test]
