@@ -472,18 +472,56 @@ pub struct SandboxRecord {
     pub pid_started: Option<u64>,
 }
 
-/// When process `pid` started, in clock ticks since boot.
+/// What the system says about a running process. A field is `None` where it
+/// does not say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ProcessFacts {
+    /// Real UID of the process (Linux).
+    pub(crate) uid: Option<u32>,
+    /// When it started, in clock ticks since boot (Linux). With the pid this
+    /// names one process: a reused pid starts at another time.
+    pub(crate) started: Option<u64>,
+}
+
+/// State and start time of `pid`.
 #[cfg(target_os = "linux")]
-pub(crate) fn process_start(pid: u32) -> Option<u64> {
+fn process_stat(pid: u32) -> Option<(char, u64)> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // Field 22; the name before it may hold spaces and parentheses.
-    let after_name = stat.rsplit_once(')')?.1;
-    after_name.split_ascii_whitespace().nth(19)?.parse().ok()
+    // Fields 3 and 22; the name before them may hold spaces and parentheses.
+    let mut fields = stat.rsplit_once(')')?.1.split_ascii_whitespace();
+    let state = fields.next()?.chars().next()?;
+    Some((state, fields.nth(18)?.parse().ok()?))
+}
+
+/// The running process `pid`, or `None` if there is none or it has ended and
+/// only waits to be collected.
+#[cfg(target_os = "linux")]
+pub(crate) fn inspect_process(pid: u32) -> Option<ProcessFacts> {
+    if !process_exists(pid) {
+        return None;
+    }
+    let Some((state, started)) = process_stat(pid) else {
+        return Some(ProcessFacts::default());
+    };
+    if matches!(state, 'Z' | 'X') {
+        return None;
+    }
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok();
+    let uid = status.as_deref().and_then(|text| {
+        let line = text.lines().find_map(|l| l.strip_prefix("Uid:"))?;
+        line.split_ascii_whitespace().next()?.parse().ok()
+    });
+    // The pid may have changed hands between the two reads.
+    let same = process_stat(pid).is_some_and(|(_, again)| again == started);
+    Some(ProcessFacts {
+        uid: uid.filter(|_| same),
+        started: Some(started),
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn process_start(_pid: u32) -> Option<u64> {
-    None
+pub(crate) fn inspect_process(pid: u32) -> Option<ProcessFacts> {
+    process_exists(pid).then(ProcessFacts::default)
 }
 
 /// This boot of the machine, where the system names it (Linux).
@@ -495,7 +533,7 @@ pub(crate) fn current_boot_id() -> Option<String> {
 /// Whether process `pid` exists. Anything but "no such process" counts as
 /// existing, including a process of another user or a reused pid.
 #[cfg(unix)]
-pub(crate) fn process_exists(pid: u32) -> bool {
+fn process_exists(pid: u32) -> bool {
     let Ok(pid) = i32::try_from(pid) else {
         return false;
     };
@@ -505,7 +543,7 @@ pub(crate) fn process_exists(pid: u32) -> bool {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn process_exists(pid: u32) -> bool {
+fn process_exists(pid: u32) -> bool {
     pid > 0
 }
 
@@ -585,51 +623,63 @@ impl SandboxInventory {
 
     /// Marks stopped every sandbox proven to have ended: it was registered in
     /// another boot, or a process once seen alive is gone, or its pid now
-    /// belongs to a process that started at another time. Returns their ids.
-    pub fn reap(
+    /// belongs to a process that started at another time (or, for a record
+    /// without a start time, to another user). Returns their ids.
+    ///
+    /// Only another boot proves that nothing of the sandbox is left. In the
+    /// other cases it keeps `pending_stop` until its owner confirms the end.
+    pub(crate) fn reap(
         &mut self,
         boot_id: Option<&str>,
-        exists: impl Fn(u32) -> bool,
-        started: impl Fn(u32) -> Option<u64>,
+        inspect: impl Fn(u32) -> Option<ProcessFacts>,
     ) -> Vec<String> {
-        let ended: Vec<String> = self
+        let ended: Vec<(String, bool)> = self
             .entries
             .values()
             .filter(|rec| rec.state != "stopped")
-            .filter(|rec| {
+            .filter_map(|rec| {
                 let rebooted = matches!(
                     (rec.boot_id.as_deref(), boot_id),
                     (Some(then), Some(now)) if then != now
                 );
-                let gone = |pid: u32| {
-                    let reused = matches!(
-                        (rec.pid_started, started(pid)),
-                        (Some(then), Some(now)) if then != now
-                    );
-                    reused || !exists(pid)
+                let gone = |pid: u32| match inspect(pid) {
+                    None => true,
+                    Some(now) => match (rec.pid_started, now.started) {
+                        (Some(then), Some(at)) => then != at,
+                        (Some(_), None) => false,
+                        (None, _) => matches!(
+                            (rec.owner_uid, now.uid),
+                            (Some(owner), Some(uid)) if owner != uid
+                        ),
+                    },
                 };
-                rebooted || (rec.pid_seen && rec.pid.is_some_and(gone))
+                let ended = rebooted || (rec.pid_seen && rec.pid.is_some_and(gone));
+                ended.then(|| (rec.sandbox_id.clone(), !rebooted))
             })
-            .map(|rec| rec.sandbox_id.clone())
             .collect();
-        for id in &ended {
-            self.mark_stopped(id);
+        for (id, unconfirmed) in &ended {
+            if let Some(rec) = self.entries.get_mut(id) {
+                rec.state = "stopped".to_string();
+                rec.pending_stop = *unconfirmed;
+            }
         }
-        ended
+        self.prune_stopped(MAX_STOPPED_RECORDS);
+        ended.into_iter().map(|(id, _)| id).collect()
     }
 
-    /// Forgets all but the `keep` most recently started stopped records.
+    /// Forgets all but the `keep` most recently started stopped records, those
+    /// still owed a stop request last.
     /// Returns whether anything was removed.
     pub fn prune_stopped(&mut self, keep: usize) -> bool {
-        let mut stopped: Vec<(String, String)> = self
+        let mut stopped: Vec<(bool, String, String)> = self
             .entries
             .values()
             .filter(|r| r.state == "stopped")
-            .map(|r| (r.started_at.clone(), r.sandbox_id.clone()))
+            .map(|r| (r.pending_stop, r.started_at.clone(), r.sandbox_id.clone()))
             .collect();
         stopped.sort();
         let excess = stopped.len().saturating_sub(keep);
-        for (_, sandbox_id) in stopped.into_iter().take(excess) {
+        for (_, _, sandbox_id) in stopped.into_iter().take(excess) {
             self.entries.remove(&sandbox_id);
         }
         excess > 0
@@ -740,24 +790,35 @@ mod tests {
         inv.upsert(record("unseen", "stopping", None, Some(9), false));
         inv.upsert(record("no-pid", "stopping", Some("b"), None, false));
 
-        let mut reaped = inv.reap(Some("b"), |pid| pid == 7, |_| None);
+        // What the machine says of a pid: its owner and when it started.
+        let running = |uid, started| move |_| Some(ProcessFacts { uid, started });
+        let unknown = running(None, None);
+        let mut reaped = inv.reap(Some("b"), |pid| (pid == 7).then(ProcessFacts::default));
         reaped.sort();
         assert_eq!(reaped, ["gone", "gone-running", "old-boot"]);
         for id in ["alive", "unseen", "no-pid"] {
             assert_eq!(inv.get(id).unwrap().state, "stopping", "{id}");
         }
+        // Only another boot needs no stop request.
+        assert!(!inv.get("old-boot").unwrap().pending_stop);
+        assert!(inv.get("gone").unwrap().pending_stop);
         // With no boot id to compare, a different one proves nothing.
         inv.upsert(record("old-boot", "stopping", Some("a"), Some(7), true));
-        assert!(inv.reap(None, |_| true, |_| None).is_empty());
+        assert!(inv.reap(None, unknown).is_empty());
+        // A record with neither boot id nor start time: the pid's owner tells.
+        assert!(inv.reap(None, running(Some(1), Some(5))).is_empty());
+        let mut reaped = inv.reap(None, running(Some(2), Some(5)));
+        reaped.sort();
+        assert_eq!(reaped, ["alive", "old-boot"]);
 
         // The pid is in use again, by a process that started at another time.
         let mut same_pid = record("reused", "running", None, Some(7), true);
         same_pid.pid_started = Some(100);
         inv.upsert(same_pid);
-        assert!(inv.reap(None, |_| true, |_| Some(100)).is_empty());
+        assert!(inv.reap(None, running(None, Some(100))).is_empty());
         // A start time that cannot be read proves nothing.
-        assert!(inv.reap(None, |_| true, |_| None).is_empty());
-        assert_eq!(inv.reap(None, |_| true, |_| Some(101)), ["reused"]);
+        assert!(inv.reap(None, unknown).is_empty());
+        assert_eq!(inv.reap(None, running(None, Some(101))), ["reused"]);
     }
 
     #[test]

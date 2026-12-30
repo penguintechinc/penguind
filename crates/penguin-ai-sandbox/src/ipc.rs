@@ -578,9 +578,11 @@ async fn accept_loop(
         };
         let handler = Arc::clone(&handler);
         let cancel = cancel.clone();
+        let pid = stream.peer_cred().ok().and_then(|cred| cred.pid());
         connections.spawn(async move {
             let _permits = (own, all);
-            if let Err(err) = handle_connection(stream, uid, handler, cancel, limits.idle).await {
+            let peer = Peer { uid, pid };
+            if let Err(err) = handle_connection(stream, peer, handler, cancel, limits.idle).await {
                 tracing::debug!(uid, error = %err, "ai-sandbox IPC connection ended");
             }
         });
@@ -630,10 +632,48 @@ fn secure_socket(path: &Path, socket_gid: Option<u32>) -> Result<(), AiSandboxEr
     Ok(())
 }
 
+/// What the kernel says of the other end of a connection.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+struct Peer {
+    uid: u32,
+    /// Its pid as the daemon sees it, if it can.
+    pid: Option<i32>,
+}
+
+/// How many pid namespaces a `/proc/<pid>/status` lists, from the reader's
+/// down to the process's own.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn namespace_depth(status: &str) -> usize {
+    let line = status.lines().find_map(|l| l.strip_prefix("NSpid:"));
+    line.map_or(0, |ids| ids.split_ascii_whitespace().count())
+}
+
+/// Whether a pid the peer names means the same process to the daemon. A peer
+/// the daemon sees is in its pid namespace or beneath it, so an equal depth
+/// means the same one.
+#[cfg(target_os = "linux")]
+fn shares_pid_namespace(peer_pid: Option<i32>) -> bool {
+    let depth = |who: String| {
+        std::fs::read_to_string(format!("/proc/{who}/status"))
+            .ok()
+            .map(|text| namespace_depth(&text))
+    };
+    let Some(pid) = peer_pid.filter(|pid| *pid > 0) else {
+        return false;
+    };
+    depth(pid.to_string()).is_some_and(|peer| depth("self".to_string()) == Some(peer))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn shares_pid_namespace(_peer_pid: Option<i32>) -> bool {
+    true
+}
+
 #[cfg(unix)]
 async fn handle_connection(
     stream: UnixStream,
-    peer_uid: u32,
+    peer: Peer,
     handler: Arc<dyn IpcHandler>,
     cancel: CancellationToken,
     idle: Duration,
@@ -667,7 +707,14 @@ async fn handle_connection(
             continue;
         }
         let resp = match serde_json::from_str::<IpcRequest>(&line) {
-            Ok(req) => handler.handle(peer_uid, req).await,
+            Ok(IpcRequest::RegisterSandbox { .. }) if !shares_pid_namespace(peer.pid) => {
+                IpcResponse::Error {
+                    message: "registration refused: the caller is not in the daemon's pid \
+                              namespace, so its pid would name another process"
+                        .to_string(),
+                }
+            }
+            Ok(req) => handler.handle(peer.uid, req).await,
             Err(e) => IpcResponse::Error {
                 message: format!("invalid ipc request: {e}"),
             },
@@ -1208,6 +1255,51 @@ mod tests {
         // A closed directory further up counts too.
         chmod(dir.path(), 0o700);
         assert!(bind_ipc(&sock, both, None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_peer_in_another_pid_namespace_cannot_register() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let register = IpcRequest::RegisterSandbox {
+            sandbox_id: "s".to_string(),
+            agent: "claude".to_string(),
+            started_at: "2026-12-26T10:00:00Z".to_string(),
+            pid: Some(1),
+        };
+        let own = i32::try_from(std::process::id()).unwrap();
+        // A pid of 0 or none is a peer the daemon cannot see.
+        for (pid, served) in [(Some(own), true), (Some(0), false), (None, false)] {
+            let (server, mut client) = UnixStream::pair().unwrap();
+            let task = tokio::spawn(handle_connection(
+                server,
+                Peer { uid: 1, pid },
+                Arc::new(DummyHandler),
+                CancellationToken::new(),
+                Duration::from_secs(5),
+            ));
+            let line = serde_json::to_string(&register).unwrap() + "\n";
+            client.write_all(line.as_bytes()).await.unwrap();
+            let mut reply = String::new();
+            let mut reader = BufReader::new(&mut client);
+            reader.read_line(&mut reply).await.unwrap();
+            let refused = reply.contains("pid namespace");
+            assert_eq!(
+                refused,
+                !served && cfg!(target_os = "linux"),
+                "{pid:?}: {reply}"
+            );
+            drop(client);
+            task.await.unwrap().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_status_lists_one_id_per_pid_namespace() {
+        assert_eq!(namespace_depth("Pid:\t7\nNSpid:\t7\n"), 1);
+        assert_eq!(namespace_depth("NSpid:\t900\t7\n"), 2);
+        assert_eq!(namespace_depth("Pid:\t7\n"), 0);
     }
 
     struct Shared(Arc<UnixListener>);

@@ -79,12 +79,20 @@ valid and the policy allows the agent, the runtime verifies (below), and `pid`
 names a process the daemon can see.
 
 - **`pid` must be the process that lives as long as the sandbox**, not a wrapper
-  or shell that exits while the sandbox runs on. When that process ends, the
-  sandbox is marked stopped and its proxy closed. The daemon records the
-  process's start time with the pid (Linux), so a later process given the same
-  pid is not taken for it. A client in another PID namespace cannot name one.
-- A record is otherwise marked stopped on its own only when it was made in an
-  earlier boot.
+  or shell that exits while the sandbox runs on.
+- On Linux the process must be running (a zombie has ended) and its real UID
+  must be the caller's. The caller must be in the daemon's PID namespace,
+  because a number from another one names another process. A launcher in a
+  container of its own, or one that starts `runsc` as root, is refused. Other
+  systems check only that the process exists.
+- The daemon records the process's start time with the pid (Linux), so a later
+  process given the same pid is not taken for it. A pidfd is not used: it cannot
+  be kept across a daemon restart.
+- When that process ends, the sandbox is marked stopped and its proxy closed.
+  The id stays in `stop_sandbox_ids` until its owner reports it `stopped`, in
+  case only the registered process ended. Until then another UID cannot take
+  the id.
+- A record of an earlier boot is marked stopped and owes no such report.
 - A UID holds at most 64 sandboxes that are not stopped.
 - The reply carries the egress proxy's address and a token. The proxy demands
   the token, and on Linux admits only the registering user or root.

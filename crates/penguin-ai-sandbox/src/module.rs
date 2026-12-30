@@ -41,8 +41,7 @@ use crate::policy::{
 use crate::policy::{FsAccess, resolve_fs};
 use crate::runtime_check::{RuntimeCheck, compiled_pin};
 use crate::store::{
-    AuditEvent, AuditQueue, CachedPolicyState, SandboxInventory, current_boot_id, process_exists,
-    process_start,
+    AuditEvent, AuditQueue, CachedPolicyState, SandboxInventory, current_boot_id, inspect_process,
 };
 #[cfg(any(unix, test))]
 use crate::store::{SandboxRecord, validate_audit_event};
@@ -142,6 +141,9 @@ pub fn factory() -> Box<dyn Module> {
 }
 
 struct ModuleRuntime {
+    /// Lets a test register this process as another user's.
+    #[cfg(test)]
+    any_pid_owner: std::sync::atomic::AtomicBool,
     config: ModuleConfig,
     data_dir: PathBuf,
     state: Mutex<CachedPolicyState>,
@@ -305,7 +307,7 @@ impl Module for AiSandboxModule {
             SandboxInventory::load(&data_dir).map_err(|e| ModuleError::new(e.to_string()))?;
         // A previous run's sandboxes lost their proxies with that run.
         let recovered = inventory.recover();
-        let ended = inventory.reap(current_boot_id().as_deref(), process_exists, process_start);
+        let ended = inventory.reap(current_boot_id().as_deref(), inspect_process);
         if recovered || !ended.is_empty() {
             inventory
                 .save(&data_dir)
@@ -326,6 +328,8 @@ impl Module for AiSandboxModule {
         let runtime = RuntimeCheck::new(bin_dir_of(&config, &data_dir), pin);
 
         let rt = Arc::new(ModuleRuntime {
+            #[cfg(test)]
+            any_pid_owner: Default::default(),
             runtime,
             config,
             data_dir,
@@ -1162,7 +1166,11 @@ fn home_of(_uid: u32) -> Option<String> {
 #[cfg(any(unix, test))]
 /// Whether `uid` may register `sandbox_id` now.
 fn may_register(inv: &SandboxInventory, sandbox_id: &str, uid: u32) -> Result<(), String> {
-    if inv.get(sandbox_id).is_some_and(|r| r.state != "stopped") {
+    // A stop request still owed to another user's sandbox keeps the id too.
+    if inv
+        .get(sandbox_id)
+        .is_some_and(|r| r.state != "stopped" || (r.pending_stop && r.owner_uid != Some(uid)))
+    {
         return Err("sandbox id is already registered and not stopped".to_string());
     }
     if inv.active_count(uid) >= MAX_SANDBOXES_PER_UID {
@@ -1177,7 +1185,7 @@ fn may_register(inv: &SandboxInventory, sandbox_id: &str, uid: u32) -> Result<()
 async fn reap_ended(rt: &ModuleRuntime) {
     let mut proxies = rt.proxies.lock().await;
     let mut inv = rt.inventory.lock().await;
-    let ended = inv.reap(current_boot_id().as_deref(), process_exists, process_start);
+    let ended = inv.reap(current_boot_id().as_deref(), inspect_process);
     if ended.is_empty() {
         return;
     }
@@ -1295,13 +1303,31 @@ impl IpcHandler for RuntimeIpcHandler {
                 }
                 // Read now: should the process end and its pid be reused while
                 // this request is served, the times will differ.
-                let pid_started = pid.and_then(process_start);
-                if !pid.is_some_and(process_exists) {
+                let process = pid.and_then(inspect_process);
+                let Some(process) = process else {
                     return IpcResponse::Error {
                         message: "pid must name a running process visible to the daemon"
                             .to_string(),
                     };
+                };
+                let owner = match process.uid {
+                    Some(uid) if uid == peer_uid => Ok(()),
+                    Some(_) => Err("pid belongs to another user"),
+                    // Other systems do not say without unsafe code.
+                    None if cfg!(target_os = "linux") => Err("the owner of pid cannot be read"),
+                    None => Ok(()),
+                };
+                #[cfg(test)]
+                let owner = owner.or_else(|why| {
+                    let any = self.rt.any_pid_owner.load(Ordering::SeqCst);
+                    any.then_some(()).ok_or(why)
+                });
+                if let Err(why) = owner {
+                    return IpcResponse::Error {
+                        message: why.to_string(),
+                    };
                 }
+                let pid_started = process.started;
                 // Sandboxes that ended without saying so free their places.
                 reap_ended(&self.rt).await;
                 if let Err(message) =
@@ -1764,7 +1790,7 @@ async fn build_policy_snapshot(rt: &ModuleRuntime) -> PolicySnapshot {
 
     let mut stop_ids = std::collections::BTreeSet::new();
     for rec in inv_items {
-        if rec.pending_stop && rec.state != "stopped" {
+        if rec.pending_stop {
             stop_ids.insert(rec.sandbox_id);
         }
     }
@@ -2275,6 +2301,7 @@ policy:
         let handler = RuntimeIpcHandler { rt: Arc::clone(rt) };
         let owner = test_owner_uid();
         let other = test_owner_uid() + 1;
+        rt.any_pid_owner.store(true, Ordering::SeqCst);
 
         let register = |uid: u32, id: &str| {
             handler.handle(
@@ -2932,6 +2959,11 @@ policy:
             rt: Arc::clone(module.rt().unwrap()),
         };
         handler.handle(test_owner_uid(), req).await
+    }
+
+    fn allow_any_pid_owner(module: &AiSandboxModule) {
+        let rt = module.rt().unwrap();
+        rt.any_pid_owner.store(true, Ordering::SeqCst);
     }
 
     fn register(id: &str, agent: &str) -> IpcRequest {
@@ -3871,6 +3903,85 @@ policy:
         }
     }
 
+    /// A registration of `id` naming the process `pid`.
+    #[cfg(unix)]
+    fn register_pid(id: &str, pid: u32) -> IpcRequest {
+        IpcRequest::RegisterSandbox {
+            sandbox_id: id.to_string(),
+            agent: "claude".to_string(),
+            started_at: "2026-12-26T10:00:00Z".to_string(),
+            pid: Some(pid),
+        }
+    }
+
+    #[cfg(unix)]
+    async fn stop_ids(module: &AiSandboxModule) -> Vec<String> {
+        match ipc(module, IpcRequest::GetPolicy).await {
+            IpcResponse::Policy { snapshot } => snapshot.stop_sandbox_ids,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_sandbox_pid_must_be_a_live_process_of_the_caller() {
+        let dir = TempDir::new().unwrap();
+        let module = module_with(&dir, &Arc::default(), "audit_queue_capacity: 8\n").await;
+        let refused = |reply: IpcResponse| match reply {
+            IpcResponse::Error { message } => message,
+            other => panic!("{other:?}"),
+        };
+        // This process is not the other user's.
+        let other = test_owner_uid() + 1;
+        let why = refused(ipc_as(&module, other, register("s-theirs", "claude")).await);
+        assert!(why.contains("another user"), "{why}");
+        // Ended but not yet waited for.
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let stat = format!("/proc/{}/stat", child.id());
+        while !std::fs::read_to_string(&stat).unwrap().contains(") Z ") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let why = refused(ipc(&module, register_pid("s-zombie", child.id())).await);
+        assert!(why.contains("running process"), "{why}");
+        child.wait().unwrap();
+    }
+
+    /// The process a sandbox was registered with can end while the sandbox
+    /// does not, so its owner is still told to stop it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_reaped_sandbox_is_told_to_stop_until_its_owner_confirms() {
+        let dir = TempDir::new().unwrap();
+        let module = module_with(&dir, &Arc::default(), "audit_queue_capacity: 8\n").await;
+        let mut agent = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        proxy_of(ipc(&module, register_pid("s-gone", agent.id())).await);
+        assert!(stop_ids(&module).await.is_empty());
+        agent.kill().unwrap();
+        agent.wait().unwrap();
+        // A registration reaps.
+        proxy_of(ipc(&module, register("s-next", "claude")).await);
+        assert_eq!(stop_ids(&module).await, ["s-gone"]);
+        // Still alive after all: it cannot resume, and stays listed.
+        let update = |state: &str| IpcRequest::UpdateSandboxState {
+            sandbox_id: "s-gone".to_string(),
+            state: state.to_string(),
+        };
+        let reply = ipc(&module, update("running")).await;
+        assert!(matches!(reply, IpcResponse::Error { .. }), "{reply:?}");
+        assert_eq!(stop_ids(&module).await, ["s-gone"]);
+        // Another user cannot take the id, and with it the request, away.
+        allow_any_pid_owner(&module);
+        let other = test_owner_uid() + 1;
+        let reply = ipc_as(&module, other, register("s-gone", "claude")).await;
+        assert!(matches!(reply, IpcResponse::Error { .. }), "{reply:?}");
+        let reply = ipc(&module, update("stopped")).await;
+        assert!(matches!(reply, IpcResponse::Ok { .. }), "{reply:?}");
+        assert!(stop_ids(&module).await.is_empty());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn crashed_sandboxes_do_not_lock_their_owner_out() {
@@ -3919,7 +4030,8 @@ policy:
         proxy_of(ipc(&module, register("s-pid", "claude")).await);
         let rt = module.rt().unwrap();
         let started = rt.inventory.lock().await.get("s-pid").unwrap().pid_started;
-        assert_eq!(started, crate::store::process_start(std::process::id()));
+        let own = crate::store::inspect_process(std::process::id()).and_then(|p| p.started);
+        assert_eq!(started, own);
         assert!(started.is_some());
 
         reap_ended(rt).await;
@@ -3971,6 +4083,7 @@ policy:
             ipc(&module, register("s-over", "claude")).await,
             IpcResponse::Error { .. }
         ));
+        allow_any_pid_owner(&module);
         proxy_of(ipc_as(&module, test_owner_uid() + 1, register("s-other", "claude")).await);
     }
 
