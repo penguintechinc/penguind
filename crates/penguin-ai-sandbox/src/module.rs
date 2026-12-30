@@ -1364,19 +1364,16 @@ impl IpcHandler for RuntimeIpcHandler {
                     },
                 }
             }
-            IpcRequest::RecordAudit { events } => {
+            IpcRequest::RecordAudit { mut events } => {
+                // Only events of this peer's own sandboxes are taken; each
+                // other one is refused and counted.
+                let offered = events.len();
                 {
-                    // Every event must come from a sandbox this peer owns.
                     let inv = self.rt.inventory.lock().await;
-                    if let Some(ev) = events
-                        .iter()
-                        .find(|ev| !inv.is_owned_by(&ev.sandbox_id, peer_uid))
-                    {
-                        return IpcResponse::Error {
-                            message: format!("audit event for unowned sandbox {}", ev.sandbox_id),
-                        };
-                    }
+                    events.retain(|ev| inv.is_owned_by(&ev.sandbox_id, peer_uid));
                 }
+                let unowned = offered - events.len();
+                count_lost(&self.rt, unowned as u64);
                 if let Some(field) = events.iter().find_map(|ev| validate_audit_event(ev).err()) {
                     // The whole batch is refused, so all of it is lost.
                     let lost = events.len() as u64;
@@ -1390,6 +1387,12 @@ impl IpcHandler for RuntimeIpcHandler {
                     count_decision(&self.rt, ev);
                 }
                 match enqueue_audit(&self.rt, events).await {
+                    Ok(()) if unowned > 0 => IpcResponse::Error {
+                        message: format!(
+                            "refused {unowned} audit events for sandboxes this peer does not own; \
+                             the others were stored"
+                        ),
+                    },
                     Ok(()) => IpcResponse::Ok,
                     Err(message) => IpcResponse::Error { message },
                 }
@@ -2181,6 +2184,9 @@ policy:
             )
             .await;
         assert!(matches!(mixed, IpcResponse::Error { .. }));
+        // The owner's event is stored; the other is refused and counted.
+        assert_eq!(detail(&module, "audit_queue_depth").await.unwrap(), "1");
+        assert_eq!(detail(&module, "audit_dropped").await.unwrap(), "2");
 
         // Owner reports running -> stopped only after the stop is confirmed.
         let resume = handler
