@@ -203,6 +203,11 @@ impl AuditQueue {
         Ok(false)
     }
 
+    /// Counts one event that could not be stored.
+    pub fn record_lost(&mut self) {
+        self.dropped = self.dropped.saturating_add(1).min(i32::MAX as u32);
+    }
+
     /// Returns a batch of up to `MAX_AUDIT_BATCH_EVENTS` fitting within
     /// `MAX_AUDIT_BATCH_BYTES`, along with the current `dropped` counter.
     pub fn peek_batch(&self) -> (Vec<AuditEvent>, u32) {

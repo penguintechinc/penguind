@@ -87,12 +87,22 @@ pub async fn start_egress_proxy(
     policy: Arc<RwLock<EffectivePolicy>>,
     audit_tx: mpsc::Sender<AuditEvent>,
 ) -> Result<SandboxEgressProxy, AiSandboxError> {
+    start_egress_proxy_counting(sandbox_id, policy, audit_tx, Arc::default()).await
+}
+
+/// [`start_egress_proxy`] with a caller-owned dropped-event counter, so the
+/// count outlives the proxy.
+pub(crate) async fn start_egress_proxy_counting(
+    sandbox_id: String,
+    policy: Arc<RwLock<EffectivePolicy>>,
+    audit_tx: mpsc::Sender<AuditEvent>,
+    audit_dropped: Arc<AtomicU64>,
+) -> Result<SandboxEgressProxy, AiSandboxError> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let listen_addr = listener.local_addr()?;
     let cancel = CancellationToken::new();
     let loop_cancel = cancel.clone();
     let auth_token = generate_proxy_token();
-    let audit_dropped = Arc::new(AtomicU64::new(0));
     let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_TUNNELS));
     let shared = Arc::new(TunnelContext {
         sandbox_id,

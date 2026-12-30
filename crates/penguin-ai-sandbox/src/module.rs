@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
@@ -31,7 +31,7 @@ use crate::policy::{
     compile_unmanaged_policy, resolve_fs_access,
 };
 use crate::store::{AuditEvent, AuditQueue, CachedPolicyState, SandboxInventory, SandboxRecord};
-use crate::user_proxy::{AUDIT_CHANNEL_CAPACITY, SandboxEgressProxy, start_egress_proxy};
+use crate::user_proxy::{AUDIT_CHANNEL_CAPACITY, SandboxEgressProxy, start_egress_proxy_counting};
 
 const MODULE_NAME: &str = "penguin-ai-sandbox";
 const MODULE_VERSION: &str = "0.1.0";
@@ -51,7 +51,10 @@ struct ModuleRuntime {
     config: ModuleConfig,
     data_dir: PathBuf,
     state: Mutex<CachedPolicyState>,
-    audit_queue: Mutex<AuditQueue>,
+    /// Shared with the blocking tasks that do its file I/O.
+    audit_queue: Arc<Mutex<AuditQueue>>,
+    /// Events proxies could not hand to the audit sink.
+    audit_channel_dropped: Arc<AtomicU64>,
     inventory: Mutex<SandboxInventory>,
     plugins: Mutex<PluginRegistry>,
     proxies: Mutex<HashMap<String, SandboxEgressProxy>>,
@@ -184,7 +187,8 @@ impl Module for AiSandboxModule {
             config,
             data_dir,
             state: Mutex::new(state),
-            audit_queue: Mutex::new(audit_queue),
+            audit_queue: Arc::new(Mutex::new(audit_queue)),
+            audit_channel_dropped: Arc::default(),
             inventory: Mutex::new(inventory),
             plugins: Mutex::new(plugins),
             proxies: Mutex::new(HashMap::new()),
@@ -231,11 +235,7 @@ impl Module for AiSandboxModule {
                             .egress_decisions_total
                             .with_label_values(&[decision])
                             .inc();
-                        let mut q = audit_rt.audit_queue.lock().await;
-                        if let Ok(true) = q.push(ev) {
-                            audit_rt.metrics.audit_dropped_total.inc();
-                        }
-                        audit_rt.metrics.audit_queue_depth.set(q.len() as i64);
+                        enqueue_audit(&audit_rt, vec![ev]).await;
                     }
                 }
             }
@@ -316,9 +316,14 @@ impl Module for AiSandboxModule {
         let rt = self.rt()?;
         // Built before the locks below: it takes the same ones.
         let snap = build_policy_snapshot(rt).await;
+        // Read and release the queue first: it may be waiting on the disk.
+        let (depth, dropped) = {
+            let q = rt.audit_queue.lock().await;
+            (q.len(), u64::from(q.dropped()))
+        };
+        let dropped = dropped + rt.audit_channel_dropped.load(Ordering::Relaxed);
         let st = rt.state.lock().await;
         let inv = rt.inventory.lock().await;
-        let q = rt.audit_queue.lock().await;
         let mut detail = HashMap::new();
         let rt_status = inspect_runtime(&runtime_bin_dir(rt));
         let flags = current_flags(rt);
@@ -347,7 +352,8 @@ impl Module for AiSandboxModule {
             "running_sandboxes".to_string(),
             inv.running_count().to_string(),
         );
-        detail.insert("audit_queue_depth".to_string(), q.len().to_string());
+        detail.insert("audit_queue_depth".to_string(), depth.to_string());
+        detail.insert("audit_dropped".to_string(), dropped.to_string());
         if let Some(etag) = rt.config.policy_etag.as_ref().or(st.policy_etag.as_ref()) {
             detail.insert("applied_policy_etag".to_string(), etag.clone());
         }
@@ -976,10 +982,11 @@ impl IpcHandler for RuntimeIpcHandler {
                         t
                     }
                 };
-                let proxy = match start_egress_proxy(
+                let proxy = match start_egress_proxy_counting(
                     sandbox_id.clone(),
                     Arc::clone(&self.rt.shared_policy),
                     audit_tx,
+                    Arc::clone(&self.rt.audit_channel_dropped),
                 )
                 .await
                 {
@@ -1110,19 +1117,15 @@ impl IpcHandler for RuntimeIpcHandler {
                         };
                     }
                 }
-                let mut q = self.rt.audit_queue.lock().await;
-                for ev in events {
+                for ev in &events {
                     let decision = if ev.allowed { "allowed" } else { "denied" };
                     self.rt
                         .metrics
                         .egress_decisions_total
                         .with_label_values(&[decision])
                         .inc();
-                    if let Ok(true) = q.push(ev) {
-                        self.rt.metrics.audit_dropped_total.inc();
-                    }
                 }
-                self.rt.metrics.audit_queue_depth.set(q.len() as i64);
+                enqueue_audit(&self.rt, events).await;
                 IpcResponse::Ok
             }
             IpcRequest::BrokerCall { request } => {
@@ -1175,6 +1178,34 @@ impl IpcHandler for RuntimeIpcHandler {
                     },
                 }
             }
+        }
+    }
+}
+
+/// Appends `events` to the audit queue on a blocking thread: a full queue
+/// rewrites and syncs its log, which must not stall the async runtime.
+async fn enqueue_audit(rt: &ModuleRuntime, events: Vec<AuditEvent>) {
+    let mut queue = Arc::clone(&rt.audit_queue).lock_owned().await;
+    let count = events.len() as u64;
+    let written = tokio::task::spawn_blocking(move || {
+        let before = queue.dropped();
+        for event in events {
+            if let Err(err) = queue.push(event) {
+                tracing::warn!(error = %err, "failed to store audit event");
+                queue.record_lost();
+            }
+        }
+        (queue.dropped().saturating_sub(before), queue.len())
+    })
+    .await;
+    match written {
+        Ok((dropped, depth)) => {
+            rt.metrics.audit_dropped_total.inc_by(u64::from(dropped));
+            rt.metrics.audit_queue_depth.set(depth as i64);
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "audit writer task failed");
+            rt.metrics.audit_dropped_total.inc_by(count);
         }
     }
 }
@@ -2589,5 +2620,73 @@ policy:
         assert!(!snap.allow_new_sandboxes);
         assert_eq!(snap.policy.network.endpoints.len(), 1);
         assert_eq!(snap.policy.network.endpoints[0].host, "api.github.com");
+    }
+
+    fn audit(sandbox_id: &str, n: u32) -> IpcRequest {
+        IpcRequest::RecordAudit {
+            events: (0..n)
+                .map(|i| AuditEvent {
+                    event_id: format!("00000000-0000-4000-8000-{i:012}"),
+                    occurred_at: "2026-12-26T10:00:00Z".to_string(),
+                    sandbox_id: sandbox_id.to_string(),
+                    host: None,
+                    port: 443,
+                    allowed: false,
+                    reason: None,
+                    binary_path: None,
+                    matched_rule: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn status_reports_the_audit_dropped_count() {
+        let dir = TempDir::new().unwrap();
+        let module = module_with(&dir, &Arc::default(), "audit_queue_capacity: 1\n").await;
+        ipc(&module, register("s-audit", "claude")).await;
+        assert!(matches!(
+            ipc(&module, audit("s-audit", 3)).await,
+            IpcResponse::Ok
+        ));
+        let status = module.status().await.unwrap();
+        assert_eq!(
+            status.detail.get("audit_dropped").map(String::as_str),
+            Some("2")
+        );
+    }
+
+    /// A queue file that blocks on open stands in for a stalled disk.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn audit_queue_io_does_not_block_the_async_runtime() {
+        let dir = TempDir::new().unwrap();
+        let module = module_with(&dir, &Arc::default(), "").await;
+        ipc(&module, register("s-audit", "claude")).await;
+        let fifo = dir.path().join("audit_queue.jsonl");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            std::fs::read(fifo).unwrap()
+        });
+
+        let handler = Arc::new(RuntimeIpcHandler {
+            rt: Arc::clone(module.rt().unwrap()),
+        });
+        let started = std::time::Instant::now();
+        let record =
+            tokio::spawn(async move { handler.handle(TEST_OWNER_UID, audit("s-audit", 1)).await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "a stalled audit write blocked the runtime for {:?}",
+            started.elapsed()
+        );
+        assert!(matches!(record.await.unwrap(), IpcResponse::Ok));
+        assert!(!reader.join().unwrap().is_empty());
     }
 }
