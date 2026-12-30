@@ -21,6 +21,13 @@ service Daemon {
   rpc TailLogs(TailLogsRequest) returns (stream LogLine);
   rpc CheckUpdate(CheckUpdateRequest) returns (CheckUpdateResponse);
   rpc ApplyUpdate(ApplyUpdateRequest) returns (ApplyUpdateResponse);
+  rpc EnableModule(EnableModuleRequest) returns (EnableModuleResponse);
+  rpc DisableModule(DisableModuleRequest) returns (DisableModuleResponse);
+  rpc StartModule(StartModuleRequest) returns (StartModuleResponse);
+  rpc StopModule(StopModuleRequest) returns (StopModuleResponse);
+  rpc RestartModule(RestartModuleRequest) returns (RestartModuleResponse);
+  rpc IsEnabled(IsEnabledRequest) returns (IsEnabledResponse);
+  rpc IsActive(IsActiveRequest) returns (IsActiveResponse);
 }
 
 message VersionRequest { string api_version = 1; }
@@ -49,6 +56,7 @@ message LoadModuleResponse { string state = 1; }
 message UnloadModuleRequest {
   string api_version = 1;
   string name = 2;
+  string auth_token = 3;      // hub stop password when caller is not local admin
 }
 message UnloadModuleResponse { string state = 1; }
 
@@ -142,4 +150,59 @@ message ApplyUpdateRequest { string api_version = 1; }
 message ApplyUpdateResponse {
   bool applied = 1;
   string message = 2;
+}
+
+message EnableModuleRequest {
+  string api_version = 1;
+  string name = 2;
+  bool now = 3;
+}
+message EnableModuleResponse {
+  bool enabled = 1;
+  string state = 2;
+}
+
+message DisableModuleRequest {
+  string api_version = 1;
+  string name = 2;
+  bool now = 3;
+  string auth_token = 4;
+}
+message DisableModuleResponse {
+  bool enabled = 1;
+  string state = 2;
+}
+
+message StartModuleRequest {
+  string api_version = 1;
+  string name = 2;
+}
+message StartModuleResponse { string state = 1; }
+
+message StopModuleRequest {
+  string api_version = 1;
+  string name = 2;
+  string auth_token = 3;
+}
+message StopModuleResponse { string state = 1; }
+
+message RestartModuleRequest {
+  string api_version = 1;
+  string name = 2;
+}
+message RestartModuleResponse { string state = 1; }
+
+message IsEnabledRequest {
+  string api_version = 1;
+  string name = 2;
+}
+message IsEnabledResponse { bool enabled = 1; }
+
+message IsActiveRequest {
+  string api_version = 1;
+  string name = 2;
+}
+message IsActiveResponse {
+  bool active = 1;
+  string state = 2;
 }

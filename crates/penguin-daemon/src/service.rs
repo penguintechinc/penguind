@@ -82,6 +82,27 @@ pub struct DaemonService {
 }
 
 impl DaemonService {
+    /// Checks whether a destructive lifecycle action (`stop`, `disable`, `unload`)
+    /// is authorized by local admin (`uid == 0`) or a hub-provisioned stop password.
+    fn authorize_stop(
+        &self,
+        extensions: &tonic::Extensions,
+        auth_token: &str,
+    ) -> Result<(), Status> {
+        if extensions
+            .get::<penguin_ipc::PeerCredentials>()
+            .is_some_and(|c| c.uid == 0)
+        {
+            return Ok(());
+        }
+        if crate::stop_auth::StopAuthStore::verify_dir(self.supervisor.state_dir(), auth_token) {
+            return Ok(());
+        }
+        Err(Status::permission_denied(
+            "stopping or disabling a module requires local admin (root) or a valid hub stop password",
+        ))
+    }
+
     /// Builds the service. `broker` must be the exact instance the
     /// supervisor's host factory publishes module events into — sharing one
     /// broker between the two is what fixes the Go double-broker bug (see
@@ -194,17 +215,20 @@ impl Daemon for DaemonService {
 
     /// Unloads (disables) a module. Idempotent: a name that was never
     /// loaded — known or not — is a no-op success, matching
-    /// [`Supervisor::unload`].
+    /// [`Supervisor::unload`]. Requires local admin (`uid == 0`) or a valid
+    /// hub stop password.
     async fn unload_module(
         &self,
         request: Request<pb::UnloadModuleRequest>,
     ) -> Result<Response<pb::UnloadModuleResponse>, Status> {
+        let ext = request.extensions().clone();
         let req = request.into_inner();
         check_api_version(&req.api_version)?;
 
         if req.name.is_empty() {
             return Err(Status::invalid_argument("module name required"));
         }
+        self.authorize_stop(&ext, &req.auth_token)?;
 
         if let Err(err) = self.supervisor.unload(&req.name).await
             && !matches!(err, SupervisorError::UnknownModule(_))
@@ -213,6 +237,141 @@ impl Daemon for DaemonService {
         }
         Ok(Response::new(pb::UnloadModuleResponse {
             state: ModuleState::Stopped.as_str().to_string(),
+        }))
+    }
+
+    #[tracing::instrument(skip_all, fields(rpc = "enable_module"))]
+    async fn enable_module(
+        &self,
+        request: Request<pb::EnableModuleRequest>,
+    ) -> Result<Response<pb::EnableModuleResponse>, Status> {
+        let req = request.into_inner();
+        check_api_version(&req.api_version)?;
+        if req.name.is_empty() {
+            return Err(Status::invalid_argument("module name required"));
+        }
+        let (enabled, state) = self
+            .supervisor
+            .enable(&req.name, req.now)
+            .await
+            .map_err(|err| load_error_to_status(&req.name, &err))?;
+        Ok(Response::new(pb::EnableModuleResponse {
+            enabled,
+            state: state.as_str().to_string(),
+        }))
+    }
+
+    #[tracing::instrument(skip_all, fields(rpc = "disable_module"))]
+    async fn disable_module(
+        &self,
+        request: Request<pb::DisableModuleRequest>,
+    ) -> Result<Response<pb::DisableModuleResponse>, Status> {
+        let ext = request.extensions().clone();
+        let req = request.into_inner();
+        check_api_version(&req.api_version)?;
+        if req.name.is_empty() {
+            return Err(Status::invalid_argument("module name required"));
+        }
+        self.authorize_stop(&ext, &req.auth_token)?;
+        let (enabled, state) = self
+            .supervisor
+            .disable(&req.name, req.now)
+            .await
+            .map_err(|err| Status::internal(format!("failed to disable: {err}")))?;
+        Ok(Response::new(pb::DisableModuleResponse {
+            enabled,
+            state: state.as_str().to_string(),
+        }))
+    }
+
+    #[tracing::instrument(skip_all, fields(rpc = "start_module"))]
+    async fn start_module(
+        &self,
+        request: Request<pb::StartModuleRequest>,
+    ) -> Result<Response<pb::StartModuleResponse>, Status> {
+        let req = request.into_inner();
+        check_api_version(&req.api_version)?;
+        if req.name.is_empty() {
+            return Err(Status::invalid_argument("module name required"));
+        }
+        let state = self
+            .supervisor
+            .start(&req.name)
+            .await
+            .map_err(|err| load_error_to_status(&req.name, &err))?;
+        Ok(Response::new(pb::StartModuleResponse {
+            state: state.as_str().to_string(),
+        }))
+    }
+
+    #[tracing::instrument(skip_all, fields(rpc = "stop_module"))]
+    async fn stop_module(
+        &self,
+        request: Request<pb::StopModuleRequest>,
+    ) -> Result<Response<pb::StopModuleResponse>, Status> {
+        let ext = request.extensions().clone();
+        let req = request.into_inner();
+        check_api_version(&req.api_version)?;
+        if req.name.is_empty() {
+            return Err(Status::invalid_argument("module name required"));
+        }
+        self.authorize_stop(&ext, &req.auth_token)?;
+        if let Err(err) = self.supervisor.stop(&req.name).await {
+            return Err(Status::internal(format!("failed to stop: {err}")));
+        }
+        Ok(Response::new(pb::StopModuleResponse {
+            state: ModuleState::Stopped.as_str().to_string(),
+        }))
+    }
+
+    #[tracing::instrument(skip_all, fields(rpc = "restart_module"))]
+    async fn restart_module(
+        &self,
+        request: Request<pb::RestartModuleRequest>,
+    ) -> Result<Response<pb::RestartModuleResponse>, Status> {
+        let req = request.into_inner();
+        check_api_version(&req.api_version)?;
+        if req.name.is_empty() {
+            return Err(Status::invalid_argument("module name required"));
+        }
+        let state = self
+            .supervisor
+            .restart(&req.name)
+            .await
+            .map_err(|err| load_error_to_status(&req.name, &err))?;
+        Ok(Response::new(pb::RestartModuleResponse {
+            state: state.as_str().to_string(),
+        }))
+    }
+
+    #[tracing::instrument(skip_all, fields(rpc = "is_enabled"))]
+    async fn is_enabled(
+        &self,
+        request: Request<pb::IsEnabledRequest>,
+    ) -> Result<Response<pb::IsEnabledResponse>, Status> {
+        let req = request.into_inner();
+        check_api_version(&req.api_version)?;
+        if req.name.is_empty() {
+            return Err(Status::invalid_argument("module name required"));
+        }
+        let enabled = self.supervisor.is_enabled(&req.name).await;
+        Ok(Response::new(pb::IsEnabledResponse { enabled }))
+    }
+
+    #[tracing::instrument(skip_all, fields(rpc = "is_active"))]
+    async fn is_active(
+        &self,
+        request: Request<pb::IsActiveRequest>,
+    ) -> Result<Response<pb::IsActiveResponse>, Status> {
+        let req = request.into_inner();
+        check_api_version(&req.api_version)?;
+        if req.name.is_empty() {
+            return Err(Status::invalid_argument("module name required"));
+        }
+        let (active, state) = self.supervisor.is_active(&req.name).await;
+        Ok(Response::new(pb::IsActiveResponse {
+            active,
+            state: state.as_str().to_string(),
         }))
     }
 
@@ -1284,14 +1443,31 @@ mod tests {
         assert_eq!(response.state, "running");
     }
 
+    fn admin_request<T>(msg: T) -> Request<T> {
+        let mut req = Request::new(msg);
+        req.extensions_mut()
+            .insert(penguin_ipc::PeerCredentials { uid: 0, gid: 0 });
+        req
+    }
+
+    fn user_request<T>(msg: T) -> Request<T> {
+        let mut req = Request::new(msg);
+        req.extensions_mut().insert(penguin_ipc::PeerCredentials {
+            uid: 1000,
+            gid: 1000,
+        });
+        req
+    }
+
     #[tokio::test]
     async fn unload_module_empty_name_is_invalid_argument() {
         let fixture = build_service(BTreeMap::new(), None);
         let err = fixture
             .service
-            .unload_module(Request::new(pb::UnloadModuleRequest {
+            .unload_module(admin_request(pb::UnloadModuleRequest {
                 api_version: String::new(),
                 name: String::new(),
+                auth_token: String::new(),
             }))
             .await
             .unwrap_err();
@@ -1303,9 +1479,10 @@ mod tests {
         let fixture = build_service(BTreeMap::new(), None);
         let response = fixture
             .service
-            .unload_module(Request::new(pb::UnloadModuleRequest {
+            .unload_module(admin_request(pb::UnloadModuleRequest {
                 api_version: String::new(),
                 name: "ghost".to_string(),
+                auth_token: String::new(),
             }))
             .await
             .unwrap()
@@ -1321,9 +1498,10 @@ mod tests {
 
         let response = fixture
             .service
-            .unload_module(Request::new(pb::UnloadModuleRequest {
+            .unload_module(admin_request(pb::UnloadModuleRequest {
                 api_version: String::new(),
                 name: "alpha".to_string(),
+                auth_token: String::new(),
             }))
             .await
             .unwrap()
@@ -1338,6 +1516,127 @@ mod tests {
             }))
             .await;
         assert!(status.is_err());
+    }
+
+    #[tokio::test]
+    async fn systemctl_lifecycle_and_stop_auth_enforcement() {
+        register_control("alpha");
+        let fixture = build_service(single_registry("alpha", factory_alpha), None);
+
+        // Enable without --now persists enabled=true without starting.
+        let en = fixture
+            .service
+            .enable_module(Request::new(pb::EnableModuleRequest {
+                api_version: String::new(),
+                name: "alpha".to_string(),
+                now: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(en.enabled);
+        assert!(
+            !fixture
+                .service
+                .is_active(Request::new(pb::IsActiveRequest {
+                    api_version: String::new(),
+                    name: "alpha".to_string(),
+                }))
+                .await
+                .unwrap()
+                .into_inner()
+                .active
+        );
+
+        // Start + restart work for non-root operator.
+        let st = fixture
+            .service
+            .start_module(user_request(pb::StartModuleRequest {
+                api_version: String::new(),
+                name: "alpha".to_string(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(st.state, "running");
+
+        let rst = fixture
+            .service
+            .restart_module(user_request(pb::RestartModuleRequest {
+                api_version: String::new(),
+                name: "alpha".to_string(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(rst.state, "running");
+
+        // Non-root stop without hub password is denied.
+        let denied = fixture
+            .service
+            .stop_module(user_request(pb::StopModuleRequest {
+                api_version: String::new(),
+                name: "alpha".to_string(),
+                auth_token: String::new(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+
+        // Non-root stop with valid hub stop password succeeds and keeps enabled=true.
+        crate::stop_auth::StopAuthStore::set_password(
+            fixture.supervisor.state_dir(),
+            "hub-secret-pw",
+        )
+        .unwrap();
+        let wrong = fixture
+            .service
+            .stop_module(user_request(pb::StopModuleRequest {
+                api_version: String::new(),
+                name: "alpha".to_string(),
+                auth_token: "wrong".to_string(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(wrong.code(), tonic::Code::PermissionDenied);
+
+        let ok_stop = fixture
+            .service
+            .stop_module(user_request(pb::StopModuleRequest {
+                api_version: String::new(),
+                name: "alpha".to_string(),
+                auth_token: "hub-secret-pw".to_string(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(ok_stop.state, "stopped");
+        assert!(
+            fixture
+                .service
+                .is_enabled(Request::new(pb::IsEnabledRequest {
+                    api_version: String::new(),
+                    name: "alpha".to_string(),
+                }))
+                .await
+                .unwrap()
+                .into_inner()
+                .enabled
+        );
+
+        // Disable requires admin or stop password.
+        let dis = fixture
+            .service
+            .disable_module(admin_request(pb::DisableModuleRequest {
+                api_version: String::new(),
+                name: "alpha".to_string(),
+                now: true,
+                auth_token: String::new(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!dis.enabled);
     }
 
     #[tokio::test]

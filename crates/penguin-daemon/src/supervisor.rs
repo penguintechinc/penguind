@@ -166,6 +166,7 @@ impl Supervisor {
             cfg.max_restarts
         };
 
+        let persisted = PersistedState::load(&cfg.state_dir).unwrap_or_default();
         let inner = Inner {
             registry: cfg.registry,
             module_infos,
@@ -178,13 +179,176 @@ impl Supervisor {
             external: cfg.external,
             shared: RwLock::new(Shared {
                 loaded: HashMap::new(),
-                persisted: PersistedState::default(),
+                persisted,
             }),
             life_token: CancellationToken::new(),
             load_seq: AtomicU64::new(0),
         };
         Supervisor {
             inner: Arc::new(inner),
+        }
+    }
+
+    /// Returns the daemon's state directory.
+    pub fn state_dir(&self) -> &std::path::Path {
+        &self.inner.state_dir
+    }
+
+    /// Starts `name` without modifying the persisted enabled-set.
+    pub async fn start(&self, name: &str) -> Result<ModuleState, SupervisorError> {
+        let mut shared = self.inner.shared.write().await;
+        if let Some(existing) = shared.loaded.get(name) {
+            return Ok(existing.state);
+        }
+        self.start_locked(&mut shared.loaded, name).await
+    }
+
+    async fn start_locked(
+        &self,
+        loaded: &mut HashMap<String, LoadedModule>,
+        name: &str,
+    ) -> Result<ModuleState, SupervisorError> {
+        let module = self.instantiate(name).await?;
+
+        self.inner
+            .broker
+            .publish(state_event(name, ModuleState::Initializing));
+
+        let schema = module.config_schema();
+        let host = self.inner.host_factory.host_for(name, schema.as_deref());
+
+        if let Err(err) = module.init(host.clone()).await {
+            stop_failed_instance(&module, name).await;
+            self.inner
+                .broker
+                .publish(error_event(name, &err.to_string()));
+            self.inner
+                .broker
+                .publish(state_event(name, ModuleState::Disabled));
+            return Err(SupervisorError::Module(err));
+        }
+
+        if let Err(err) = module.start().await {
+            stop_failed_instance(&module, name).await;
+            self.inner
+                .broker
+                .publish(error_event(name, &err.to_string()));
+            self.inner
+                .broker
+                .publish(state_event(name, ModuleState::Disabled));
+            return Err(SupervisorError::Module(err));
+        }
+
+        self.inner
+            .broker
+            .publish(state_event(name, ModuleState::Running));
+
+        let load_seq = self.inner.load_seq.fetch_add(1, Ordering::Relaxed);
+        let health_cancel = CancellationToken::new();
+        self.spawn_health_poll(name.to_string(), module.clone(), health_cancel.clone());
+
+        loaded.insert(
+            name.to_string(),
+            LoadedModule {
+                instance: module,
+                state: ModuleState::Running,
+                restart_attempt: 0,
+                started_at: Instant::now(),
+                load_seq,
+                health_cancel,
+            },
+        );
+
+        Ok(ModuleState::Running)
+    }
+
+    /// Stops `name` without modifying the persisted enabled-set.
+    pub async fn stop(&self, name: &str) -> Result<(), SupervisorError> {
+        let mut shared = self.inner.shared.write().await;
+        if !shared.loaded.contains_key(name) {
+            return Ok(());
+        }
+        self.stop_locked(&mut shared.loaded, name).await;
+        Ok(())
+    }
+
+    /// Restarts `name` (stopping if running, then starting), preserving the enabled-set.
+    pub async fn restart(&self, name: &str) -> Result<ModuleState, SupervisorError> {
+        let mut shared = self.inner.shared.write().await;
+        if shared.loaded.contains_key(name) {
+            self.stop_locked(&mut shared.loaded, name).await;
+        }
+        self.start_locked(&mut shared.loaded, name).await
+    }
+
+    /// Persists `name` in the enabled-set; if `now` is true, also starts it.
+    pub async fn enable(
+        &self,
+        name: &str,
+        now: bool,
+    ) -> Result<(bool, ModuleState), SupervisorError> {
+        let mut shared = self.inner.shared.write().await;
+        let known = self.inner.module_infos.contains_key(name) || shared.loaded.contains_key(name);
+        if !known {
+            return Err(SupervisorError::UnknownModule(name.to_string()));
+        }
+        shared.persisted.add(name);
+        if let Err(err) = shared.persisted.save(&self.inner.state_dir) {
+            tracing::warn!(module = name, error = %err, "failed to persist enabled-set");
+        }
+        let state = if now {
+            if let Some(existing) = shared.loaded.get(name) {
+                existing.state
+            } else {
+                self.start_locked(&mut shared.loaded, name).await?
+            }
+        } else {
+            shared
+                .loaded
+                .get(name)
+                .map(|m| m.state)
+                .unwrap_or(ModuleState::Disabled)
+        };
+        Ok((true, state))
+    }
+
+    /// Removes `name` from the persisted enabled-set; if `now` is true, also stops it.
+    pub async fn disable(
+        &self,
+        name: &str,
+        now: bool,
+    ) -> Result<(bool, ModuleState), SupervisorError> {
+        let mut shared = self.inner.shared.write().await;
+        shared.persisted.remove(name);
+        if let Err(err) = shared.persisted.save(&self.inner.state_dir) {
+            tracing::warn!(module = name, error = %err, "failed to persist enabled-set");
+        }
+        if now && shared.loaded.contains_key(name) {
+            self.stop_locked(&mut shared.loaded, name).await;
+        }
+        let state = shared
+            .loaded
+            .get(name)
+            .map(|m| m.state)
+            .unwrap_or(ModuleState::Stopped);
+        Ok((false, state))
+    }
+
+    /// Returns whether `name` is in the persisted enabled-set.
+    pub async fn is_enabled(&self, name: &str) -> bool {
+        let shared = self.inner.shared.read().await;
+        shared.persisted.contains(name)
+    }
+
+    /// Returns `(active, state)` for `name`.
+    pub async fn is_active(&self, name: &str) -> (bool, ModuleState) {
+        let shared = self.inner.shared.read().await;
+        match shared.loaded.get(name) {
+            Some(m) => (
+                matches!(m.state, ModuleState::Running | ModuleState::Degraded),
+                m.state,
+            ),
+            None => (false, ModuleState::Disabled),
         }
     }
 

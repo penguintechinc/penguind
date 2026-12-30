@@ -16,6 +16,7 @@ workspace = true
 # the listener out of here keeps the lib testable without sockets.
 penguin-sdk.workspace = true
 penguin-proto.workspace = true
+penguin-ipc.workspace = true
 penguin-telemetry.workspace = true
 # The external-plugin path: verification pipeline (manifest, ownership,
 # sha256, minisign) and the go-plugin host that launches a verified binary.
@@ -37,6 +38,7 @@ tracing.workspace = true
 thiserror.workspace = true
 rand.workspace = true
 fs4.workspace = true
+sha2 = "=0.11.0"
 
 serde.workspace = true
 serde-norway.workspace = true
@@ -55,10 +57,6 @@ tempfile = "3"
 # actually sign. Same author/wire format as `minisign-verify`; pinned exact
 # like every other risk-bearing (crypto) crate in this workspace.
 minisign = "=0.9.1"
-# SHA256 for the same test fixture's manifest — pinned to the exact version
-# `penguin-extplugin` itself already uses, for one cryptographically
-# verified digest implementation across the two crates.
-sha2 = "=0.11.0"
 # Metrics parity test: first-party module metrics registration.
 penguin-module-squawk.workspace = true
 penguin-module-tobogganing.workspace = true

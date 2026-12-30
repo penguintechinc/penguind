@@ -146,7 +146,7 @@ impl Interceptor for PeerAuthInterceptor {
     /// see the right one of "no peer info" / "no peer credentials" —
     /// `check_peer`'s `Option<PeerCredentials>` only has one "missing"
     /// state, so that distinction is made here rather than inside it.
-    fn call(&mut self, request: Request<()>) -> Result<Request<()>, Status> {
+    fn call(&mut self, mut request: Request<()>) -> Result<Request<()>, Status> {
         let Some(connect_info) = request.extensions().get::<UdsConnectInfo>() else {
             return Err(Status::unauthenticated(AuthError::NoPeerInfo.to_string()));
         };
@@ -167,6 +167,7 @@ impl Interceptor for PeerAuthInterceptor {
         ) {
             return Err(Status::permission_denied(err.to_string()));
         }
+        request.extensions_mut().insert(creds);
         Ok(request)
     }
 }

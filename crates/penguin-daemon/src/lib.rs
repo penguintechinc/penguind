@@ -43,4 +43,5 @@ pub mod lock;
 pub mod logring;
 pub mod service;
 pub mod state;
+pub mod stop_auth;
 pub mod supervisor;

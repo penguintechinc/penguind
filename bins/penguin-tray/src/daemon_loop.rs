@@ -178,6 +178,7 @@ pub fn action_to_request(action: &Action) -> ActionRequest {
         Action::UnloadModule { module } => ActionRequest::UnloadModule(pb::UnloadModuleRequest {
             api_version: API_VERSION.to_string(),
             name: module.clone(),
+            auth_token: String::new(),
         }),
         Action::Refresh => ActionRequest::Refresh,
         Action::Quit => ActionRequest::Quit,

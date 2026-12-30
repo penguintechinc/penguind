@@ -50,7 +50,98 @@ pub fn build_static_root() -> Command {
         )
         .subcommand(
             Command::new("unload")
-                .about("Unload a module")
+                .about("Unload (stop and disable) a module")
+                .arg(module_arg(true))
+                .arg(
+                    Arg::new("password-env")
+                        .long("password-env")
+                        .help("env var holding the hub stop password (default: PENGUIN_STOP_PASSWORD)")
+                        .num_args(1)
+                        .action(ArgAction::Set),
+                )
+                .arg(
+                    Arg::new("password-stdin")
+                        .long("password-stdin")
+                        .help("read hub stop password from stdin")
+                        .num_args(0)
+                        .action(ArgAction::SetTrue),
+                ),
+        )
+        .subcommand(
+            Command::new("enable")
+                .about("Enable a module to start at daemon boot")
+                .arg(module_arg(true))
+                .arg(
+                    Arg::new("now")
+                        .long("now")
+                        .help("also start the module immediately")
+                        .num_args(0)
+                        .action(ArgAction::SetTrue),
+                ),
+        )
+        .subcommand(
+            Command::new("disable")
+                .about("Disable a module at daemon boot")
+                .arg(module_arg(true))
+                .arg(
+                    Arg::new("now")
+                        .long("now")
+                        .help("also stop the module immediately")
+                        .num_args(0)
+                        .action(ArgAction::SetTrue),
+                )
+                .arg(
+                    Arg::new("password-env")
+                        .long("password-env")
+                        .help("env var holding the hub stop password (default: PENGUIN_STOP_PASSWORD)")
+                        .num_args(1)
+                        .action(ArgAction::Set),
+                )
+                .arg(
+                    Arg::new("password-stdin")
+                        .long("password-stdin")
+                        .help("read hub stop password from stdin")
+                        .num_args(0)
+                        .action(ArgAction::SetTrue),
+                ),
+        )
+        .subcommand(
+            Command::new("start")
+                .about("Start a module")
+                .arg(module_arg(true)),
+        )
+        .subcommand(
+            Command::new("stop")
+                .about("Stop a module (requires local admin or hub stop password)")
+                .arg(module_arg(true))
+                .arg(
+                    Arg::new("password-env")
+                        .long("password-env")
+                        .help("env var holding the hub stop password (default: PENGUIN_STOP_PASSWORD)")
+                        .num_args(1)
+                        .action(ArgAction::Set),
+                )
+                .arg(
+                    Arg::new("password-stdin")
+                        .long("password-stdin")
+                        .help("read hub stop password from stdin")
+                        .num_args(0)
+                        .action(ArgAction::SetTrue),
+                ),
+        )
+        .subcommand(
+            Command::new("restart")
+                .about("Restart a module")
+                .arg(module_arg(true)),
+        )
+        .subcommand(
+            Command::new("is-enabled")
+                .about("Check whether a module is enabled at boot")
+                .arg(module_arg(true)),
+        )
+        .subcommand(
+            Command::new("is-active")
+                .about("Check whether a module is currently active")
                 .arg(module_arg(true)),
         )
         .subcommand(
@@ -100,8 +191,21 @@ pub fn build_static_root() -> Command {
 /// assertion time for a duplicate name, so a colliding module is skipped
 /// here rather than risking that panic. Not required by any test in the M4
 /// gate; recorded as a divergence in `docs/PARITY.md`.
-const RESERVED_STATIC_VERBS: [&str; 7] = [
-    "version", "modules", "load", "unload", "status", "logs", "update",
+const RESERVED_STATIC_VERBS: [&str; 14] = [
+    "version",
+    "modules",
+    "load",
+    "unload",
+    "enable",
+    "disable",
+    "start",
+    "stop",
+    "restart",
+    "is-enabled",
+    "is-active",
+    "status",
+    "logs",
+    "update",
 ];
 
 /// Grafts one top-level [`Command`] per module onto `root`, each carrying

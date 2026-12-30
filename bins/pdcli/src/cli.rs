@@ -125,6 +125,13 @@ pub async fn run(args: Vec<String>) -> ExitCode {
         "modules" => cmd_modules(client, sub_matches, &socket_path).await,
         "load" => cmd_load(client, sub_matches, &socket_path).await,
         "unload" => cmd_unload(client, sub_matches, &socket_path).await,
+        "enable" => cmd_enable(client, sub_matches, &socket_path).await,
+        "disable" => cmd_disable(client, sub_matches, &socket_path).await,
+        "start" => cmd_start(client, sub_matches, &socket_path).await,
+        "stop" => cmd_stop(client, sub_matches, &socket_path).await,
+        "restart" => cmd_restart(client, sub_matches, &socket_path).await,
+        "is-enabled" => cmd_is_enabled(client, sub_matches, &socket_path).await,
+        "is-active" => cmd_is_active(client, sub_matches, &socket_path).await,
         "status" => cmd_status(client, sub_matches, &socket_path).await,
         "logs" => cmd_logs(client, sub_matches, &socket_path).await,
         "update" => cmd_update(client, sub_matches, &socket_path).await,
@@ -282,8 +289,146 @@ async fn cmd_load(
     }
 }
 
+/// Resolves the hub stop password from `--password-stdin`, `--password-env`,
+/// or `PENGUIN_STOP_PASSWORD` (never a CLI literal argument).
+fn resolve_stop_auth_token(matches: &ArgMatches) -> Result<String, String> {
+    if matches
+        .try_get_one::<bool>("password-stdin")
+        .ok()
+        .flatten()
+        .copied()
+        .unwrap_or(false)
+    {
+        return read_piped_stdin().ok_or_else(|| "no password on stdin".to_string());
+    }
+    let var = matches
+        .try_get_one::<String>("password-env")
+        .ok()
+        .flatten()
+        .map(String::as_str)
+        .unwrap_or("PENGUIN_STOP_PASSWORD");
+    Ok(std::env::var(var).unwrap_or_default())
+}
+
 /// `penguin unload <module>`.
 async fn cmd_unload(
+    client: Option<DaemonClient<Channel>>,
+    matches: &ArgMatches,
+    socket_path: &str,
+) -> ExitCode {
+    let module = penguin_cli_core::verbs::module_name(matches).expect("required by the clap tree");
+    let auth_token = match resolve_stop_auth_token(matches) {
+        Ok(t) => t,
+        Err(msg) => {
+            eprintln!("penguin: {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let Some(mut client) = client else {
+        print_daemon_unreachable(socket_path);
+        return ExitCode::FAILURE;
+    };
+
+    let request = pb::UnloadModuleRequest {
+        api_version: penguin_cli_core::API_VERSION.to_string(),
+        name: module.to_string(),
+        auth_token,
+    };
+    match with_timeout(DEFAULT_RPC_TIMEOUT, client.unload_module(request)).await {
+        Ok(_) => {
+            print!(
+                "{}",
+                penguin_cli_core::render::render_unload_success(module)
+            );
+            ExitCode::SUCCESS
+        }
+        Err(status) => {
+            print_rpc_error(&status, socket_path);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn cmd_enable(
+    client: Option<DaemonClient<Channel>>,
+    matches: &ArgMatches,
+    socket_path: &str,
+) -> ExitCode {
+    let module = penguin_cli_core::verbs::module_name(matches).expect("required by the clap tree");
+    let now = matches
+        .try_get_one::<bool>("now")
+        .ok()
+        .flatten()
+        .copied()
+        .unwrap_or(false);
+    let Some(mut client) = client else {
+        print_daemon_unreachable(socket_path);
+        return ExitCode::FAILURE;
+    };
+    let request = pb::EnableModuleRequest {
+        api_version: penguin_cli_core::API_VERSION.to_string(),
+        name: module.to_string(),
+        now,
+    };
+    match with_timeout(DEFAULT_RPC_TIMEOUT, client.enable_module(request)).await {
+        Ok(resp) => {
+            let r = resp.into_inner();
+            println!("Module {module:?} enabled (state: {})", r.state);
+            ExitCode::SUCCESS
+        }
+        Err(status) => {
+            eprintln!(
+                "penguin: {}",
+                penguin_cli_core::error::load_error_message(&status, module, socket_path)
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn cmd_disable(
+    client: Option<DaemonClient<Channel>>,
+    matches: &ArgMatches,
+    socket_path: &str,
+) -> ExitCode {
+    let module = penguin_cli_core::verbs::module_name(matches).expect("required by the clap tree");
+    let now = matches
+        .try_get_one::<bool>("now")
+        .ok()
+        .flatten()
+        .copied()
+        .unwrap_or(false);
+    let auth_token = match resolve_stop_auth_token(matches) {
+        Ok(t) => t,
+        Err(msg) => {
+            eprintln!("penguin: {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let Some(mut client) = client else {
+        print_daemon_unreachable(socket_path);
+        return ExitCode::FAILURE;
+    };
+    let request = pb::DisableModuleRequest {
+        api_version: penguin_cli_core::API_VERSION.to_string(),
+        name: module.to_string(),
+        now,
+        auth_token,
+    };
+    match with_timeout(DEFAULT_RPC_TIMEOUT, client.disable_module(request)).await {
+        Ok(resp) => {
+            let r = resp.into_inner();
+            println!("Module {module:?} disabled (state: {})", r.state);
+            ExitCode::SUCCESS
+        }
+        Err(status) => {
+            print_rpc_error(&status, socket_path);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn cmd_start(
     client: Option<DaemonClient<Channel>>,
     matches: &ArgMatches,
     socket_path: &str,
@@ -293,18 +438,148 @@ async fn cmd_unload(
         print_daemon_unreachable(socket_path);
         return ExitCode::FAILURE;
     };
-
-    let request = pb::UnloadModuleRequest {
+    let request = pb::StartModuleRequest {
         api_version: penguin_cli_core::API_VERSION.to_string(),
         name: module.to_string(),
     };
-    match with_timeout(DEFAULT_RPC_TIMEOUT, client.unload_module(request)).await {
-        Ok(_) => {
-            print!(
-                "{}",
-                penguin_cli_core::render::render_unload_success(module)
+    match with_timeout(DEFAULT_RPC_TIMEOUT, client.start_module(request)).await {
+        Ok(resp) => {
+            println!(
+                "Module {module:?} started (state: {})",
+                resp.into_inner().state
             );
             ExitCode::SUCCESS
+        }
+        Err(status) => {
+            eprintln!(
+                "penguin: {}",
+                penguin_cli_core::error::load_error_message(&status, module, socket_path)
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn cmd_stop(
+    client: Option<DaemonClient<Channel>>,
+    matches: &ArgMatches,
+    socket_path: &str,
+) -> ExitCode {
+    let module = penguin_cli_core::verbs::module_name(matches).expect("required by the clap tree");
+    let auth_token = match resolve_stop_auth_token(matches) {
+        Ok(t) => t,
+        Err(msg) => {
+            eprintln!("penguin: {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let Some(mut client) = client else {
+        print_daemon_unreachable(socket_path);
+        return ExitCode::FAILURE;
+    };
+    let request = pb::StopModuleRequest {
+        api_version: penguin_cli_core::API_VERSION.to_string(),
+        name: module.to_string(),
+        auth_token,
+    };
+    match with_timeout(DEFAULT_RPC_TIMEOUT, client.stop_module(request)).await {
+        Ok(_) => {
+            println!("Module {module:?} stopped");
+            ExitCode::SUCCESS
+        }
+        Err(status) => {
+            print_rpc_error(&status, socket_path);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn cmd_restart(
+    client: Option<DaemonClient<Channel>>,
+    matches: &ArgMatches,
+    socket_path: &str,
+) -> ExitCode {
+    let module = penguin_cli_core::verbs::module_name(matches).expect("required by the clap tree");
+    let Some(mut client) = client else {
+        print_daemon_unreachable(socket_path);
+        return ExitCode::FAILURE;
+    };
+    let request = pb::RestartModuleRequest {
+        api_version: penguin_cli_core::API_VERSION.to_string(),
+        name: module.to_string(),
+    };
+    match with_timeout(DEFAULT_RPC_TIMEOUT, client.restart_module(request)).await {
+        Ok(resp) => {
+            println!(
+                "Module {module:?} restarted (state: {})",
+                resp.into_inner().state
+            );
+            ExitCode::SUCCESS
+        }
+        Err(status) => {
+            eprintln!(
+                "penguin: {}",
+                penguin_cli_core::error::load_error_message(&status, module, socket_path)
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn cmd_is_enabled(
+    client: Option<DaemonClient<Channel>>,
+    matches: &ArgMatches,
+    socket_path: &str,
+) -> ExitCode {
+    let module = penguin_cli_core::verbs::module_name(matches).expect("required by the clap tree");
+    let Some(mut client) = client else {
+        print_daemon_unreachable(socket_path);
+        return ExitCode::FAILURE;
+    };
+    let request = pb::IsEnabledRequest {
+        api_version: penguin_cli_core::API_VERSION.to_string(),
+        name: module.to_string(),
+    };
+    match with_timeout(DEFAULT_RPC_TIMEOUT, client.is_enabled(request)).await {
+        Ok(resp) => {
+            let enabled = resp.into_inner().enabled;
+            println!("{}", if enabled { "enabled" } else { "disabled" });
+            if enabled {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(status) => {
+            print_rpc_error(&status, socket_path);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn cmd_is_active(
+    client: Option<DaemonClient<Channel>>,
+    matches: &ArgMatches,
+    socket_path: &str,
+) -> ExitCode {
+    let module = penguin_cli_core::verbs::module_name(matches).expect("required by the clap tree");
+    let Some(mut client) = client else {
+        print_daemon_unreachable(socket_path);
+        return ExitCode::FAILURE;
+    };
+    let request = pb::IsActiveRequest {
+        api_version: penguin_cli_core::API_VERSION.to_string(),
+        name: module.to_string(),
+    };
+    match with_timeout(DEFAULT_RPC_TIMEOUT, client.is_active(request)).await {
+        Ok(resp) => {
+            let r = resp.into_inner();
+            println!("{}", r.state);
+            if r.active {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
         }
         Err(status) => {
             print_rpc_error(&status, socket_path);
