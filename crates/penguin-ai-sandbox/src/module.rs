@@ -33,8 +33,8 @@ use crate::policy::{
     compile_policy_input, compile_unmanaged_policy, resolve_fs,
 };
 use crate::store::{
-    AuditEvent, AuditQueue, CachedPolicyState, SandboxInventory, SandboxRecord,
-    validate_audit_event,
+    AuditEvent, AuditQueue, CachedPolicyState, SandboxInventory, SandboxRecord, current_boot_id,
+    process_exists, validate_audit_event,
 };
 use crate::user_proxy::{
     AUDIT_CHANNEL_CAPACITY, AuthFailures, SandboxEgressProxy, UNAUTHENTICATED_SANDBOX_ID,
@@ -211,7 +211,9 @@ impl Module for AiSandboxModule {
         let mut inventory =
             SandboxInventory::load(&data_dir).map_err(|e| ModuleError::new(e.to_string()))?;
         // A previous run's sandboxes lost their proxies with that run.
-        if inventory.recover() {
+        let recovered = inventory.recover();
+        let ended = inventory.reap(current_boot_id().as_deref(), process_exists);
+        if recovered || !ended.is_empty() {
             inventory
                 .save(&data_dir)
                 .map_err(|e| ModuleError::new(e.to_string()))?;
@@ -1041,6 +1043,26 @@ fn may_register(inv: &SandboxInventory, sandbox_id: &str, uid: u32) -> Result<()
     Ok(())
 }
 
+/// Marks stopped the sandboxes proven to have ended and closes their proxies.
+async fn reap_ended(rt: &ModuleRuntime) {
+    let mut proxies = rt.proxies.lock().await;
+    let mut inv = rt.inventory.lock().await;
+    let ended = inv.reap(current_boot_id().as_deref(), process_exists);
+    if ended.is_empty() {
+        return;
+    }
+    for id in &ended {
+        tracing::info!(sandbox_id = %id, "sandbox ended without reporting; marked stopped");
+        if let Some(proxy) = proxies.remove(id) {
+            proxy.stop();
+        }
+    }
+    if let Err(err) = inv.save(&rt.data_dir) {
+        tracing::warn!(error = %err, "failed to persist sandbox records");
+    }
+    rt.metrics.running_sandboxes.set(inv.running_count() as i64);
+}
+
 /// Keeps the live proxies' policy current until `cancel`.
 async fn refresh_policy(rt: Arc<ModuleRuntime>, cancel: CancellationToken) {
     loop {
@@ -1048,6 +1070,7 @@ async fn refresh_policy(rt: Arc<ModuleRuntime>, cancel: CancellationToken) {
             _ = cancel.cancelled() => return,
             _ = tokio::time::sleep(POLICY_REFRESH_INTERVAL) => {}
         }
+        reap_ended(&rt).await;
         if rt.proxies.lock().await.is_empty() {
             continue;
         }
@@ -1138,6 +1161,14 @@ impl IpcHandler for RuntimeIpcHandler {
                         message: "invalid started_at".to_string(),
                     };
                 }
+                if !pid.is_some_and(process_exists) {
+                    return IpcResponse::Error {
+                        message: "pid must name a running process visible to the daemon"
+                            .to_string(),
+                    };
+                }
+                // Sandboxes that ended without saying so free their places.
+                reap_ended(&self.rt).await;
                 if let Err(message) =
                     may_register(&*self.rt.inventory.lock().await, &sandbox_id, peer_uid)
                 {
@@ -1219,6 +1250,8 @@ impl IpcHandler for RuntimeIpcHandler {
                         pid,
                         pending_stop: false,
                         owner_uid: Some(peer_uid),
+                        boot_id: current_boot_id(),
+                        pid_seen: true,
                     });
                     if let Err(e) = inv.save(&self.rt.data_dir) {
                         proxy.stop();
@@ -1959,7 +1992,7 @@ policy:
                     sandbox_id: "sbx-proxy-1".to_string(),
                     agent: "claude".to_string(),
                     started_at: "2026-12-26T10:00:00Z".to_string(),
-                    pid: Some(1234),
+                    pid: Some(std::process::id()),
                 },
             )
             .await;
@@ -2004,7 +2037,7 @@ policy:
                     sandbox_id: id.to_string(),
                     agent: "claude".to_string(),
                     started_at: "2026-12-26T10:00:00Z".to_string(),
-                    pid: None,
+                    pid: Some(std::process::id()),
                 },
             )
         };
@@ -2106,7 +2139,7 @@ policy:
                     sandbox_id: "sbx-stop-1".to_string(),
                     agent: "claude".to_string(),
                     started_at: "2026-12-26T10:00:00Z".to_string(),
-                    pid: None,
+                    pid: Some(std::process::id()),
                 },
             )
             .await;
@@ -2369,7 +2402,7 @@ policy:
                     sandbox_id: "sbx-1".to_string(),
                     agent: "claude".to_string(),
                     started_at: "2026-12-26T10:00:00Z".to_string(),
-                    pid: None,
+                    pid: Some(std::process::id()),
                 },
             )
             .await;
@@ -2657,7 +2690,7 @@ policy:
             sandbox_id: id.to_string(),
             agent: agent.to_string(),
             started_at: "2026-12-26T10:00:00Z".to_string(),
-            pid: None,
+            pid: Some(std::process::id()),
         }
     }
 
@@ -3181,6 +3214,65 @@ policy:
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn crashed_sandboxes_do_not_lock_their_owner_out() {
+        let dir = TempDir::new().unwrap();
+        let module = module_with(&dir, &Arc::default(), "audit_queue_capacity: 8\n").await;
+        let mut agent = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let with_pid = |id: &str, pid: Option<u32>| IpcRequest::RegisterSandbox {
+            sandbox_id: id.to_string(),
+            agent: "claude".to_string(),
+            started_at: "2026-12-26T10:00:00Z".to_string(),
+            pid,
+        };
+        proxy_of(ipc(&module, register("s-alive", "claude")).await);
+        for n in 1..MAX_SANDBOXES_PER_UID {
+            proxy_of(ipc(&module, with_pid(&format!("s-{n}"), Some(agent.id()))).await);
+        }
+        // While the processes live, the cap holds.
+        assert!(matches!(
+            ipc(&module, register("s-over", "claude")).await,
+            IpcResponse::Error { .. }
+        ));
+
+        agent.kill().unwrap();
+        agent.wait().unwrap();
+        proxy_of(ipc(&module, register("s-over", "claude")).await);
+
+        let rt = module.rt().unwrap();
+        let inv = rt.inventory.lock().await;
+        assert_eq!(inv.get("s-1").unwrap().state, "stopped");
+        assert_eq!(inv.get("s-alive").unwrap().state, "running");
+        let proxies = rt.proxies.lock().await;
+        assert!(!proxies.contains_key("s-1"), "a dead sandbox keeps a proxy");
+        assert!(proxies.contains_key("s-alive"));
+    }
+
+    #[tokio::test]
+    async fn registration_needs_a_process_the_daemon_can_see() {
+        let dir = TempDir::new().unwrap();
+        let module = module_with(&dir, &Arc::default(), "audit_queue_capacity: 8\n").await;
+        let mut ended = std::process::Command::new("true").spawn().unwrap();
+        ended.wait().unwrap();
+        for pid in [None, Some(0), Some(u32::MAX), Some(ended.id())] {
+            let resp = ipc(
+                &module,
+                IpcRequest::RegisterSandbox {
+                    sandbox_id: "s-1".to_string(),
+                    agent: "claude".to_string(),
+                    started_at: "2026-12-26T10:00:00Z".to_string(),
+                    pid,
+                },
+            )
+            .await;
+            assert!(matches!(resp, IpcResponse::Error { .. }), "pid {pid:?}");
+        }
+    }
+
     #[tokio::test]
     async fn each_uid_has_a_sandbox_cap() {
         let dir = TempDir::new().unwrap();
@@ -3206,7 +3298,7 @@ policy:
                     sandbox_id: "s-time".to_string(),
                     agent: "claude".to_string(),
                     started_at: started_at.to_string(),
-                    pid: None,
+                    pid: Some(std::process::id()),
                 },
             )
             .await;

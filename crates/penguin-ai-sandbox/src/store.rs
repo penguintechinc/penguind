@@ -445,6 +445,36 @@ pub struct SandboxRecord {
     /// may update, audit or confirm the end of the sandbox.
     #[serde(default)]
     pub owner_uid: Option<u32>,
+    /// Boot of the machine the sandbox was registered in, where known.
+    #[serde(default)]
+    pub boot_id: Option<String>,
+    /// Set when the daemon saw `pid` alive at registration, so that its
+    /// absence later means the process ended.
+    #[serde(default)]
+    pub pid_seen: bool,
+}
+
+/// This boot of the machine, where the system names it (Linux).
+pub(crate) fn current_boot_id() -> Option<String> {
+    let id = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    Some(id.trim().to_string()).filter(|id| !id.is_empty())
+}
+
+/// Whether process `pid` exists. Anything but "no such process" counts as
+/// existing, including a process of another user or a reused pid.
+#[cfg(unix)]
+pub(crate) fn process_exists(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    pid > 0
+        && nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None)
+            != Err(nix::errno::Errno::ESRCH)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn process_exists(pid: u32) -> bool {
+    pid > 0
 }
 
 /// Stopped sandbox records kept for listing.
@@ -519,6 +549,28 @@ impl SandboxInventory {
             }
         }
         changed
+    }
+
+    /// Marks stopped every sandbox proven to have ended: it was registered in
+    /// another boot, or a process once seen alive is gone. Returns their ids.
+    pub fn reap(&mut self, boot_id: Option<&str>, exists: impl Fn(u32) -> bool) -> Vec<String> {
+        let ended: Vec<String> = self
+            .entries
+            .values()
+            .filter(|rec| rec.state != "stopped")
+            .filter(|rec| {
+                let rebooted = matches!(
+                    (rec.boot_id.as_deref(), boot_id),
+                    (Some(then), Some(now)) if then != now
+                );
+                rebooted || (rec.pid_seen && rec.pid.is_some_and(|pid| !exists(pid)))
+            })
+            .map(|rec| rec.sandbox_id.clone())
+            .collect();
+        for id in &ended {
+            self.mark_stopped(id);
+        }
+        ended
     }
 
     /// Forgets all but the `keep` most recently started stopped records.
@@ -618,6 +670,42 @@ mod tests {
     }
 
     #[test]
+    fn only_records_proven_to_have_ended_are_reaped() {
+        let record = |id: &str, state: &str, boot: Option<&str>, pid: Option<u32>, seen: bool| {
+            SandboxRecord {
+                sandbox_id: id.to_string(),
+                agent: "claude".to_string(),
+                state: state.to_string(),
+                started_at: "2026-12-26T10:00:00Z".to_string(),
+                pid,
+                pending_stop: state == "stopping",
+                owner_uid: Some(1),
+                boot_id: boot.map(str::to_string),
+                pid_seen: seen,
+            }
+        };
+        let mut inv = SandboxInventory::default();
+        // Ended: another boot, or a pid once seen that is gone.
+        inv.upsert(record("old-boot", "stopping", Some("a"), Some(7), true));
+        inv.upsert(record("gone", "stopping", Some("b"), Some(9), true));
+        inv.upsert(record("gone-running", "running", Some("b"), Some(9), true));
+        // Not proven: alive, never seen, no pid.
+        inv.upsert(record("alive", "stopping", Some("b"), Some(7), true));
+        inv.upsert(record("unseen", "stopping", None, Some(9), false));
+        inv.upsert(record("no-pid", "stopping", Some("b"), None, false));
+
+        let mut reaped = inv.reap(Some("b"), |pid| pid == 7);
+        reaped.sort();
+        assert_eq!(reaped, ["gone", "gone-running", "old-boot"]);
+        for id in ["alive", "unseen", "no-pid"] {
+            assert_eq!(inv.get(id).unwrap().state, "stopping", "{id}");
+        }
+        // With no boot id to compare, a different one proves nothing.
+        inv.upsert(record("old-boot", "stopping", Some("a"), Some(7), true));
+        assert!(inv.reap(None, |_| true).is_empty());
+    }
+
+    #[test]
     fn only_the_newest_stopped_records_are_kept() {
         let dir = TempDir::new().unwrap();
         let mut inv = SandboxInventory::default();
@@ -629,6 +717,8 @@ mod tests {
             pid: None,
             pending_stop: false,
             owner_uid: Some(1),
+            boot_id: None,
+            pid_seen: false,
         };
         for n in 0..MAX_STOPPED_RECORDS + 5 {
             inv.upsert(record(n, "stopped"));
