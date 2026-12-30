@@ -76,6 +76,8 @@ struct ModuleRuntime {
     stopped: AtomicBool,
     /// Why the IPC server is not serving.
     ipc_error: std::sync::Mutex<Option<String>>,
+    /// Set while the IPC server's `accept` is failing and being retried.
+    accept_error: std::sync::Mutex<Option<String>>,
     shared_policy: Arc<RwLock<EffectivePolicy>>,
     audit_tx: Mutex<Option<mpsc::Sender<AuditEvent>>>,
     metrics: AiSandboxMetrics,
@@ -236,6 +238,7 @@ impl Module for AiSandboxModule {
             auth_failures: Arc::default(),
             stopped: AtomicBool::new(false),
             ipc_error: std::sync::Mutex::new(None),
+            accept_error: std::sync::Mutex::new(None),
             shared_policy: Arc::new(RwLock::new(EffectivePolicy::default())),
             audit_tx: Mutex::new(None),
             metrics,
@@ -454,6 +457,20 @@ impl Module for AiSandboxModule {
             return HealthReport {
                 level: HealthLevel::Unhealthy,
                 message: format!("IPC server not serving: {err}"),
+                checked_at: SystemTime::now(),
+            };
+        }
+        // Degraded, not unhealthy: the server retries by itself, and a restart
+        // would take down every sandbox's proxy.
+        let accept_error = rt
+            .accept_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(err) = accept_error {
+            return HealthReport {
+                level: HealthLevel::Degraded,
+                message: format!("IPC server not accepting: {err}"),
                 checked_at: SystemTime::now(),
             };
         }
@@ -1072,7 +1089,11 @@ struct RuntimeIpcHandler {
 #[async_trait]
 impl IpcHandler for RuntimeIpcHandler {
     fn accept_state(&self, error: Option<String>) {
-        set_ipc_error(&self.rt, error);
+        *self
+            .rt
+            .accept_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = error;
     }
 
     async fn handle(&self, peer_uid: u32, req: IpcRequest) -> IpcResponse {
@@ -2995,10 +3016,17 @@ policy:
         };
         handler.accept_state(Some("accept failed: too many open files".to_string()));
         let health = module.health().await;
-        assert_eq!(health.level, HealthLevel::Unhealthy);
+        // Not unhealthy: the supervisor would restart the module for that.
+        assert_eq!(health.level, HealthLevel::Degraded);
         assert!(health.message.contains("too many open files"));
         handler.accept_state(None);
-        assert_ne!(module.health().await.level, HealthLevel::Unhealthy);
+        assert!(
+            !module
+                .health()
+                .await
+                .message
+                .contains("too many open files")
+        );
     }
 
     async fn ipc_as(module: &AiSandboxModule, uid: u32, req: IpcRequest) -> IpcResponse {
