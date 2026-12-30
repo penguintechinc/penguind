@@ -7,6 +7,7 @@
 //! `sentrydarwin`, and Windows WSL2 Ubuntu launch plans.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path};
 
 use async_trait::async_trait;
 
@@ -94,24 +95,48 @@ impl CoreSystemBroker {
     }
 
     /// Validates a `HostConfigPatch` target path against allowlisted ecosystem
-    /// hook files and rejects traversal or forbidden secret directories.
+    /// hook files under the current user's home directory.
     pub fn validate_hook_config_path(target_path: &str) -> Result<(), AiSandboxError> {
-        if target_path.contains("..") {
-            return Err(AiSandboxError::Policy(
-                "host config path must not contain '..'".to_string(),
-            ));
-        }
-        validate_mcp_isolation_path(target_path, "host config path")?;
-        let norm = target_path.replace('\\', "/");
-        if !ALLOWED_HOOK_CONFIG_SUFFIXES
-            .iter()
-            .any(|suffix| norm.ends_with(suffix))
-        {
-            return Err(AiSandboxError::Policy(format!(
-                "host config path '{target_path}' is not in the allowlist"
-            )));
-        }
-        Ok(())
+        let home = dirs::home_dir().ok_or_else(|| {
+            AiSandboxError::Policy("cannot resolve home directory for hook config".to_string())
+        })?;
+        validate_hook_config_path_in(&home, Path::new(target_path))
+    }
+}
+
+/// Validates that `target` is exactly `<home>/<allowlisted suffix>`, is
+/// absolute, contains no `..`, and is not a symlink.
+pub fn validate_hook_config_path_in(home: &Path, target: &Path) -> Result<(), AiSandboxError> {
+    let shown = target.display().to_string();
+    if !target.is_absolute() {
+        return Err(AiSandboxError::Policy(format!(
+            "host config path '{shown}' must be absolute"
+        )));
+    }
+    if target
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(AiSandboxError::Policy(
+            "host config path must not contain '..'".to_string(),
+        ));
+    }
+    validate_mcp_isolation_path(&shown, "host config path")?;
+    let allowed = ALLOWED_HOOK_CONFIG_SUFFIXES.iter().any(|suffix| {
+        target
+            .strip_prefix(home)
+            .is_ok_and(|rel| rel == Path::new(suffix))
+    });
+    if !allowed {
+        return Err(AiSandboxError::Policy(format!(
+            "host config path '{shown}' is not in the allowlist"
+        )));
+    }
+    match std::fs::symlink_metadata(target) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(AiSandboxError::Policy(format!(
+            "host config path '{shown}' is a symlink"
+        ))),
+        _ => Ok(()),
     }
 }
 
@@ -164,9 +189,7 @@ impl SystemBroker for CoreSystemBroker {
                 })
             }
             BrokerRequest::McpGateway { server, method, .. } => {
-                if !self.effective_policy.mcp_servers.is_empty()
-                    && !self.effective_policy.mcp_servers.contains(&server)
-                {
+                if !self.effective_policy.mcp_servers.contains(&server) {
                     return Err(ModuleError::new(format!(
                         "mcp server '{server}' is not permitted by effective policy"
                     )));
@@ -193,6 +216,14 @@ impl SystemBroker for CoreSystemBroker {
                 message: format!("tunnel {action} authorized on {interface}"),
             }),
             BrokerRequest::SandboxExec { action, sandbox_id } => {
+                if action != "plan" {
+                    return Err(ModuleError::new(format!(
+                        "sandbox action '{action}' is not implemented; only 'plan' is supported"
+                    )));
+                }
+                if !crate::policy::validate_sandbox_id(&sandbox_id) {
+                    return Err(ModuleError::new("invalid sandbox id"));
+                }
                 let plan = build_platform_launch_plan(std::env::consts::OS, &sandbox_id, "Ubuntu");
                 Ok(BrokerResponse {
                     ok: true,
@@ -219,7 +250,7 @@ pub fn build_platform_launch_plan(os: &str, sandbox_id: &str, wsl_distro: &str) 
             "wsl.exe".to_string(),
             "-d".to_string(),
             wsl_distro.to_string(),
-            "--".to_string(),
+            "--exec".to_string(),
             "gshell".to_string(),
             "run".to_string(),
             "--sandbox-id".to_string(),
@@ -261,7 +292,11 @@ mod tests {
                 .execute(
                     "waddleai",
                     BrokerRequest::HostConfigPatch {
-                        target_path: "/home/user/.claude/settings.json".to_string(),
+                        target_path: dirs::home_dir()
+                            .expect("home")
+                            .join(".claude/settings.json")
+                            .display()
+                            .to_string(),
                         action: "install".to_string(),
                         payload: None,
                     },
@@ -283,6 +318,107 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn empty_mcp_allowlist_allows_no_server() {
+        let broker = CoreSystemBroker::with_default_grants(EffectivePolicy::default());
+        let err = broker
+            .execute(
+                "penguin-ai-sandbox",
+                BrokerRequest::McpGateway {
+                    server: "anything".to_string(),
+                    method: "tools/list".to_string(),
+                    params_json: "{}".to_string(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not permitted"));
+    }
+
+    #[test]
+    fn hook_config_path_must_be_exactly_home_relative() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let ok = home.path().join(".claude/settings.json");
+        std::fs::create_dir_all(ok.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&ok, "{}").expect("write");
+        assert!(validate_hook_config_path_in(home.path(), &ok).is_ok());
+
+        // Bare suffix match must not be enough.
+        let evil = home.path().join("evil.claude/settings.json");
+        std::fs::create_dir_all(evil.parent().expect("parent")).expect("mkdir");
+        assert!(validate_hook_config_path_in(home.path(), &evil).is_err());
+        // Outside the home directory.
+        assert!(
+            validate_hook_config_path_in(
+                home.path(),
+                std::path::Path::new("/tmp/.claude/settings.json")
+            )
+            .is_err()
+        );
+        // Relative paths are refused.
+        assert!(
+            validate_hook_config_path_in(
+                home.path(),
+                std::path::Path::new(".claude/settings.json")
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_config_path_refuses_symlinked_target() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let real = home.path().join("real.json");
+        std::fs::write(&real, "{}").expect("write");
+        std::fs::create_dir_all(home.path().join(".claude")).expect("mkdir");
+        let link = home.path().join(".claude/settings.json");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        assert!(validate_hook_config_path_in(home.path(), &link).is_err());
+    }
+
+    #[tokio::test]
+    async fn sandbox_exec_refuses_bad_id_and_non_plan_action() {
+        let broker = CoreSystemBroker::default();
+        let bad_id = broker
+            .execute(
+                "penguin-ai-sandbox",
+                BrokerRequest::SandboxExec {
+                    action: "plan".to_string(),
+                    sandbox_id: "x; rm -rf /".to_string(),
+                },
+            )
+            .await;
+        assert!(bad_id.is_err());
+        let stop = broker
+            .execute(
+                "penguin-ai-sandbox",
+                BrokerRequest::SandboxExec {
+                    action: "stop".to_string(),
+                    sandbox_id: "sbx-1".to_string(),
+                },
+            )
+            .await;
+        assert!(stop.is_err());
+        let plan = broker
+            .execute(
+                "penguin-ai-sandbox",
+                BrokerRequest::SandboxExec {
+                    action: "plan".to_string(),
+                    sandbox_id: "sbx-1".to_string(),
+                },
+            )
+            .await;
+        assert!(plan.is_ok());
+    }
+
+    #[test]
+    fn windows_launch_plan_uses_wsl_exec_not_shell() {
+        let win = build_platform_launch_plan("windows", "sbx-1", "Ubuntu");
+        assert!(win.contains(&"--exec".to_string()));
+        assert!(!win.contains(&"--".to_string()));
     }
 
     #[test]
