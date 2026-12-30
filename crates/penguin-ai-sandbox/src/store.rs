@@ -353,7 +353,6 @@ impl AuditQueue {
     }
 
     /// Whether `event` is small enough to be queued at all.
-    #[cfg(any(unix, test))]
     pub(crate) fn takes(&self, event: &AuditEvent) -> bool {
         line_len(event).is_ok_and(|len| len <= self.max_bytes)
     }

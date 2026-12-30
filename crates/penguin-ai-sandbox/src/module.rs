@@ -1490,12 +1490,12 @@ impl IpcHandler for RuntimeIpcHandler {
                 for ev in &events {
                     count_decision(&self.rt, ev);
                 }
-                let written = match enqueue_audit(&self.rt, events).await {
+                let (unstored, failure) = match enqueue_audit(&self.rt, events).await {
                     Ok(written) => written,
                     Err(message) => return IpcResponse::Error { message },
                 };
-                let accepted = taken.len() - written.unstored.len();
-                refused.extend(written.unstored.iter().filter_map(|&n| taken.get(n)));
+                let accepted = taken.len() - unstored.len();
+                refused.extend(unstored.iter().filter_map(|&n| taken.get(n)));
                 refused.sort_unstable();
                 // An error only if nothing was stored: the client may then
                 // send it all again without duplicating anything.
@@ -1505,9 +1505,7 @@ impl IpcHandler for RuntimeIpcHandler {
                             "refused {unowned} audit events for sandboxes this peer does not own"
                         )
                     } else {
-                        written
-                            .failure
-                            .unwrap_or_else(|| "no audit event could be stored".to_string())
+                        failure.unwrap_or_else(|| "no audit event could be stored".to_string())
                     };
                     return IpcResponse::Error { message };
                 }
@@ -1688,14 +1686,10 @@ impl Drop for Unstored<'_> {
     }
 }
 
-/// Which of the events handed to the queue it did not store.
-#[derive(Debug, Default)]
-struct Written {
-    /// Their positions among those handed over.
-    unstored: Vec<usize>,
-    /// Why the last write failed, if one did.
-    failure: Option<String>,
-}
+/// The positions, among the events handed to the queue, of those it did not
+/// store, and why the last write failed, if one did. (A tuple: only the IPC
+/// handler, which is not built everywhere, reads it.)
+type Written = (Vec<usize>, Option<String>);
 
 /// Appends `events` to the audit queue on a blocking thread: a full queue
 /// rewrites and syncs its log, which must not stall the async runtime.
@@ -1728,7 +1722,7 @@ async fn enqueue_audit(rt: &ModuleRuntime, events: Vec<AuditEvent>) -> Result<Wr
         }
         let dropped = queue.dropped().saturating_sub(before);
         unstored.dedup();
-        (dropped, queue.len(), Written { unstored, failure })
+        (dropped, queue.len(), (unstored, failure))
     })
     .await;
     match written {
