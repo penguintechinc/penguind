@@ -23,7 +23,7 @@ use penguin_sdk::{
 
 use crate::broker::EventBroker;
 use crate::external::{ExternalLoadError, ExternalLoader};
-use crate::host::HostFactory;
+use crate::host::{HostError, HostFactory};
 use crate::state::PersistedState;
 
 /// An error from a supervisor operation.
@@ -51,6 +51,10 @@ pub enum SupervisorError {
     /// A module lifecycle or dispatch call itself failed.
     #[error("{0}")]
     Module(#[from] ModuleError),
+    /// The module's host services could not be built, usually because its
+    /// on-disk config is invalid. The module is not started.
+    #[error("{0}")]
+    Host(#[from] HostError),
 }
 
 /// Construction parameters for a [`Supervisor`].
@@ -206,7 +210,18 @@ impl Supervisor {
             .publish(state_event(name, ModuleState::Initializing));
 
         let schema = module.config_schema();
-        let host = self.inner.host_factory.host_for(name, schema.as_deref());
+        let host = match self.inner.host_factory.host_for(name, schema.as_deref()) {
+            Ok(host) => host,
+            Err(err) => {
+                self.inner
+                    .broker
+                    .publish(error_event(name, &err.to_string()));
+                self.inner
+                    .broker
+                    .publish(state_event(name, ModuleState::Disabled));
+                return Err(SupervisorError::Host(err));
+            }
+        };
 
         if let Err(err) = module.init(host.clone()).await {
             stop_failed_instance(&module, name).await;
@@ -676,7 +691,18 @@ impl Supervisor {
             .broker
             .publish(state_event(name, ModuleState::Initializing));
         let schema = module.config_schema();
-        let host = self.inner.host_factory.host_for(name, schema.as_deref());
+        let host = match self.inner.host_factory.host_for(name, schema.as_deref()) {
+            Ok(host) => host,
+            Err(err) => {
+                stop_failed_instance(&module, name).await;
+                drop(shared);
+                self.inner
+                    .broker
+                    .publish(error_event(name, &format!("restart host failed: {err}")));
+                self.boxed_report_failure(name, "restart host failed").await;
+                return;
+            }
+        };
 
         if let Err(err) = module.init(host.clone()).await {
             stop_failed_instance(&module, name).await;
