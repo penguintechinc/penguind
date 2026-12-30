@@ -20,6 +20,7 @@ use crate::broker::CoreSystemBroker;
 use crate::config::{CONFIG_SCHEMA, ModuleConfig, SandboxMode};
 use crate::error::AiSandboxError;
 use crate::flags::ResolvedFlags;
+use crate::fs_pool::FsPool;
 use crate::installer::{
     file_sha256, inspect_runtime, install_agent_wrappers, install_gvisor_runtime,
     runtime_target_for, uninstall_runtime,
@@ -28,8 +29,8 @@ use crate::ipc::{IpcHandler, IpcRequest, IpcResponse, PolicySnapshot};
 use crate::metrics::AiSandboxMetrics;
 use crate::plugins::{PluginManifest, PluginRegistry, build_mcp_isolation_plan};
 use crate::policy::{
-    EffectivePolicy, apply_managed_overlay, check_overlay_for_managed, compile_policy_input,
-    compile_unmanaged_policy, resolve_fs_access,
+    EffectivePolicy, FsAccess, apply_managed_overlay, check_overlay_for_managed,
+    compile_policy_input, compile_unmanaged_policy, resolve_fs,
 };
 use crate::store::{
     AuditEvent, AuditQueue, CachedPolicyState, SandboxInventory, SandboxRecord,
@@ -1285,9 +1286,15 @@ impl IpcHandler for RuntimeIpcHandler {
             }
             IpcRequest::CheckFsAccess { path, home_dir } => {
                 let snap = build_policy_snapshot(&self.rt).await;
-                let decision = resolve_fs_access(&snap.policy, &path, home_dir.as_deref());
+                let decision = FsPool::shared()
+                    .run(move || resolve_fs(&snap.policy, &path, home_dir.as_deref()))
+                    .await;
+                // A check that does not finish in time is a denial.
+                let (access, resolved_path) =
+                    decision.map_or((FsAccess::Deny, None), |d| (d.access, d.resolved));
                 IpcResponse::FsDecision {
-                    access: IpcResponse::fs_access_label(decision).to_string(),
+                    access: IpcResponse::fs_access_label(access).to_string(),
+                    resolved_path,
                 }
             }
             IpcRequest::PlanMcpIsolation {
@@ -1307,13 +1314,23 @@ impl IpcHandler for RuntimeIpcHandler {
                 } else {
                     mode
                 };
-                match build_mcp_isolation_plan(
-                    effective_mode,
-                    std::env::consts::OS,
-                    &extra_ro,
-                    &extra_rw,
-                    &ports,
-                ) {
+                let planned = FsPool::shared()
+                    .run(move || {
+                        build_mcp_isolation_plan(
+                            effective_mode,
+                            std::env::consts::OS,
+                            &extra_ro,
+                            &extra_rw,
+                            &ports,
+                        )
+                    })
+                    .await
+                    .unwrap_or_else(|| {
+                        Err(AiSandboxError::Policy(
+                            "path checks did not finish in time".to_string(),
+                        ))
+                    });
+                match planned {
                     Ok(plan) => IpcResponse::McpPlan {
                         plan: Box::new(plan),
                     },
@@ -3126,6 +3143,41 @@ policy:
             ipc(&module, update("running")).await,
             IpcResponse::Error { .. }
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fs_check_reports_the_resolved_path() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("work/real")).unwrap();
+        std::os::unix::fs::symlink(root.join("work/real"), root.join("work/link")).unwrap();
+        let policy = root.join("policy.yaml");
+        let yaml = format!(
+            "version: 1\nfilesystem:\n  read_only: [\"{}\"]\n",
+            root.join("work").display()
+        );
+        std::fs::write(&policy, yaml).unwrap();
+        let config = format!("local_policy_path: \"{}\"\n", policy.display());
+        let module = module_with(&dir, &Arc::default(), &config).await;
+        for (rel, access, resolved) in [
+            ("work/link/f", "read_only", Some(root.join("work/real/f"))),
+            ("elsewhere", "none", None),
+        ] {
+            let request = IpcRequest::CheckFsAccess {
+                path: root.join(rel).display().to_string(),
+                home_dir: None,
+            };
+            let IpcResponse::FsDecision {
+                access: got,
+                resolved_path,
+            } = ipc(&module, request).await
+            else {
+                panic!("no decision");
+            };
+            assert_eq!(got, access, "{rel}");
+            assert_eq!(resolved_path.map(PathBuf::from), resolved, "{rel}");
+        }
     }
 
     #[tokio::test]

@@ -122,6 +122,10 @@ pub enum IpcResponse {
     FsDecision {
         /// Resolved access (`deny`, `read_only`, `read_write`, `none`).
         access: String,
+        /// The path the decision is about, with every symlink resolved; only
+        /// set when access is granted. The launcher must open and mount
+        /// exactly this path, without following links.
+        resolved_path: Option<String>,
     },
     /// Compiled MCP isolation plan.
     McpPlan {
@@ -157,9 +161,13 @@ impl std::fmt::Debug for IpcResponse {
                 .field("egress_proxy_addr", egress_proxy_addr)
                 .field("proxy_token", &"<redacted>")
                 .finish(),
-            Self::FsDecision { access } => f
+            Self::FsDecision {
+                access,
+                resolved_path,
+            } => f
                 .debug_struct("FsDecision")
                 .field("access", access)
+                .field("resolved_path", resolved_path)
                 .finish(),
             Self::McpPlan { plan } => f.debug_struct("McpPlan").field("plan", plan).finish(),
             Self::Ok => f.write_str("Ok"),

@@ -122,9 +122,12 @@ fn checked_mcp_path(candidate: &str, label: &str) -> Result<PathBuf, AiSandboxEr
     validate_mcp_isolation_path(candidate, label)?;
     let mut path = normalize_path(candidate)?;
     if path.starts_with('/') {
-        path = real_path(&path).map_err(|_| {
-            AiSandboxError::Policy(format!("{label} '{candidate}' cannot be resolved"))
-        })?;
+        path = real_path(&path)
+            .ok()
+            .and_then(|real| real.to_str().map(str::to_string))
+            .ok_or_else(|| {
+                AiSandboxError::Policy(format!("{label} '{candidate}' cannot be resolved"))
+            })?;
         validate_mcp_isolation_path(&path, label)?;
     }
     Ok(PathBuf::from(path))

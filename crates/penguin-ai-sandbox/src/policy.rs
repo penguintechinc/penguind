@@ -4,10 +4,10 @@
 //! Implements the exact contract from WaddleAI's `ai-sandbox-machine-api.md`
 //! and `2026-12-24-ai-sandbox-design.md`.
 
-use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
+use std::ffi::OsString;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rand::RngCore;
@@ -366,7 +366,7 @@ pub fn apply_managed_overlay(
                     .read_only
                     .iter()
                     .chain(&managed.filesystem.read_write)
-                    .any(|m| path_covers(m, p, false));
+                    .any(|m| path_covers(Path::new(m), Path::new(p), false));
                 if !granted {
                     return Err(AiSandboxError::Policy(format!(
                         "read_only path '{p}' is outside the paths the managed policy grants"
@@ -791,24 +791,70 @@ pub enum FsAccess {
     None,
 }
 
+/// The answer to a filesystem access check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FsResolution {
+    /// What the sandbox may do with the path.
+    pub access: FsAccess,
+    /// The path the decision was made about, with every symlink resolved, when
+    /// access is granted. The launcher must open and mount exactly this path,
+    /// without following links: the requested one may since point elsewhere.
+    pub resolved: Option<String>,
+}
+
 /// Resolves filesystem access for `target_path`: the least that the policy and
 /// each of its ceilings allow. The invariant: for every path, access after
-/// [`apply_managed_overlay`] is never more than access before it.
+/// [`apply_managed_overlay`] is never more than access before it. A path that
+/// is longer than 4096 bytes, lies in `/proc`, `/sys` or `/dev/fd`, or does not
+/// resolve to a UTF-8 name is denied.
 pub fn resolve_fs_access(
     policy: &EffectivePolicy,
     target_path: &str,
     home_dir: Option<&str>,
 ) -> FsAccess {
+    resolve_fs(policy, target_path, home_dir).access
+}
+
+/// [`resolve_fs_access`] that also reports the path the decision applies to.
+pub fn resolve_fs(
+    policy: &EffectivePolicy,
+    target_path: &str,
+    home_dir: Option<&str>,
+) -> FsResolution {
+    let denied = FsResolution {
+        access: FsAccess::Deny,
+        resolved: None,
+    };
+    let fold = cfg!(target_os = "macos");
+    let home = match home_dir.map(normalize_path) {
+        Some(Ok(h)) if h.starts_with('/') => Some(h),
+        Some(_) => return denied,
+        None => None,
+    };
+    let requested = normalize_path(target_path)
+        .ok()
+        .and_then(|p| expand_home(&p, home.as_deref()));
+    let Some(Ok(target)) = requested.map(|p| real_path(&p)) else {
+        return denied;
+    };
+    let Some(name) = target.to_str().map(str::to_string) else {
+        return denied;
+    };
     let layers = std::iter::once(&policy.filesystem).chain(&policy.filesystem.ceilings);
-    layers
-        .map(|fs| layer_access(fs, target_path, home_dir))
+    let access = layers
+        .map(|fs| layer_access(fs, &target, home.as_deref(), fold))
         .min_by_key(|access| match access {
             FsAccess::Deny => 0,
             FsAccess::None => 1,
             FsAccess::ReadOnly => 2,
             FsAccess::ReadWrite => 3,
         })
-        .unwrap_or(FsAccess::Deny)
+        .unwrap_or(FsAccess::Deny);
+    let granted = matches!(access, FsAccess::ReadOnly | FsAccess::ReadWrite);
+    FsResolution {
+        access,
+        resolved: granted.then_some(name),
+    }
 }
 
 /// Access under one set of rules:
@@ -823,17 +869,8 @@ pub fn resolve_fs_access(
 ///   `read_only` entry still downgrades whatever it points at.
 /// - On macOS, `deny` and `read_only` match case-insensitively; grants match
 ///   exactly, so a case mismatch refuses rather than allows.
-fn layer_access(fs: &FilesystemPolicy, target_path: &str, home_dir: Option<&str>) -> FsAccess {
-    let fold = cfg!(target_os = "macos");
-    let home = match home_dir.map(normalize_path) {
-        Some(Ok(h)) if h.starts_with('/') => Some(h),
-        Some(_) => return FsAccess::Deny,
-        None => None,
-    };
-    let expand = |raw: &str| expand_home(&normalize_path(raw).ok()?, home.as_deref());
-    let Some(Ok(target)) = expand(target_path).map(|p| real_path(&p)) else {
-        return FsAccess::Deny;
-    };
+fn layer_access(fs: &FilesystemPolicy, target: &Path, home: Option<&str>, fold: bool) -> FsAccess {
+    let expand = |raw: &str| expand_home(&normalize_path(raw).ok()?, home);
 
     for raw in &fs.deny {
         // A deny entry that cannot be applied refuses the request.
@@ -842,14 +879,14 @@ fn layer_access(fs: &FilesystemPolicy, target_path: &str, home_dir: Option<&str>
         };
         // An unresolvable entry denies its deepest resolvable ancestor.
         let real = real_path(&lexical).unwrap_or_else(|ancestor| ancestor);
-        if path_covers(&lexical, &target, fold) || path_covers(&real, &target, fold) {
+        if path_covers(Path::new(&lexical), target, fold) || path_covers(&real, target, fold) {
             return FsAccess::Deny;
         }
     }
 
     struct Entry {
-        lexical: String,
-        real: Option<String>,
+        lexical: PathBuf,
+        real: Option<PathBuf>,
         read_only: bool,
     }
     let mut entries = Vec::new();
@@ -859,7 +896,7 @@ fn layer_access(fs: &FilesystemPolicy, target_path: &str, home_dir: Option<&str>
         match expand(raw) {
             Some(lexical) => entries.push(Entry {
                 real: real_path(&lexical).ok(),
-                lexical,
+                lexical: PathBuf::from(lexical),
                 read_only,
             }),
             // A protection that cannot be placed downgrades every grant.
@@ -886,14 +923,14 @@ fn layer_access(fs: &FilesystemPolicy, target_path: &str, home_dir: Option<&str>
                     .is_some_and(|outer| path_covers(outer, real, false))
             });
         let depth = path_depth(real);
-        if may_grant && path_covers(real, &target, false) {
+        if may_grant && path_covers(real, target, false) {
             if entry.read_only {
                 granted_ro = true;
             } else {
                 best_rw = best_rw.max(Some(depth));
             }
         }
-        if entry.read_only && path_covers(real, &target, fold) {
+        if entry.read_only && path_covers(real, target, fold) {
             if may_grant {
                 best_ro = best_ro.max(Some(depth));
             } else {
@@ -914,6 +951,11 @@ fn layer_access(fs: &FilesystemPolicy, target_path: &str, home_dir: Option<&str>
 /// trailing `/`, and refuses `..`, NUL and every other relative form.
 pub(crate) fn normalize_path(raw: &str) -> Result<String, AiSandboxError> {
     let refuse = |why: &str| AiSandboxError::Policy(format!("path '{raw}' {why}"));
+    if raw.len() > MAX_PATH_BYTES {
+        return Err(AiSandboxError::Policy(format!(
+            "a path is longer than {MAX_PATH_BYTES} bytes"
+        )));
+    }
     if raw.contains('\0') {
         return Err(refuse("contains a NUL byte"));
     }
@@ -933,11 +975,15 @@ pub(crate) fn normalize_path(raw: &str) -> Result<String, AiSandboxError> {
     if parts.contains(&"..") {
         return Err(refuse("must not contain '..'"));
     }
-    Ok(match (root, parts.is_empty()) {
+    let normalized = match (root, parts.is_empty()) {
         (_, true) => root.to_string(),
         ("/", false) => format!("/{}", parts.join("/")),
         (_, false) => format!("~/{}", parts.join("/")),
-    })
+    };
+    if in_process_view(Path::new(&normalized)) {
+        return Err(refuse("is in /proc, /sys or /dev/fd"));
+    }
+    Ok(normalized)
 }
 
 /// Expands a normalised `~` path; `None` when no home directory is known.
@@ -952,55 +998,105 @@ fn expand_home(path: &str, home: Option<&str>) -> Option<String> {
     })
 }
 
-/// Resolves every symlink in a normalised absolute path. Components that do
-/// not exist yet are kept as written, so new files can be checked. On failure
-/// (dangling or looping link, unreadable or non-directory parent) the error
-/// carries the deepest ancestor that did resolve.
-pub(crate) fn real_path(path: &str) -> Result<String, String> {
+/// Longest path accepted from a request or a policy.
+const MAX_PATH_BYTES: usize = 4096;
+/// Symlinks followed while resolving one path.
+const MAX_SYMLINK_HOPS: usize = 40;
+
+/// Paths that mean something different in every process: resolving one here
+/// would answer for this service, not for the sandbox.
+fn in_process_view(path: &Path) -> bool {
+    ["/proc", "/sys", "/dev/fd"]
+        .iter()
+        .any(|root| path.starts_with(root))
+}
+
+/// Resolves every symlink in a normalised absolute path, one component at a
+/// time so that no hop through `/proc`, `/sys` or `/dev/fd` goes unseen.
+/// Components that do not exist yet are kept as written, so new files can be
+/// checked. On failure (dangling or looping link, unreadable or non-directory
+/// parent, refused hop) the error carries the deepest ancestor that did
+/// resolve. Blocks on the filesystem: callers serving requests use `FsPool`.
+pub(crate) fn real_path(path: &str) -> Result<PathBuf, PathBuf> {
     let mut current = PathBuf::from("/");
-    let mut parts = path.split('/').filter(|c| !c.is_empty());
-    let text = |p: &Path| p.to_str().map(str::to_string);
-    while let Some(part) = parts.next() {
-        let next = current.join(part);
-        match std::fs::canonicalize(&next) {
-            Ok(real) => current = real,
-            Err(_)
-                if std::fs::symlink_metadata(&next)
-                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                current = next;
-                current.extend(parts.by_ref());
+    if path.len() > MAX_PATH_BYTES {
+        return Err(current);
+    }
+    let parts = |p: &Path| -> Vec<OsString> {
+        p.components()
+            .filter(|c| !matches!(c, Component::RootDir))
+            .map(|c| c.as_os_str().to_os_string())
+            .collect()
+    };
+    let mut queue: VecDeque<OsString> = parts(Path::new(path)).into();
+    // How many components at the front of the queue came from a link.
+    let mut from_link = 0usize;
+    let mut hops = 0usize;
+    while let Some(part) = queue.pop_front() {
+        let linked = from_link > 0;
+        from_link = from_link.saturating_sub(1);
+        if part == ".." {
+            current.pop();
+            continue;
+        }
+        let next = current.join(&part);
+        if in_process_view(&next) {
+            return Err(current);
+        }
+        match std::fs::symlink_metadata(&next) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                hops += 1;
+                let Ok(link) = std::fs::read_link(&next) else {
+                    return Err(current);
+                };
+                if hops > MAX_SYMLINK_HOPS {
+                    return Err(current);
+                }
+                if link.is_absolute() {
+                    current = PathBuf::from("/");
+                }
+                let target = parts(&link);
+                from_link += target.len();
+                for part in target.into_iter().rev() {
+                    queue.push_front(part);
+                }
             }
-            Err(_) => return Err(text(&current).unwrap_or_else(|| "/".to_string())),
+            Ok(meta) if meta.is_dir() || queue.is_empty() => current = next,
+            // A missing name is kept as written, unless a link promised it.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !linked => {
+                current = next;
+                current.extend(queue.drain(..));
+            }
+            _ => return Err(current),
         }
     }
-    text(&current).ok_or_else(|| "/".to_string())
+    Ok(current)
 }
 
-/// Component-wise prefix test on normalised paths. `fold` compares
-/// case-insensitively.
-fn path_covers(prefix: &str, target: &str, fold: bool) -> bool {
-    let (prefix, target) = if fold {
-        (
-            Cow::Owned(prefix.to_lowercase()),
-            Cow::Owned(target.to_lowercase()),
-        )
-    } else {
-        (Cow::Borrowed(prefix), Cow::Borrowed(target))
+/// Component-wise prefix test on normalised paths, comparing the OS bytes.
+/// `fold` compares case-insensitively.
+fn path_covers(prefix: &Path, target: &Path, fold: bool) -> bool {
+    let bytes = |p: &Path| {
+        let raw = p.as_os_str().as_encoded_bytes();
+        match (fold, p.to_str()) {
+            (false, _) => raw.to_vec(),
+            (true, Some(text)) => text.to_lowercase().into_bytes(),
+            (true, None) => raw.to_ascii_lowercase(),
+        }
     };
-    if *prefix == *"/" {
-        return target.starts_with('/');
+    let (prefix, target) = (bytes(prefix), bytes(target));
+    if prefix == b"/" {
+        return target.starts_with(b"/");
     }
     target
-        .strip_prefix(&*prefix)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        .strip_prefix(prefix.as_slice())
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
 }
 
-fn path_depth(path: &str) -> usize {
-    if path == "/" {
-        return 0;
-    }
-    path.split('/').filter(|s| !s.is_empty()).count()
+fn path_depth(path: &Path) -> usize {
+    path.components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .count()
 }
 
 /// Validates a sandbox ID against `^[a-z0-9][a-z0-9._-]{0,127}$`.
@@ -1526,9 +1622,17 @@ mod tests {
 
     #[test]
     fn case_folding_is_applied_only_when_asked() {
-        assert!(path_covers("/Work/Secret", "/work/secret/k", true));
-        assert!(!path_covers("/Work/Secret", "/work/secret/k", false));
-        assert!(!path_covers("/work", "/workx", true));
+        assert!(path_covers(
+            Path::new("/Work/Secret"),
+            Path::new("/work/secret/k"),
+            true
+        ));
+        assert!(!path_covers(
+            Path::new("/Work/Secret"),
+            Path::new("/work/secret/k"),
+            false
+        ));
+        assert!(!path_covers(Path::new("/work"), Path::new("/workx"), true));
     }
 
     #[cfg(unix)]
@@ -1737,5 +1841,57 @@ mod tests {
             }
         }
         assert!(applied > 500, "only {applied} overlays were accepted");
+    }
+
+    #[test]
+    fn overlong_paths_are_refused() {
+        let mut p = EffectivePolicy::default();
+        p.filesystem.read_write = vec!["/".to_string()];
+        let long = format!("/{}", "a/".repeat(2100));
+        assert_eq!(resolve_fs_access(&p, &long, None), FsAccess::Deny);
+        assert!(normalize_path(&long).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paths_that_resolve_in_the_service_process_are_refused() {
+        let t = Tree::new(&["work"]);
+        t.link("/proc/self/root", "work/root");
+        t.link("/proc/self/cwd", "work/cwd");
+        t.link("/sys", "work/sys");
+        let mut p = EffectivePolicy::default();
+        p.filesystem.read_write = vec!["/".to_string()];
+        for path in [
+            "/proc",
+            "/proc/self/environ",
+            "/proc/self/root/etc/hostname",
+            "/dev/fd/0",
+            "/dev/stdin",
+            "/sys/kernel",
+        ] {
+            assert_eq!(resolve_fs_access(&p, path, None), FsAccess::Deny, "{path}");
+        }
+        for rel in ["work/root/etc", "work/cwd/Cargo.toml", "work/sys/kernel"] {
+            assert_eq!(t.access(&p, rel), FsAccess::Deny, "{rel}");
+        }
+        assert_eq!(t.access(&p, "work/f"), FsAccess::ReadWrite);
+        for entry in ["/proc/self/root", "/sys", "/dev/fd"] {
+            let yaml = format!("version: 1\nfilesystem:\n  read_only: [\"{entry}\"]\n");
+            assert!(compile_unmanaged_policy(&yaml).is_err(), "{entry}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_deny_entry_with_a_non_utf8_target_denies_only_that_target() {
+        use std::os::unix::ffi::OsStrExt;
+        let t = Tree::new(&["work"]);
+        let bad = std::path::Path::new(&t.p("work")).join(std::ffi::OsStr::from_bytes(b"\xff"));
+        std::fs::create_dir(&bad).unwrap();
+        std::os::unix::fs::symlink(&bad, t.p("deny-link")).unwrap();
+        std::os::unix::fs::symlink(&bad, t.p("work/via")).unwrap();
+        let p = t.policy(&["work"], &[], &["deny-link"]);
+        assert_eq!(t.access(&p, "work/fine"), FsAccess::ReadWrite);
+        assert_eq!(t.access(&p, "work/via/secret"), FsAccess::Deny);
     }
 }

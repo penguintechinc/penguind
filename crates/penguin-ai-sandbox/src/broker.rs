@@ -7,13 +7,14 @@
 //! `sentrydarwin`, and Windows WSL2 Ubuntu launch plans.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 
 use async_trait::async_trait;
 
 use penguin_sdk::{BrokerRequest, BrokerResponse, ModuleError, SystemBroker, SystemCapability};
 
 use crate::error::AiSandboxError;
+use crate::fs_pool::FsPool;
 use crate::plugins::validate_mcp_isolation_path;
 use crate::policy::{EffectivePolicy, real_path};
 
@@ -136,12 +137,11 @@ pub fn validate_hook_config_path_in(home: &Path, target: &Path) -> Result<(), Ai
     // The parent as resolved must be the parent under the resolved home.
     let resolve = |path: &Path| path.to_str().and_then(|p| real_path(p).ok());
     let parent = target.parent().and_then(resolve);
-    let expected = resolve(home).map(|real_home| {
-        let mut path = PathBuf::from(real_home);
+    let expected = resolve(home).map(|mut path| {
         path.extend(Path::new(suffix).parent());
         path
     });
-    if parent.is_none() || parent.map(PathBuf::from) != expected {
+    if parent.is_none() || parent != expected {
         return Err(AiSandboxError::Policy(format!(
             "host config path '{shown}' goes through a symlinked directory"
         )));
@@ -194,7 +194,11 @@ impl SystemBroker for CoreSystemBroker {
                 action,
                 ..
             } => {
-                Self::validate_hook_config_path(&target_path)
+                let target = target_path.clone();
+                FsPool::shared()
+                    .run(move || Self::validate_hook_config_path(&target))
+                    .await
+                    .ok_or_else(|| ModuleError::new("host config path check timed out"))?
                     .map_err(|e| ModuleError::new(e.to_string()))?;
                 Ok(BrokerResponse {
                     ok: true,
