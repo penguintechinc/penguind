@@ -84,11 +84,11 @@ pub enum IpcRequest {
 pub struct PolicySnapshot {
     /// Effective policy document.
     pub policy: EffectivePolicy,
-    /// Policy-only SHA-256 hex digest (if managed).
+    /// `policy_etag` of the managed policy, if penguind supplied one.
     pub etag: Option<String>,
     /// `true` when the machine is in managed mode, `false` in unmanaged mode.
     pub managed: bool,
-    /// `false` when revoked.
+    /// `false` when the policy, an overlay or the stored state is unusable.
     pub allow_new_sandboxes: bool,
     /// Reason new sandboxes are refused, if any.
     pub deny_reason: Option<String>,
@@ -97,7 +97,7 @@ pub struct PolicySnapshot {
 }
 
 /// Response returned by the system module over the local UDS.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum IpcResponse {
     /// Policy snapshot response.
@@ -135,6 +135,37 @@ pub enum IpcResponse {
         /// Error description.
         message: String,
     },
+}
+
+/// Written by hand so the proxy secret cannot reach a log through `{:?}`.
+impl std::fmt::Debug for IpcResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Policy { snapshot } => f
+                .debug_struct("Policy")
+                .field("snapshot", snapshot)
+                .finish(),
+            Self::Broker { response } => f
+                .debug_struct("Broker")
+                .field("response", response)
+                .finish(),
+            Self::Registered {
+                egress_proxy_addr,
+                proxy_token: _,
+            } => f
+                .debug_struct("Registered")
+                .field("egress_proxy_addr", egress_proxy_addr)
+                .field("proxy_token", &"<redacted>")
+                .finish(),
+            Self::FsDecision { access } => f
+                .debug_struct("FsDecision")
+                .field("access", access)
+                .finish(),
+            Self::McpPlan { plan } => f.debug_struct("McpPlan").field("plan", plan).finish(),
+            Self::Ok => f.write_str("Ok"),
+            Self::Error { message } => f.debug_struct("Error").field("message", message).finish(),
+        }
+    }
 }
 
 impl IpcResponse {
@@ -314,6 +345,18 @@ pub async fn send_ipc_request(
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn debug_output_never_contains_the_proxy_token() {
+        let response = IpcResponse::Registered {
+            egress_proxy_addr: "127.0.0.1:9".to_string(),
+            proxy_token: "s3cr3t-token".to_string(),
+        };
+        for text in [format!("{response:?}"), format!("{:#?}", Some(&response))] {
+            assert!(!text.contains("s3cr3t"), "{text}");
+            assert!(text.contains("127.0.0.1:9"), "{text}");
+        }
+    }
 
     struct DummyHandler;
 

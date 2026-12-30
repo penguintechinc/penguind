@@ -48,7 +48,7 @@ impl AiSandboxMetrics {
 
         let audit_queue_depth = IntGauge::with_opts(Opts::new(
             "penguin_ai_sandbox_audit_queue_depth",
-            "Queued audit events awaiting upload",
+            "Audit events held in the bounded local queue",
         ))
         .expect("valid gauge");
 

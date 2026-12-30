@@ -21,8 +21,8 @@ pub const MAX_SANDBOX_ID_LEN: usize = 128;
 /// Required length of a lowercase hex SHA-256 `applied_etag`.
 pub const ETAG_HEX_LEN: usize = 64;
 
-/// Effective sandbox policy returned by WaddleAI `/api/v1/ai-sandbox/agent/sync`
-/// or compiled from local files in unmanaged mode.
+/// Effective sandbox policy, compiled from the `policy` penguind supplies
+/// or from local files in unmanaged mode.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffectivePolicy {
     /// Policy schema version (always `1`).

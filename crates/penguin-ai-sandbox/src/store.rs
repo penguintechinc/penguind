@@ -1,7 +1,7 @@
 //! Durable on-disk state for `penguin-ai-sandbox`: cached policy/sync state,
 //! bounded audit queue, and sandbox inventory.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -59,9 +59,6 @@ pub struct CachedPolicyState {
     /// `policy_etag` the last good policy was accepted with.
     #[serde(default)]
     pub policy_etag: Option<String>,
-    /// Sandbox IDs with pending stop requests.
-    #[serde(default)]
-    pub pending_stops: BTreeSet<String>,
 }
 
 impl CachedPolicyState {

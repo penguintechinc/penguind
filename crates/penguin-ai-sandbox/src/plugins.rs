@@ -2,8 +2,8 @@
 //! OS-native MCP server isolation (`mcp_isolation.rs` + `plugin.rs` parity
 //! from `experiments/gvisor-sandbox`).
 //!
-//! In managed mode (enrolled with WaddleAI), plugins and dynamic harnesses
-//! cannot widen the WaddleAI `EffectivePolicy`: any plugin policy fragment is
+//! In managed mode, plugins and dynamic harnesses
+//! cannot widen the managed `EffectivePolicy`: any plugin policy fragment is
 //! applied through [`crate::policy::apply_managed_overlay`] (tighten-only).
 
 use std::collections::BTreeMap;

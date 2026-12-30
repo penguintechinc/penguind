@@ -104,8 +104,7 @@ impl Module for AiSandboxModule {
         ModuleInfo {
             name: MODULE_NAME.to_string(),
             version: MODULE_VERSION.to_string(),
-            description: "Local gVisor sandbox policy sync, audit queue, and egress proxy"
-                .to_string(),
+            description: "Local gVisor sandbox policy, audit queue, and egress proxy".to_string(),
             license_feature: String::new(),
         }
     }
@@ -471,8 +470,7 @@ impl Module for AiSandboxModule {
             CommandSpec {
                 name: "uninstall".to_string(),
                 use_line: "uninstall".to_string(),
-                short: "Remove installed gVisor binaries, wrappers, and machine credential"
-                    .to_string(),
+                short: "Remove installed gVisor binaries and wrappers".to_string(),
                 ..Default::default()
             },
             CommandSpec {
@@ -1088,15 +1086,6 @@ impl IpcHandler for RuntimeIpcHandler {
                                 .running_sandboxes
                                 .set(inv.running_count() as i64);
                         }
-                        {
-                            let mut st = self.rt.state.lock().await;
-                            st.pending_stops.remove(&sandbox_id);
-                            if let Err(e) = st.save(&self.rt.data_dir) {
-                                return IpcResponse::Error {
-                                    message: format!("failed to persist module state: {e}"),
-                                };
-                            }
-                        }
                         IpcResponse::Ok
                     }
                     _ => IpcResponse::Error {
@@ -1227,7 +1216,7 @@ async fn build_policy_snapshot(rt: &ModuleRuntime) -> PolicySnapshot {
         inv.list()
     };
 
-    let mut stop_ids: std::collections::BTreeSet<String> = st_snap.pending_stops.clone();
+    let mut stop_ids = std::collections::BTreeSet::new();
     for rec in inv_items {
         if rec.pending_stop && rec.state != "stopped" {
             stop_ids.insert(rec.sandbox_id);
