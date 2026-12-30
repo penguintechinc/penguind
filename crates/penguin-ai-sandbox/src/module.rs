@@ -89,7 +89,7 @@ async fn install_runtime(
     install_agent_wrappers(&bin_dir)?;
     drop(held);
     // What the daemon accepts is what gets reported.
-    let checked = rt.runtime.check().await;
+    let checked = rt.runtime.refresh().await;
     if !checked.installed {
         return Err(AiSandboxError::Config(format!(
             "installed runtime {} did not verify: {}",

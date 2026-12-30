@@ -21,6 +21,11 @@ pub enum AiSandboxError {
     #[error("client error: {0}")]
     Client(String),
 
+    /// A check could not be carried out, so it says nothing about its subject
+    /// and is worth making again.
+    #[error("could not be checked: {0}")]
+    Unavailable(String),
+
     /// Local IPC socket or peer-credential verification failure.
     #[error("ipc error: {0}")]
     Ipc(String),

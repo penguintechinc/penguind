@@ -295,8 +295,7 @@ fn check_access(_path: &Path, _meta: &fs::Metadata) -> Result<(), AiSandboxError
 
 /// `path` must be what `kind` says, not a link to it.
 fn require(path: &Path, directory: bool) -> Result<(), AiSandboxError> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| mismatch(format!("{} is missing: {e}", path.display())))?;
+    let meta = fs::symlink_metadata(path).map_err(|e| absent(path, e))?;
     let right = if directory {
         meta.is_dir()
     } else {
@@ -312,10 +311,18 @@ fn require(path: &Path, directory: bool) -> Result<(), AiSandboxError> {
     check_access(path, &meta)
 }
 
+/// A missing file is a fact about the runtime; any other failure to look at
+/// one (no permission, no descriptor, a bad disk) is not.
+fn absent(path: &Path, err: std::io::Error) -> AiSandboxError {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        return mismatch(format!("{} is missing: {err}", path.display()));
+    }
+    AiSandboxError::Unavailable(format!("{}: {err}", path.display()))
+}
+
 /// The directory runtime files live in; it may itself be reached by a link.
 fn check_bin_dir(bin_dir: &Path) -> Result<(), AiSandboxError> {
-    let meta = fs::metadata(bin_dir)
-        .map_err(|e| mismatch(format!("{} is missing: {e}", bin_dir.display())))?;
+    let meta = fs::metadata(bin_dir).map_err(|e| absent(bin_dir, e))?;
     check_access(bin_dir, &meta)
 }
 
@@ -448,14 +455,21 @@ fn extracted_files(root: &Path) -> Result<BTreeMap<String, PathBuf>, AiSandboxEr
     Ok(files)
 }
 
-/// What the files of the pinned release hash to, taken from the archive.
-fn pinned_hashes(archive: &[u8], sha256: &str) -> Result<FileHashes, AiSandboxError> {
+/// What the files of the pinned release hash to, taken from the archive by
+/// unpacking it under `scratch_root`. The caller has checked the archive, so a
+/// failure here is the machine's: no space, no `tar`, no permission.
+fn pinned_hashes(
+    archive: &[u8],
+    sha256: &str,
+    scratch_root: &Path,
+) -> Result<FileHashes, AiSandboxError> {
     use rand::RngCore;
-    let scratch = std::env::temp_dir().join(format!(
+    let unavailable = |e: AiSandboxError| AiSandboxError::Unavailable(e.to_string());
+    let scratch = scratch_root.join(format!(
         "penguin-ai-sandbox-verify-{:016x}",
         rand::rng().next_u64()
     ));
-    create_private_dir(&scratch)?;
+    create_private_dir(&scratch).map_err(|e| unavailable(e.into()))?;
     let hashes =
         extract_pinned(archive, sha256, &scratch, &AtomicBool::new(false)).and_then(|()| {
             extracted_files(&scratch)?
@@ -467,7 +481,7 @@ fn pinned_hashes(archive: &[u8], sha256: &str) -> Result<FileHashes, AiSandboxEr
     if let Err(err) = removed {
         tracing::warn!(error = %err, path = %scratch.display(), "failed to remove scratch files");
     }
-    hashes
+    hashes.map_err(unavailable)
 }
 
 /// Checks the installed runtime against the kept archive, and that archive
@@ -478,6 +492,7 @@ pub(crate) fn verify_linux_runtime(
     release: &str,
     sha256: &str,
     known: &mut Option<FileHashes>,
+    scratch_root: &Path,
 ) -> Result<String, AiSandboxError> {
     check_bin_dir(bin_dir)?;
     require(&bin_dir.join(RELEASES_DIR), true)?;
@@ -509,7 +524,7 @@ pub(crate) fn verify_linux_runtime(
     }
     let expected = match known {
         Some(hashes) => hashes,
-        None => known.insert(pinned_hashes(&archive, sha256)?),
+        None => known.insert(pinned_hashes(&archive, sha256, scratch_root)?),
     };
 
     let mut installed = BTreeMap::from([("runsc".to_string(), release_dir.join("runsc"))]);
@@ -560,7 +575,8 @@ pub fn inspect_linux_runtime(
     release: &str,
     archive_sha256: &str,
 ) -> RuntimeInstallStatus {
-    let verified = verify_linux_runtime(bin_dir, release, archive_sha256, &mut None);
+    let scratch = std::env::temp_dir();
+    let verified = verify_linux_runtime(bin_dir, release, archive_sha256, &mut None, &scratch);
     linux_status(bin_dir, release, verified)
 }
 
@@ -1112,6 +1128,19 @@ mod tests {
     #[cfg(unix)]
     use std::sync::Arc;
 
+    /// The archive has been checked by then, so `tar` failing on it is the
+    /// machine's doing.
+    #[test]
+    fn a_failing_unpack_is_not_a_finding_about_the_runtime() {
+        let garbage = b"not an archive";
+        let sha = hex(&Sha256::digest(garbage));
+        let result = pinned_hashes(garbage, &sha, &std::env::temp_dir());
+        assert!(
+            matches!(result, Err(AiSandboxError::Unavailable(_))),
+            "{result:?}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_child_whose_waiter_gave_up_is_killed() {
@@ -1480,9 +1509,25 @@ mod tests {
     fn a_changed_archive_is_refused_after_its_hashes_are_known() {
         let (_tmp, bin_dir, sha) = seeded();
         let mut known = None;
-        verify_linux_runtime(&bin_dir, "release-test", &sha, &mut known).unwrap();
+        verify_linux_runtime(
+            &bin_dir,
+            "release-test",
+            &sha,
+            &mut known,
+            &std::env::temp_dir(),
+        )
+        .unwrap();
         fs::write(file(&bin_dir, ARCHIVE_NAME), b"other").unwrap();
-        assert!(verify_linux_runtime(&bin_dir, "release-test", &sha, &mut known).is_err());
+        assert!(
+            verify_linux_runtime(
+                &bin_dir,
+                "release-test",
+                &sha,
+                &mut known,
+                &std::env::temp_dir()
+            )
+            .is_err()
+        );
     }
 
     #[test]
