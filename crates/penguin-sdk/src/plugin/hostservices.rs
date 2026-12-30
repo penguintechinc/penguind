@@ -23,13 +23,18 @@
 //! `general.md`'s "new/never-seen flags default OFF" policy.
 //!
 //! [`Logger::log`] and [`EventSink::publish`] are sync-and-fire-and-forget
-//! for the same reason: logging and eventing are best-effort, so each call
-//! spawns its RPC rather than blocking the caller on it.
+//! for the same reason: logging and eventing are best-effort, so neither
+//! blocks the caller on its RPC. An event spawns it. A log line joins a queue
+//! of [`LOG_QUEUE`] that one task sends from; lines that do not fit are
+//! counted and reported.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use tokio::sync::mpsc;
 
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -47,6 +52,10 @@ use crate::plugin::error::PluginError;
 
 /// How often the cached feature flags are fetched again.
 const FLAG_REFRESH: Duration = Duration::from_secs(60);
+/// Most log lines waiting to be sent.
+const LOG_QUEUE: usize = 256;
+/// Longest one log request may take, so that a stuck one does not end logging.
+const LOG_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest one flag request may take.
 const FLAG_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -106,11 +115,7 @@ impl RemoteHostServices {
         let tier = fetch_license_tier(client.clone()).await;
 
         Ok(RemoteHostServices {
-            logger: Arc::new(RemoteLogger {
-                client: client.clone(),
-                // Events come from any thread once tracing is forwarded here.
-                runtime: tokio::runtime::Handle::current(),
-            }),
+            logger: Arc::new(RemoteLogger::to_host(client.clone())),
             secrets: Arc::new(RemoteSecretStore {
                 client: client.clone(),
             }),
@@ -204,27 +209,73 @@ async fn fetch_license_tier(mut client: HostServiceClient<Channel>) -> String {
 /// [`Logger`] backed by `HostService.Log`. See the module doc comment on why
 /// this fires and forgets rather than blocking `log()`'s sync caller.
 struct RemoteLogger {
-    client: HostServiceClient<Channel>,
-    runtime: tokio::runtime::Handle,
+    /// Events come from any thread once tracing is forwarded here.
+    queue: mpsc::Sender<pb::LogRequest>,
+    /// Lines that found the queue full and are not yet reported.
+    dropped: Arc<AtomicU64>,
+}
+
+fn log_request(level: LogLevel, message: &str, fields: &[(&str, &str)]) -> pb::LogRequest {
+    pb::LogRequest {
+        api_version: API_VERSION.to_string(),
+        level: level.as_str().to_string(),
+        message: message.to_string(),
+        fields: fields
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+    }
+}
+
+impl RemoteLogger {
+    /// A logger whose lines one task hands to `send`, in order, for as long as
+    /// the logger lives.
+    fn new<S, F>(mut send: S) -> Self
+    where
+        S: FnMut(pb::LogRequest) -> F + Send + 'static,
+        F: Future<Output = ()> + Send,
+    {
+        let (queue, mut lines) = mpsc::channel(LOG_QUEUE);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let lost = Arc::clone(&dropped);
+        tokio::spawn(async move {
+            // Lines are dropped only while others wait, so this comes round.
+            while let Some(line) = lines.recv().await {
+                let count = lost.swap(0, Ordering::Relaxed);
+                if count > 0 {
+                    let count = count.to_string();
+                    let fields = [("dropped", count.as_str())];
+                    send(log_request(LogLevel::Warn, "log lines dropped", &fields)).await;
+                }
+                send(line).await;
+            }
+        });
+        Self { queue, dropped }
+    }
+
+    /// A logger that sends to the host through `client`.
+    fn to_host(client: HostServiceClient<Channel>) -> Self {
+        Self::new(move |request| {
+            let mut client = client.clone();
+            async move {
+                match tokio::time::timeout(LOG_TIMEOUT, client.log(request)).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(status)) => {
+                        tracing::debug!(error = %status, "HostService.Log failed");
+                    }
+                    Err(_) => tracing::debug!("HostService.Log timed out"),
+                }
+            }
+        })
+    }
 }
 
 impl Logger for RemoteLogger {
     fn log(&self, level: LogLevel, message: &str, fields: &[(&str, &str)]) {
-        let mut client = self.client.clone();
-        let request = pb::LogRequest {
-            api_version: API_VERSION.to_string(),
-            level: level.as_str().to_string(),
-            message: message.to_string(),
-            fields: fields
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect(),
-        };
-        self.runtime.spawn(async move {
-            if let Err(status) = client.log(request).await {
-                tracing::debug!(error = %status, "HostService.Log failed");
-            }
-        });
+        let line = log_request(level, message, fields);
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.queue.try_send(line) {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -576,5 +627,49 @@ mod flag_tests {
     async fn an_unnamed_flag_is_unknown_on_first_read() {
         let flags = Flags::default();
         assert_eq!(checker(&flags).await.cached_feature("other"), None);
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_full_log_queue_counts_what_it_drops_and_one_task_sends_the_rest() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let started = Arc::new(AtomicU64::new(0));
+        let logger = {
+            let (gate, sent, started) = (gate.clone(), sent.clone(), started.clone());
+            RemoteLogger::new(move |request| {
+                started.fetch_add(1, Ordering::SeqCst);
+                let (gate, sent) = (gate.clone(), sent.clone());
+                async move {
+                    let _open = gate.acquire().await;
+                    sent.lock().unwrap().push(request);
+                }
+            })
+        };
+        for n in 0..LOG_QUEUE + 10 {
+            logger.log(LogLevel::Warn, &n.to_string(), &[]);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // One request at a time, however many lines wait.
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        gate.close();
+        for _ in 0..200 {
+            if sent.lock().unwrap().len() > LOG_QUEUE {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let sent = sent.lock().unwrap();
+        // The queued lines, and the report of the other ten.
+        assert_eq!(sent.len(), LOG_QUEUE + 1);
+        let report = sent.iter().find(|r| r.message == "log lines dropped");
+        let fields = &report.expect("no report of the dropped lines").fields;
+        assert_eq!(fields.get("dropped").map(String::as_str), Some("10"));
+        let last = sent.last().map(|r| r.message.clone());
+        assert_eq!(last, Some((LOG_QUEUE - 1).to_string()));
     }
 }
