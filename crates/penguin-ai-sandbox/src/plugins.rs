@@ -116,12 +116,25 @@ pub fn validate_mcp_isolation_path(candidate: &str, label: &str) -> Result<(), A
     Ok(())
 }
 
-/// Normalises a requested path and, when absolute, resolves its symlinks, so
-/// the secret-path check sees what the sandbox would actually be granted.
-fn checked_mcp_path(candidate: &str, label: &str) -> Result<PathBuf, AiSandboxError> {
+/// Normalises a requested path, expands `~` with `home` (the requesting user's)
+/// and resolves symlinks, so the secret-path check sees what the sandbox would
+/// actually be granted.
+fn checked_mcp_path(
+    candidate: &str,
+    home: Option<&str>,
+    label: &str,
+) -> Result<PathBuf, AiSandboxError> {
     validate_mcp_isolation_path(candidate, label)?;
     let mut path = normalize_path(candidate)?;
-    if path.starts_with('/') {
+    if let Some(rest) = path.strip_prefix('~') {
+        let home = home.filter(|h| h.starts_with('/')).ok_or_else(|| {
+            AiSandboxError::Policy(format!(
+                "{label} '{candidate}' needs a home directory, and the requester's is unknown"
+            ))
+        })?;
+        path = normalize_path(&format!("{home}{rest}"))?;
+    }
+    {
         path = real_path(&path)
             .ok()
             .and_then(|real| real.to_str().map(str::to_string))
@@ -140,6 +153,7 @@ pub fn build_mcp_isolation_plan(
     extra_ro: &[String],
     extra_rw: &[String],
     allowed_tcp_ports: &[u16],
+    home: Option<&str>,
 ) -> Result<McpOsIsolationPlan, AiSandboxError> {
     if mode == McpIsolationMode::Host {
         return Ok(McpOsIsolationPlan {
@@ -159,11 +173,11 @@ pub fn build_mcp_isolation_plan(
         rules_map.insert(PathBuf::from(d), false);
     }
     for p in extra_ro {
-        let path = checked_mcp_path(p, "mcp ro path")?;
+        let path = checked_mcp_path(p, home, "mcp ro path")?;
         rules_map.entry(path).or_insert(true);
     }
     for p in extra_rw {
-        let path = checked_mcp_path(p, "mcp rw path")?;
+        let path = checked_mcp_path(p, home, "mcp rw path")?;
         rules_map.insert(path, false);
     }
 
@@ -173,7 +187,7 @@ pub fn build_mcp_isolation_plan(
         .collect();
 
     let sbpl = if os == "macos" {
-        Some(render_macos_sbpl(&path_rules, allowed_tcp_ports))
+        Some(render_macos_sbpl(&path_rules, allowed_tcp_ports)?)
     } else {
         None
     };
@@ -187,7 +201,9 @@ pub fn build_mcp_isolation_plan(
     })
 }
 
-fn render_macos_sbpl(rules: &[McpPathRule], ports: &[u16]) -> String {
+/// Renders a Seatbelt profile. Paths are written as quoted strings, so quotes
+/// and backslashes are escaped and control characters are refused.
+fn render_macos_sbpl(rules: &[McpPathRule], ports: &[u16]) -> Result<String, AiSandboxError> {
     let mut sb = String::from("(version 1)\n(deny default)\n(allow process*)\n");
     for rule in rules {
         let op = if rule.read_only {
@@ -195,7 +211,16 @@ fn render_macos_sbpl(rules: &[McpPathRule], ports: &[u16]) -> String {
         } else {
             "file-read* file-write*"
         };
-        let p = rule.path.to_string_lossy();
+        let Some(path) = rule
+            .path
+            .to_str()
+            .filter(|p| !p.chars().any(char::is_control))
+        else {
+            return Err(AiSandboxError::Policy(
+                "a path cannot be written into a sandbox profile".to_string(),
+            ));
+        };
+        let p = path.replace('\\', "\\\\").replace('"', "\\\"");
         sb.push_str(&format!("(allow {op} (subpath \"{p}\"))\n"));
     }
     for port in ports {
@@ -203,7 +228,7 @@ fn render_macos_sbpl(rules: &[McpPathRule], ports: &[u16]) -> String {
             "(allow network-outbound (remote tcp \"*:{port}\"))\n"
         ));
     }
-    sb
+    Ok(sb)
 }
 
 /// Dynamic agent harness profile (built-in or plugin-supplied).
@@ -454,6 +479,7 @@ mod tests {
                 &["~/.ssh".to_string()],
                 &[],
                 &[443],
+                None
             )
             .is_err()
         );
@@ -464,6 +490,7 @@ mod tests {
             &["/opt/docs".to_string()],
             &[],
             &[443],
+            None,
         )
         .unwrap();
         assert!(plan.effective_enforced);
@@ -492,6 +519,7 @@ mod tests {
                 std::slice::from_ref(&bad),
                 &[],
                 &[],
+                None,
             );
             assert!(plan.is_err(), "{bad} must be refused");
         }
@@ -514,6 +542,22 @@ mod tests {
             .unwrap();
         assert_eq!(claude.binary, "claude");
         assert!(claude.builtin);
+    }
+
+    #[test]
+    fn sbpl_strings_cannot_be_escaped_from() {
+        let rule = |path: &str| McpPathRule {
+            path: PathBuf::from(path),
+            read_only: true,
+        };
+        let text = render_macos_sbpl(&[rule(r#"/a"))(allow default)(deny x "\"#)], &[]).unwrap();
+        assert!(
+            text.contains(r#"(subpath "/a\"))(allow default)(deny x \"\\"))"#),
+            "{text}"
+        );
+        for path in ["/a\nb", "/a\u{7}b", "/a\tb"] {
+            assert!(render_macos_sbpl(&[rule(path)], &[]).is_err(), "{path:?}");
+        }
     }
 
     #[test]

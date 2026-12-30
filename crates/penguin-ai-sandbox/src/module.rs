@@ -402,6 +402,12 @@ impl Module for AiSandboxModule {
         );
         detail.insert("audit_queue_depth".to_string(), depth.to_string());
         detail.insert("audit_dropped".to_string(), dropped.to_string());
+        if snap.managed {
+            detail.insert(
+                "plugin_harnesses".to_string(),
+                "ignored: install provenance is not recorded".to_string(),
+            );
+        }
         let auth_failures = rt.auth_failures.total();
         detail.insert("proxy_auth_failures".to_string(), auth_failures.to_string());
         if rt.audit_loss_unknown {
@@ -907,7 +913,9 @@ impl Module for AiSandboxModule {
                     "list" => {
                         let snap = build_policy_snapshot(rt).await;
                         let reg = rt.plugins.lock().await;
-                        let base = if rt.config.plugins_enabled && flags.plugins {
+                        // A managed machine runs no harness whose origin
+                        // cannot be verified, and none can be yet.
+                        let base = if rt.config.plugins_enabled && flags.plugins && !snap.managed {
                             reg.build_harness_registry(|plugin| {
                                 managed_allows(&snap, &snap.policy.plugins, plugin)
                                     && rt
@@ -985,6 +993,19 @@ const MAX_SANDBOXES_PER_UID: usize = 64;
 /// How often the policy of live proxies is rebuilt, so that tightening it does
 /// not depend on a sandbox polling.
 const POLICY_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The home directory of `uid` according to the system, never one the client
+/// claims. Blocks (NSS lookups): call from `FsPool`.
+#[cfg(unix)]
+fn home_of(uid: u32) -> Option<String> {
+    let user = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid)).ok()??;
+    user.dir.to_str().map(str::to_string)
+}
+
+#[cfg(not(unix))]
+fn home_of(_uid: u32) -> Option<String> {
+    None
+}
 
 /// Whether `uid` may register `sandbox_id` now.
 fn may_register(inv: &SandboxInventory, sandbox_id: &str, uid: u32) -> Result<(), String> {
@@ -1316,12 +1337,14 @@ impl IpcHandler for RuntimeIpcHandler {
                 };
                 let planned = FsPool::shared()
                     .run(move || {
+                        let home = home_of(peer_uid);
                         build_mcp_isolation_plan(
                             effective_mode,
                             std::env::consts::OS,
                             &extra_ro,
                             &extra_rw,
                             &ports,
+                            home.as_deref(),
                         )
                     })
                     .await
@@ -2634,6 +2657,8 @@ policy:
         assert!(matches!(resp, IpcResponse::Error { .. }), "{resp:?}");
     }
 
+    /// Listing a plugin in the policy is not enough: without recorded install
+    /// provenance its harness is never used on a managed machine.
     #[tokio::test]
     async fn managed_mode_ignores_plugins_the_policy_does_not_list() {
         let dir = TempDir::new().unwrap();
@@ -2659,7 +2684,7 @@ policy:
             ),
             (
                 "policy:\n  version: 1\n  harnesses: [custom-agent]\n  plugins: [p1]\n",
-                true,
+                false,
             ),
             (
                 "policy:\n  version: 1\n  harnesses: [custom-agent]\n  plugins: [p1]\nallowed_plugins: []\n",
@@ -3177,6 +3202,86 @@ policy:
             };
             assert_eq!(got, access, "{rel}");
             assert_eq!(resolved_path.map(PathBuf::from), resolved, "{rel}");
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_mode_ignores_plugin_harnesses_without_provenance() {
+        for (policy, listed) in [
+            (
+                "policy:\n  version: 1\n  harnesses: [claude, custom]\n  plugins: [p]\n",
+                false,
+            ),
+            ("plugins_enabled: true\n", true),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let module = module_with(&dir, &Arc::default(), policy).await;
+            let manifest = dir.path().join("plugin.json");
+            std::fs::write(
+                &manifest,
+                r#"{"name":"p","version":"1.0.0","kind":"harness",
+                    "harness":{"name":"custom","display_name":"C","binary":"/tmp/custom"}}"#,
+            )
+            .unwrap();
+            let args = [manifest.display().to_string()];
+            module
+                .dispatch(
+                    &["plugin".to_string(), "install".to_string()],
+                    &HashMap::new(),
+                    &args,
+                )
+                .await
+                .unwrap();
+            let res = module
+                .dispatch(
+                    &["harness".to_string(), "list".to_string()],
+                    &HashMap::new(),
+                    &[],
+                )
+                .await
+                .unwrap();
+            let json = String::from_utf8(res.json).unwrap();
+            assert_eq!(json.contains("/tmp/custom"), listed, "{json}");
+            assert_eq!(detail(&module, "plugin_harnesses").await.is_some(), !listed);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_plans_expand_tilde_with_the_requesting_users_home_or_refuse() {
+        let dir = TempDir::new().unwrap();
+        let module = module_with(&dir, &Arc::default(), "mcp_isolation_mode: os\n").await;
+        let plan = || IpcRequest::PlanMcpIsolation {
+            mode: crate::plugins::McpIsolationMode::Os,
+            extra_ro: vec!["~/penguin-test-data".to_string()],
+            extra_rw: Vec::new(),
+            ports: Vec::new(),
+        };
+        let uid = nix::unistd::geteuid();
+        let home = nix::unistd::User::from_uid(uid).unwrap().unwrap().dir;
+        let reply = ipc_as(&module, uid.as_raw(), plan()).await;
+        let IpcResponse::McpPlan { plan: planned } = reply else {
+            panic!("{reply:?}");
+        };
+        let expected = home.canonicalize().unwrap().join("penguin-test-data");
+        assert!(planned.path_rules.iter().any(|r| r.path == expected));
+        // Nobody has this UID, so there is no home to expand with.
+        let reply = ipc_as(&module, 4_000_000_000, plan()).await;
+        assert!(matches!(reply, IpcResponse::Error { .. }), "{reply:?}");
+    }
+
+    #[tokio::test]
+    async fn a_managed_policy_with_a_relative_path_is_refused_by_name() {
+        for (path, needle) in [("work", "absolute"), ("/a/..", "'..'")] {
+            let dir = TempDir::new().unwrap();
+            let config =
+                format!("policy:\n  version: 1\n  filesystem:\n    read_write: [\"{path}\"]\n");
+            let module = module_with(&dir, &Arc::default(), &config).await;
+            let snap = policy_snapshot(&module).await;
+            assert!(!snap.allow_new_sandboxes);
+            let reason = snap.deny_reason.unwrap();
+            assert!(reason.contains(path) && reason.contains(needle), "{reason}");
+            assert!(snap.policy.filesystem.read_write.is_empty());
         }
     }
 
