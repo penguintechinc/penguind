@@ -24,7 +24,10 @@
 //! constant. With `None`, [`Updater::apply`] refuses before any network
 //! call — see [`UpdateConfig`]'s doc for why baking a real PenguinTech
 //! release key is a deliberate follow-up rather than something this crate
-//! decides on its own.
+//! decides on its own. [`validate_public_key`] lets a caller that *has*
+//! baked one in (via `option_env!` at build time — see
+//! `bins/penguind/src/daemon_main.rs`'s `RELEASE_PUBLIC_KEY`) confirm it is
+//! well-formed at startup, before trusting it.
 //!
 //! # What is (and isn't) unit tested
 //!
@@ -49,4 +52,4 @@ pub use release::{
     GithubAsset, GithubRelease, SelectError, SelectedAsset, select_asset, select_latest_release,
 };
 pub use updater::{UpdateConfig, Updater};
-pub use verify::VerifyError;
+pub use verify::{VerifyError, validate_public_key};

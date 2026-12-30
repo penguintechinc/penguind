@@ -43,7 +43,10 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// real PenguinTech release key into the daemon binary is a deliberate,
 /// reviewed follow-up (see `docs/PARITY.md`), not something this crate
 /// decides on its own initiative — see `bins/penguind/src/daemon_main.rs`'s
-/// `RELEASE_PUBLIC_KEY` constant for where that decision lives.
+/// `RELEASE_PUBLIC_KEY` constant for where that decision lives, and for the
+/// `option_env!("PENGUIND_RELEASE_PUBLIC_KEY")` build-time injection that
+/// feeds it: unset in a dev/debug build, this field is simply `None` and
+/// the daemon still runs fine — only [`Updater::apply`] is disabled.
 pub struct UpdateConfig {
     /// GitHub repository in `"owner/name"` form, e.g. `"penguintechinc/penguin"`.
     pub repo: String,
@@ -258,5 +261,45 @@ mod tests {
         let err = updater.apply().await.expect_err("no key configured");
 
         assert!(matches!(err, UpdateError::NoVerificationKey));
+    }
+
+    /// Companion to the test above: once a real (test) key *is* baked into
+    /// [`UpdateConfig::public_key`] — exactly the shape
+    /// `option_env!("PENGUIND_RELEASE_PUBLIC_KEY")` produces at build time
+    /// — a bad signature is still rejected, not silently accepted. Drives
+    /// the exact `crate::verify::verify` call and `UpdateError::From<VerifyError>`
+    /// conversion [`Updater::apply`] uses, without needing a live network
+    /// call.
+    #[test]
+    fn apply_rejects_a_bad_signature_even_with_a_real_key_baked_in() {
+        let keypair =
+            minisign::KeyPair::generate_unencrypted_keypair().expect("generate minisign keypair");
+        let public_key_text = keypair.pk.to_box().expect("public key box").into_string();
+        let cfg = config(Some(&public_key_text)); // "baked in", like RELEASE_PUBLIC_KEY
+        let baked_in_key = cfg.public_key.as_deref().expect("key is baked in");
+
+        let data = b"a real penguind release archive";
+        // Sign different data, so this signature is well-formed but wrong
+        // for `data` — the same "tampered/mismatched" shape a corrupted
+        // download or a spoofed release would produce.
+        let signature_box = minisign::sign(
+            Some(&keypair.pk),
+            &keypair.sk,
+            std::io::Cursor::new(b"different data entirely"),
+            None,
+            None,
+        )
+        .expect("sign fixture data");
+
+        let result: Result<(), UpdateError> =
+            crate::verify::verify(data, &signature_box.to_string(), baked_in_key)
+                .map_err(UpdateError::from);
+
+        assert!(matches!(
+            result,
+            Err(UpdateError::Verify(
+                crate::verify::VerifyError::SignatureMismatch
+            ))
+        ));
     }
 }

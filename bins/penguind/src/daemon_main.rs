@@ -77,17 +77,35 @@ const OTEL_TELEMETRY_FLAG: &str = "penguind.otel-telemetry";
 /// `go-client/.goreleaser.yaml`'s `release.github.{owner,name}`.
 const RELEASE_REPO: &str = "penguintechinc/penguin";
 
-/// The minisign public key trusted to verify release archives.
+/// Build-time env var baking the real PenguinTech minisign release public
+/// key into this binary — see [`RELEASE_PUBLIC_KEY`]. CI's release build
+/// (`.github/workflows/release.yml`) is expected to set this from a repo
+/// secret/variable holding the public counterpart of `MINISIGN_SECRET_KEY`;
+/// see that workflow's TODO and `packaging/README.md` for the open
+/// provisioning step. Named here (rather than only inline in the
+/// `option_env!` call below) so the log/error messages that reference it
+/// can't drift from the literal the macro actually reads.
+const RELEASE_PUBLIC_KEY_ENV: &str = "PENGUIND_RELEASE_PUBLIC_KEY";
+
+/// The minisign public key trusted to verify release archives, baked in at
+/// compile time from [`RELEASE_PUBLIC_KEY_ENV`].
 ///
-/// `None` today: baking the real PenguinTech release-signing key into this
-/// binary is a deliberate, reviewed follow-up (see `docs/PARITY.md` and the
-/// M7.2 task), not something to fabricate here — a placeholder or made-up
-/// key would be strictly worse than no key at all, since it would look
-/// configured while verifying nothing real. With no key, `check_update`
-/// still works and can report a release is available (read-only, harmless),
-/// but `apply_update` fails closed with "no release verification key
-/// configured" — see [`penguin_update::UpdateError::NoVerificationKey`].
-const RELEASE_PUBLIC_KEY: Option<&str> = None;
+/// `option_env!` (rather than a hardcoded constant) means a normal `cargo
+/// build`/`cargo test` with that env var unset still compiles and runs
+/// fine — this is simply `None`, exactly as before this was wired up — and
+/// a placeholder or made-up key is never fabricated here, since that would
+/// look configured while verifying nothing real. Only release builds
+/// driven by CI with the real secret set actually get a working
+/// self-updater. With no key, `check_update` still works and can report a
+/// release is available (read-only, harmless), but `apply_update` fails
+/// closed — see [`penguin_update::UpdateError::NoVerificationKey`] and
+/// [`SelfUpdateClient::apply_update`]'s error enrichment below. [`run_daemon`]
+/// additionally runs [`penguin_update::validate_public_key`] against this at
+/// startup and logs a `WARN` (never the key itself) either way: malformed
+/// key present, or no key baked in at all — so an operator can tell
+/// self-update is disabled without having to reproduce a failed update
+/// attempt first.
+const RELEASE_PUBLIC_KEY: Option<&str> = option_env!("PENGUIND_RELEASE_PUBLIC_KEY");
 
 /// Adapts [`penguin_update::Updater`] to [`UpdateClient`], the trait
 /// [`DaemonService`]'s `CheckUpdate`/`ApplyUpdate` RPC handlers consult (see
@@ -104,8 +122,51 @@ impl UpdateClient for SelfUpdateClient {
         self.updater.check().await.map_err(|err| err.to_string())
     }
 
+    /// Flattens [`penguin_update::UpdateError`] to a `String`, same as
+    /// [`check_update`](Self::check_update) — except
+    /// [`penguin_update::UpdateError::NoVerificationKey`] gets the one
+    /// piece of context the crate-level error can't know on its own: which
+    /// env var to set at build time to fix it. The crate stays
+    /// binary-agnostic; this adapter is where that binary-specific detail
+    /// belongs.
     async fn apply_update(&self) -> Result<(), String> {
-        self.updater.apply().await.map_err(|err| err.to_string())
+        self.updater.apply().await.map_err(|err| match err {
+            penguin_update::UpdateError::NoVerificationKey => {
+                format!("{err} — set {RELEASE_PUBLIC_KEY_ENV} at build time to enable self-update")
+            }
+            other => other.to_string(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod self_update_client_tests {
+    use super::*;
+
+    /// Task requirement (a): with no verification key baked in,
+    /// `apply_update` must name [`RELEASE_PUBLIC_KEY_ENV`] in its error —
+    /// not just say "disabled" — so an operator reading a `ApplyUpdate` RPC
+    /// failure (or this binary's logs) knows exactly which env var to set.
+    /// No key configured means [`penguin_update::Updater::apply`] never
+    /// makes a network call (see that crate's own test of the same
+    /// short-circuit), so this runs with no mocking required.
+    #[tokio::test]
+    async fn apply_update_names_the_missing_env_var_when_no_key_is_baked_in() {
+        let client = SelfUpdateClient {
+            updater: penguin_update::Updater::new(penguin_update::UpdateConfig {
+                repo: RELEASE_REPO.to_string(),
+                current_version: "0.0.0-test".to_string(),
+                binary_name: "penguind".to_string(),
+                public_key: None,
+            }),
+        };
+
+        let err = client.apply_update().await.expect_err("no key configured");
+
+        assert!(
+            err.contains(RELEASE_PUBLIC_KEY_ENV),
+            "error must name the missing env var, got: {err}"
+        );
     }
 }
 
@@ -324,7 +385,7 @@ async fn run_daemon() -> Result<(), DaemonBinError> {
             repo: RELEASE_REPO.to_string(),
             current_version: VERSION.to_string(),
             binary_name: "penguind".to_string(),
-            public_key: RELEASE_PUBLIC_KEY.map(str::to_string),
+            public_key: resolve_release_public_key(),
         }),
     });
     let daemon_service = DaemonService::new(
@@ -402,10 +463,75 @@ fn ensure_state_dir(path: &Path) -> std::io::Result<()> {
     builder.create(path)
 }
 
+/// Resolves [`RELEASE_PUBLIC_KEY`] into the value actually handed to
+/// [`penguin_update::UpdateConfig::public_key`], validating it first via
+/// [`penguin_update::validate_public_key`] and logging a `WARN` (never the
+/// key material itself) in either case self-update ends up disabled: no
+/// key was baked in at build time, or one was but doesn't decode as a real
+/// minisign public key. A malformed key is treated the same as no key
+/// (`None`) rather than panicking or letting a garbage value reach
+/// [`penguin_update::Updater::apply`] — that call would just fail on its
+/// first real verification anyway, but failing at startup with a clear
+/// reason is strictly more useful to an operator than a confusing failure
+/// deep in an update attempt.
+fn resolve_release_public_key() -> Option<String> {
+    match RELEASE_PUBLIC_KEY {
+        Some(key) => match penguin_update::validate_public_key(key) {
+            Ok(()) => Some(key.to_string()),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    env_var = RELEASE_PUBLIC_KEY_ENV,
+                    "release verification key baked in at build time is malformed; \
+                     self-update is disabled"
+                );
+                None
+            }
+        },
+        None => {
+            tracing::warn!(
+                env_var = RELEASE_PUBLIC_KEY_ENV,
+                "no release verification key baked in at build time; self-update \
+                 (ApplyUpdate) is disabled — set this env var at build time to enable it"
+            );
+            None
+        }
+    }
+}
+
 /// The current process's uid, for [`PeerAuthInterceptor`]'s "the daemon's
 /// own uid is always authorized" rule.
 fn self_uid() -> u32 {
     nix::unistd::Uid::current().as_raw()
+}
+
+#[cfg(test)]
+mod resolve_release_public_key_tests {
+    use super::*;
+
+    /// With [`RELEASE_PUBLIC_KEY`] unset (the default for every build that
+    /// doesn't set [`RELEASE_PUBLIC_KEY_ENV`], including this test build),
+    /// resolution must land on `None` rather than panicking — the
+    /// fail-closed path the rest of the self-update flow depends on.
+    #[test]
+    fn resolves_to_none_when_no_key_is_baked_in() {
+        assert_eq!(
+            RELEASE_PUBLIC_KEY, None,
+            "this test assumes an unset build-time key"
+        );
+        assert_eq!(resolve_release_public_key(), None);
+    }
+
+    /// [`penguin_update::validate_public_key`] rejects a malformed key
+    /// before it ever reaches [`penguin_update::UpdateConfig::public_key`]
+    /// — exercised directly here (rather than through the `RELEASE_PUBLIC_KEY`
+    /// constant, which this test binary cannot override) since
+    /// `resolve_release_public_key`'s malformed-key branch is otherwise
+    /// unreachable without a build-time env var.
+    #[test]
+    fn validate_public_key_rejects_a_malformed_key() {
+        assert!(penguin_update::validate_public_key("not a minisign public key").is_err());
+    }
 }
 
 /// Resolves once SIGINT or SIGTERM arrives, driving

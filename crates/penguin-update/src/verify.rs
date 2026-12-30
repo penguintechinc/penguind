@@ -42,6 +42,18 @@ pub fn verify(data: &[u8], signature_text: &str, public_key_text: &str) -> Resul
         .map_err(|_| VerifyError::SignatureMismatch)
 }
 
+/// Confirms `public_key_text` decodes as a well-formed minisign public key,
+/// with nothing to verify against yet. Callers bake a key in at build time
+/// (see `bins/penguind/src/daemon_main.rs`'s `RELEASE_PUBLIC_KEY`) and want
+/// to catch a malformed value at startup — loudly, before it is ever handed
+/// to [`verify`] — rather than discovering it only on the first real update
+/// attempt.
+pub fn validate_public_key(public_key_text: &str) -> Result<(), VerifyError> {
+    PublicKey::decode(public_key_text)
+        .map(|_| ())
+        .map_err(|_| VerifyError::MalformedPublicKey)
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -99,6 +111,18 @@ mod tests {
 
         let err = verify(data, &signature, &unrelated_public_key).expect_err("wrong signer's key");
         assert!(matches!(err, VerifyError::SignatureMismatch));
+    }
+
+    #[test]
+    fn validate_public_key_accepts_a_well_formed_key() {
+        let (public_key, _) = sign_fixture(b"irrelevant for this check");
+        assert!(validate_public_key(&public_key).is_ok());
+    }
+
+    #[test]
+    fn validate_public_key_rejects_malformed_text() {
+        let err = validate_public_key("not a minisign public key").expect_err("malformed key text");
+        assert!(matches!(err, VerifyError::MalformedPublicKey));
     }
 
     #[test]
