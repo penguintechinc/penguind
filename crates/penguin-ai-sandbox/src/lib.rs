@@ -31,6 +31,7 @@ pub mod module;
 mod peer_uid;
 pub mod plugins;
 pub mod policy;
+mod runtime_check;
 pub mod store;
 mod tls;
 pub mod user_proxy;

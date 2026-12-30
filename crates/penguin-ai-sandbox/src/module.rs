@@ -22,8 +22,8 @@ use crate::error::AiSandboxError;
 use crate::flags::ResolvedFlags;
 use crate::fs_pool::FsPool;
 use crate::installer::{
-    RuntimeInstallStatus, file_sha256, inspect_runtime, install_agent_wrappers,
-    install_gvisor_runtime_held, runtime_target_for, uninstall_runtime,
+    RuntimeInstallStatus, file_sha256, install_agent_wrappers, install_gvisor_runtime_held,
+    runtime_target_for, uninstall_runtime,
 };
 use crate::ipc::{IpcHandler, IpcRequest, IpcResponse, PolicySnapshot};
 use crate::local_files::LocalFiles;
@@ -33,6 +33,7 @@ use crate::policy::{
     EffectivePolicy, FsAccess, apply_managed_overlay, check_overlay_for_managed,
     compile_policy_input, compile_unmanaged_policy, resolve_fs,
 };
+use crate::runtime_check::{RuntimeCheck, compiled_pin};
 use crate::store::{
     AuditEvent, AuditQueue, CachedPolicyState, SandboxInventory, SandboxRecord, current_boot_id,
     process_exists, validate_audit_event,
@@ -79,7 +80,39 @@ async fn install_runtime(
             .await?;
     install_agent_wrappers(&bin_dir)?;
     drop(held);
-    Ok(status)
+    // What the daemon accepts is what gets reported.
+    let checked = rt.runtime.check().await;
+    if !checked.installed {
+        return Err(AiSandboxError::Config(format!(
+            "installed runtime {} did not verify: {}",
+            status.version_ref,
+            checked.note.unwrap_or_default()
+        )));
+    }
+    Ok(checked)
+}
+
+/// How often the runtime is checked again, so that health notices a change
+/// without waiting for a registration.
+const RUNTIME_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Checks the runtime at once and then periodically, until `cancel`.
+async fn watch_runtime(rt: Arc<ModuleRuntime>, cancel: CancellationToken) {
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            checked = rt.runtime.check() => {
+                if !checked.installed {
+                    tracing::warn!(reason = ?checked.note, "gVisor runtime is not verified");
+                }
+            }
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(RUNTIME_CHECK_INTERVAL) => {}
+        }
+    }
 }
 
 /// How long `stop` spends storing events the proxies had already queued.
@@ -117,6 +150,8 @@ struct ModuleRuntime {
     fs: Arc<FsPool>,
     /// Held while anything writes the runtime.
     install_lock: Arc<Mutex<()>>,
+    /// Whether the installed runtime is the pinned one.
+    runtime: RuntimeCheck,
     /// The local policy and overlay files.
     local_files: LocalFiles,
     proxies: Mutex<HashMap<String, SandboxEgressProxy>>,
@@ -145,6 +180,9 @@ pub struct AiSandboxModule {
     cancel: Mutex<Option<CancellationToken>>,
     /// Background tasks `stop` waits for.
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Replaces the compiled-in runtime pin.
+    #[cfg(test)]
+    test_pin: Option<crate::runtime_check::Pin>,
 }
 
 impl Default for AiSandboxModule {
@@ -161,6 +199,8 @@ impl AiSandboxModule {
             running: AtomicBool::new(false),
             cancel: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            test_pin: None,
         }
     }
 
@@ -273,7 +313,13 @@ impl Module for AiSandboxModule {
             .set(inventory.running_count() as i64);
         metrics.audit_queue_depth.set(audit_queue.len() as i64);
 
+        let pin = compiled_pin();
+        #[cfg(test)]
+        let pin = self.test_pin.clone().or(pin);
+        let runtime = RuntimeCheck::new(bin_dir_of(&config, &data_dir), pin);
+
         let rt = Arc::new(ModuleRuntime {
+            runtime,
             config,
             data_dir,
             state: Mutex::new(state),
@@ -344,6 +390,9 @@ impl Module for AiSandboxModule {
             self.tasks.lock().await.push(task);
         }
 
+        let watch = tokio::spawn(watch_runtime(Arc::clone(&rt), cancel.clone()));
+        self.tasks.lock().await.push(watch);
+
         rt.stopped.store(false, Ordering::SeqCst);
         let refresh = tokio::spawn(refresh_policy(Arc::clone(&rt), cancel.clone()));
         self.tasks.lock().await.push(refresh);
@@ -413,7 +462,7 @@ impl Module for AiSandboxModule {
         let st = rt.state.lock().await;
         let inv = rt.inventory.lock().await;
         let mut detail = HashMap::new();
-        let rt_status = inspect_runtime(&runtime_bin_dir(rt));
+        let rt_status = rt.runtime.last();
         let flags = current_flags(rt);
         detail.insert("managed".to_string(), snap.managed.to_string());
         if let Some(reason) = snap.deny_reason {
@@ -538,7 +587,7 @@ impl Module for AiSandboxModule {
                 checked_at: SystemTime::now(),
             };
         }
-        let rt_status = inspect_runtime(&runtime_bin_dir(rt));
+        let rt_status = rt.runtime.last();
         if !rt_status.installed {
             return HealthReport {
                 level: HealthLevel::Degraded,
@@ -850,6 +899,7 @@ impl Module for AiSandboxModule {
                 };
                 uninstall_runtime(&runtime_bin_dir(rt))
                     .map_err(|e| ModuleError::new(e.to_string()))?;
+                rt.runtime.check().await;
                 Ok(CommandResult {
                     output: "uninstalled gVisor runtime and wrappers\n".to_string(),
                     json: Vec::new(),
@@ -1241,6 +1291,16 @@ impl IpcHandler for RuntimeIpcHandler {
                 if disabled || !managed_allows(&snap, &snap.policy.harnesses, &agent) {
                     return IpcResponse::Error {
                         message: format!("harness '{agent}' is not allowed by policy"),
+                    };
+                }
+                // No lock is held here: a changed runtime is hashed again.
+                let runtime = self.rt.runtime.check().await;
+                if !runtime.installed {
+                    return IpcResponse::Error {
+                        message: format!(
+                            "gVisor runtime is not verified, new sandboxes refused: {}",
+                            runtime.note.unwrap_or_default()
+                        ),
                     };
                 }
                 *self.rt.shared_policy.write().await = snap.policy;
@@ -1789,11 +1849,15 @@ fn current_flags(rt: &ModuleRuntime) -> ResolvedFlags {
 }
 
 fn runtime_bin_dir(rt: &ModuleRuntime) -> PathBuf {
-    rt.config
+    bin_dir_of(&rt.config, &rt.data_dir)
+}
+
+fn bin_dir_of(config: &ModuleConfig, data_dir: &std::path::Path) -> PathBuf {
+    config
         .runtime_bin_dir
         .as_ref()
         .map(PathBuf::from)
-        .unwrap_or_else(|| rt.data_dir.join("bin"))
+        .unwrap_or_else(|| data_dir.join("bin"))
 }
 
 #[cfg(test)]
@@ -1919,6 +1983,15 @@ mod tests {
         }
     }
 
+    /// A module that accepts the stand-in runtime put in `dir`/bin.
+    fn test_module(dir: &TempDir) -> AiSandboxModule {
+        let mut module = AiSandboxModule::new();
+        module.test_pin = Some(crate::installer::test_runtime::seed(
+            &dir.path().join("bin"),
+        ));
+        module
+    }
+
     fn make_host(dir: &TempDir) -> Arc<TestHost> {
         Arc::new(TestHost {
             dir: dir.path().to_path_buf(),
@@ -1942,7 +2015,7 @@ mod tests {
             }),
             config: cfg.to_vec(),
         });
-        let module = AiSandboxModule::new();
+        let module = test_module(&dir);
         module.init(host).await.unwrap();
 
         let h_res = module
@@ -2006,7 +2079,7 @@ policy:
             }),
             config: cfg.to_vec(),
         });
-        let module = AiSandboxModule::new();
+        let module = test_module(&dir);
         module.init(host).await.unwrap();
 
         let res = module
@@ -2034,7 +2107,7 @@ policy:
             }),
             config: b"mode: managed\n".to_vec(),
         });
-        let module = AiSandboxModule::new();
+        let module = test_module(&dir);
         module.init(host).await.unwrap();
 
         let res = module
@@ -2081,7 +2154,7 @@ policy:
     async fn register_sandbox_starts_live_egress_proxy() {
         let dir = TempDir::new().unwrap();
         let host = make_host(&dir);
-        let module = AiSandboxModule::new();
+        let module = test_module(&dir);
         module.init(host).await.unwrap();
         let rt = module.rt().unwrap();
         let handler = RuntimeIpcHandler { rt: Arc::clone(rt) };
@@ -2124,7 +2197,7 @@ policy:
     async fn ipc_peer_only_touches_sandboxes_it_owns() {
         let dir = TempDir::new().unwrap();
         let host = make_host(&dir);
-        let module = AiSandboxModule::new();
+        let module = test_module(&dir);
         module.init(host).await.unwrap();
         let rt = module.rt().unwrap();
         let handler = RuntimeIpcHandler { rt: Arc::clone(rt) };
@@ -2230,7 +2303,7 @@ policy:
     async fn stop_reports_stopping_and_closes_proxy_until_confirmed() {
         let dir = TempDir::new().unwrap();
         let host = make_host(&dir);
-        let module = AiSandboxModule::new();
+        let module = test_module(&dir);
         module.init(host).await.unwrap();
         let rt = module.rt().unwrap();
         let handler = RuntimeIpcHandler { rt: Arc::clone(rt) };
@@ -2325,7 +2398,7 @@ policy:
             }),
             config: cfg.into_bytes(),
         });
-        let module = AiSandboxModule::new();
+        let module = test_module(&dir);
         assert_eq!(module.health().await.level, HealthLevel::Unhealthy);
         module.init(host).await.unwrap();
         assert_eq!(module.health().await.level, HealthLevel::Degraded);
@@ -2545,7 +2618,7 @@ policy:
             }),
             config: format!("policy_etag: {}\n", "ab".repeat(32)).into_bytes(),
         });
-        let module = AiSandboxModule::new();
+        let module = test_module(&dir);
         module.init(host).await.unwrap();
         let status = module.status().await.unwrap();
         assert_eq!(
@@ -2566,7 +2639,7 @@ policy:
             config: b"plugins_enabled: true\npolicy:\n  version: 1\n  harnesses: [claude]\n"
                 .to_vec(),
         });
-        let module = AiSandboxModule::new();
+        let module = test_module(&dir);
         module.init(host).await.unwrap();
 
         let res = module
@@ -2648,7 +2721,7 @@ policy:
         let dir = TempDir::new().unwrap();
         let secrets = Arc::new(TestSecrets::default());
         std::fs::write(dir.path().join("policy_state.json"), b"{not json").unwrap();
-        let module = AiSandboxModule::new();
+        let module = test_module(&dir);
         module.init(host_with(&dir, &secrets, "")).await.unwrap();
         let snap = policy_snapshot(&module).await;
         assert!(!snap.allow_new_sandboxes);
@@ -2684,7 +2757,7 @@ policy:
         let secrets = Arc::new(TestSecrets::default());
         // An unsupported managed policy version is a load failure: the module
         // does not start, so no sandbox can be created on defaults.
-        let module = AiSandboxModule::new();
+        let module = test_module(&dir);
         let err = module
             .init(host_with(&dir, &secrets, "policy:\n  version: 2\n"))
             .await
@@ -2705,7 +2778,7 @@ policy:
             good.display(),
             bad.display()
         );
-        let module = AiSandboxModule::new();
+        let module = test_module(&dir);
         module.init(host_with(&dir, &secrets, &cfg)).await.unwrap();
         let snap = policy_snapshot(&module).await;
         assert!(!snap.allow_new_sandboxes);
@@ -2718,7 +2791,7 @@ policy:
     async fn uninstall_is_refused_on_a_managed_machine() {
         let dir = TempDir::new().unwrap();
         let secrets = Arc::new(TestSecrets::default());
-        let module = AiSandboxModule::new();
+        let module = test_module(&dir);
         module
             .init(host_with(&dir, &secrets, MANAGED_CFG))
             .await
@@ -2777,7 +2850,7 @@ policy:
         secrets: &Arc<TestSecrets>,
         config: &str,
     ) -> AiSandboxModule {
-        let module = AiSandboxModule::new();
+        let module = test_module(dir);
         module.init(host_with(dir, secrets, config)).await.unwrap();
         module
     }
@@ -2805,7 +2878,7 @@ policy:
             ("", false),
         ] {
             let dir = TempDir::new().unwrap();
-            let module = AiSandboxModule::new();
+            let module = test_module(&dir);
             module
                 .init(Arc::new(FlagHost {
                     inner: host_with(&dir, &Arc::default(), config),
@@ -3134,6 +3207,174 @@ policy:
     }
 
     /// Starts a module with its socket inside `dir`.
+    /// Registers `id`, returning why it was refused.
+    async fn refusal(module: &AiSandboxModule, id: &str) -> Option<String> {
+        match ipc(module, register(id, "claude")).await {
+            IpcResponse::Registered { .. } => None,
+            IpcResponse::Error { message } => Some(message),
+            other => panic!("unexpected response: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn registration_is_refused_without_a_verified_runtime() {
+        use crate::installer::test_runtime::seed;
+        let dir = TempDir::new().unwrap();
+        let bin = dir.path().join("bin");
+        let module = module_with(&dir, &Arc::default(), "").await;
+        assert_eq!(refusal(&module, "good").await, None);
+
+        type Damage = fn(&std::path::Path);
+        let damages: [(&str, Damage); 5] = [
+            ("altered", |b| {
+                std::fs::write(b.join("runsc"), b"evil").unwrap()
+            }),
+            ("missing", |b| {
+                std::fs::remove_file(b.join("runsc")).unwrap()
+            }),
+            ("helper-gone", |b| {
+                std::fs::remove_file(b.join("gvisor-bin/helper")).unwrap();
+            }),
+            ("extra", |b| {
+                std::fs::write(b.join("gvisor-bin/extra"), b"x").unwrap()
+            }),
+            ("all-gone", |b| std::fs::remove_dir_all(b).unwrap()),
+        ];
+        for (id, damage) in damages {
+            damage(&bin);
+            let why = refusal(&module, id).await.unwrap_or_default();
+            assert!(why.contains("runtime is not verified"), "{id}: {why:?}");
+            assert!(
+                module
+                    .rt()
+                    .unwrap()
+                    .inventory
+                    .lock()
+                    .await
+                    .get(id)
+                    .is_none()
+            );
+            let _ = std::fs::remove_dir_all(&bin);
+            seed(&bin);
+            assert_eq!(refusal(&module, &format!("{id}-repaired")).await, None);
+        }
+        // The sandbox registered before the damage is left as it was.
+        let rt = module.rt().unwrap();
+        assert_eq!(
+            rt.inventory.lock().await.get("good").unwrap().state,
+            "running"
+        );
+        assert!(rt.proxies.lock().await.contains_key("good"));
+    }
+
+    #[tokio::test]
+    async fn a_runtime_that_is_not_the_pinned_one_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let mut module = test_module(&dir);
+        if let Some(pin) = &mut module.test_pin {
+            pin.archive_sha256 = "cd".repeat(32);
+        }
+        module
+            .init(host_with(&dir, &Arc::default(), ""))
+            .await
+            .unwrap();
+        assert!(refusal(&module, "a").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn the_runtime_is_hashed_again_only_after_a_change() {
+        let dir = TempDir::new().unwrap();
+        let module = module_with(&dir, &Arc::default(), "").await;
+        let rt = module.rt().unwrap();
+        // Just-written files are not trusted to keep their identity.
+        assert!(rt.runtime.check().await.installed);
+        assert!(rt.runtime.check().await.installed);
+        assert_eq!(rt.runtime.full_checks.load(Ordering::SeqCst), 2);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(rt.runtime.check().await.installed);
+        assert_eq!(refusal(&module, "a").await, None);
+        assert!(rt.runtime.check().await.installed);
+        assert_eq!(rt.runtime.full_checks.load(Ordering::SeqCst), 3);
+
+        // Same size, same modification time: only the change time differs.
+        let runsc = dir.path().join("bin/runsc");
+        let modified = std::fs::metadata(&runsc).unwrap().modified().unwrap();
+        std::fs::write(&runsc, b"runsc-BYTES").unwrap();
+        let file = std::fs::File::options().write(true).open(&runsc).unwrap();
+        file.set_modified(modified).unwrap();
+        drop(file);
+        assert!(!rt.runtime.check().await.installed);
+        assert_eq!(rt.runtime.full_checks.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn status_and_health_use_the_last_check_and_wait_for_none() {
+        let dir = TempDir::new().unwrap();
+        let module = module_with(&dir, &Arc::default(), "").await;
+        module.running.store(true, Ordering::SeqCst);
+        let rt = module.rt().unwrap();
+        assert_eq!(
+            detail(&module, "gvisor_installed").await.as_deref(),
+            Some("false"),
+            "nothing was checked yet"
+        );
+        rt.runtime.check().await;
+        let checks = rt.runtime.full_checks.load(Ordering::SeqCst);
+        std::fs::write(dir.path().join("bin/runsc"), b"evil").unwrap();
+
+        // Another check is running: neither waits for it.
+        let checking = Arc::clone(&rt.runtime.cache).lock_owned().await;
+        let installed =
+            tokio::time::timeout(Duration::from_secs(5), detail(&module, "gvisor_installed"))
+                .await
+                .expect("status waited for a runtime check");
+        assert_eq!(installed.as_deref(), Some("true"));
+        let health = tokio::time::timeout(Duration::from_secs(5), module.health())
+            .await
+            .expect("health waited for a runtime check");
+        assert_eq!(health.level, HealthLevel::Healthy, "{}", health.message);
+        assert_eq!(rt.runtime.full_checks.load(Ordering::SeqCst), checks);
+        // A registration does wait for the answer.
+        let registering = refusal(&module, "a");
+        tokio::pin!(registering);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut registering)
+                .await
+                .is_err()
+        );
+        drop(checking);
+        assert!(registering.await.is_some());
+        assert_eq!(module.health().await.level, HealthLevel::Degraded);
+    }
+
+    #[tokio::test]
+    async fn the_runtime_is_checked_when_the_module_starts() {
+        let dir = TempDir::new().unwrap();
+        let module = started(&dir, "").await;
+        let rt = module.rt().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !rt.runtime.last().installed {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("no check at start");
+        module.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_runtime_check_holds_no_state_or_inventory_lock() {
+        let dir = TempDir::new().unwrap();
+        let module = module_with(&dir, &Arc::default(), "").await;
+        let rt = module.rt().unwrap();
+        let _state = rt.state.lock().await;
+        let _inventory = rt.inventory.lock().await;
+        let checked = tokio::time::timeout(Duration::from_secs(5), rt.runtime.check())
+            .await
+            .expect("the check waited for a module lock");
+        assert!(checked.installed);
+    }
+
     async fn started(dir: &TempDir, extra: &str) -> AiSandboxModule {
         let config = format!(
             "auto_install_runtime: false\nuser_socket_path: \"{}\"\n{extra}",
@@ -3185,7 +3426,7 @@ policy:
         let dir = TempDir::new().unwrap();
         let sock = dir.path().join("u.sock");
         let config = format!("user_socket_path: \"{}\"\n", sock.display());
-        let module = AiSandboxModule::new();
+        let module = test_module(&dir);
         module
             .init(host_with(&dir, &Arc::default(), &config))
             .await

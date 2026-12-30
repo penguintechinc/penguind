@@ -189,7 +189,7 @@ pub fn inspect_runtime_for(bin_dir: &Path, os: &str) -> RuntimeInstallStatus {
 }
 
 /// The in-module pinned archive digest for the running architecture.
-fn current_linux_pin() -> Option<&'static str> {
+pub(crate) fn current_linux_pin() -> Option<&'static str> {
     match std::env::consts::ARCH {
         "x86_64" => Some(SHA256_GVISOR_LINUX_AMD64),
         "aarch64" => Some(SHA256_GVISOR_LINUX_ARM64),
@@ -636,6 +636,26 @@ fn write_exec_script(dst: &Path, bytes: &[u8]) -> Result<(), AiSandboxError> {
     }
     fs::rename(&tmp, dst)?;
     Ok(())
+}
+
+/// A stand-in runtime for tests of the code that requires one.
+#[cfg(test)]
+pub(crate) mod test_runtime {
+    use super::*;
+    use crate::runtime_check::Pin;
+
+    /// Puts a runtime in `bin_dir` and returns the pin that accepts it.
+    pub(crate) fn seed(bin_dir: &Path) -> Pin {
+        let pin = Pin {
+            release: "release-test",
+            archive_sha256: "ab".repeat(32),
+        };
+        fs::create_dir_all(bin_dir.join("gvisor-bin")).unwrap();
+        fs::write(bin_dir.join("runsc"), b"runsc-bytes").unwrap();
+        fs::write(bin_dir.join("gvisor-bin/helper"), b"helper-bytes").unwrap();
+        write_runtime_manifest(bin_dir, pin.release, &pin.archive_sha256).unwrap();
+        pin
+    }
 }
 
 #[cfg(test)]
