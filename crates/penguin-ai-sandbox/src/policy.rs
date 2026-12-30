@@ -264,6 +264,24 @@ pub struct LocalResourceInput {
     pub nofile: Option<u64>,
 }
 
+impl LocalResourceInput {
+    /// Refuses a limit of zero, which many launchers read as "unlimited".
+    fn validate(&self) -> Result<(), AiSandboxError> {
+        let zero = [
+            ("cpus", self.cpus == Some(0)),
+            ("mem_mib", self.mem_mib == Some(0)),
+            ("pids_max", self.pids_max == Some(0)),
+            ("nofile", self.nofile == Some(0)),
+        ];
+        match zero.iter().find(|(_, is_zero)| *is_zero) {
+            Some((name, _)) => Err(AiSandboxError::Policy(format!(
+                "resources.{name} must be at least 1"
+            ))),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Checks a raw YAML/JSON overlay string for constructs that managed mode
 /// rejects (`replace: true`, `null` deletions, `remove_*` keys, unknown keys).
 ///
@@ -429,6 +447,7 @@ pub fn apply_managed_overlay(
     }
 
     if let Some(res) = &overlay.resources {
+        res.validate()?;
         if let Some(c) = res.cpus {
             out.resources.cpus = out.resources.cpus.min(c);
         }
@@ -500,6 +519,7 @@ pub fn compile_policy_input(input: LocalPolicyInput) -> Result<EffectivePolicy, 
         out.harnesses = harnesses;
     }
     if let Some(res) = input.resources {
+        res.validate()?;
         if let Some(c) = res.cpus {
             out.resources.cpus = c;
         }
@@ -1948,5 +1968,19 @@ mod tests {
         let p = t.policy(&["work"], &[], &["deny-link"]);
         assert_eq!(t.access(&p, "work/fine"), FsAccess::ReadWrite);
         assert_eq!(t.access(&p, "work/via/secret"), FsAccess::Deny);
+    }
+
+    #[test]
+    fn a_resource_limit_of_zero_is_refused_at_every_layer() {
+        for field in ["cpus", "mem_mib", "pids_max", "nofile"] {
+            let zero = format!("resources:\n  {field}: 0\n");
+            let error = compile_unmanaged_policy(&zero).unwrap_err().to_string();
+            assert!(error.contains(field), "{error}");
+            let base = EffectivePolicy::default();
+            assert!(apply_managed_overlay(&base, &zero).is_err(), "{field}");
+            let one = format!("resources:\n  {field}: 1\n");
+            assert!(compile_unmanaged_policy(&one).is_ok(), "{field}");
+            assert!(apply_managed_overlay(&base, &one).is_ok(), "{field}");
+        }
     }
 }
