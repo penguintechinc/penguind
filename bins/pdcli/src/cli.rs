@@ -72,6 +72,112 @@ fn is_version_flag(args: &[String]) -> bool {
     args.len() == 1 && (args[0] == "--version" || args[0] == "-V")
 }
 
+/// Hook events `penguin waddleai hook <event>` accepts; mirrors
+/// `penguin_module_waddleai::hooks::HOOK_EVENTS` (the CLI binary does not
+/// link the module crates).
+const WADDLEAI_HOOK_EVENTS: [&str; 2] = ["pre-tool-use", "post-tool-use"];
+
+/// Returns the event when `args` (without argv[0]) is exactly a
+/// `waddleai hook <event>` invocation, tolerating a leading
+/// `--socket <path>` / `--socket=<path>` override.
+fn waddleai_hook_event(args: &[String]) -> Option<&str> {
+    let mut rest = args;
+    if let Some(first) = rest.first() {
+        if first == "--socket" || first == "-socket" {
+            rest = rest.get(2..)?;
+        } else if first.starts_with("--socket=") || first.starts_with("-socket=") {
+            rest = &rest[1..];
+        }
+    }
+    match rest {
+        [module, verb, event]
+            if module == "waddleai"
+                && verb == "hook"
+                && WADDLEAI_HOOK_EVENTS.contains(&event.as_str()) =>
+        {
+            Some(event.as_str())
+        }
+        _ => None,
+    }
+}
+
+/// Answers a `waddleai hook <event>` call when the waddleai module is not
+/// provably inactive (daemon socket absent/refused, or a successful module
+/// list without waddleai). That is an operator state, not an error: the agent
+/// gets an explicit `allow` decision on stdout and exit 0. Anything that
+/// cannot prove inactivity exits 1 via [`hook_gate`]; a live module keeps its
+/// real deny/unavailable contract.
+fn print_inactive_hook_allow(event: &str, reason: &str) -> ExitCode {
+    let doc = serde_json::json!({"decision": "allow", "reason": reason, "event": event});
+    println!("{doc}");
+    ExitCode::SUCCESS
+}
+
+/// Exit code for an internal gate error (dial/RPC failure that cannot prove
+/// the module inactive). Claude Code treats 1 as a non-blocking error shown to
+/// the user; 2 would block every tool call, so it is never used here.
+const HOOK_GATE_ERROR_EXIT: u8 = 1;
+/// Deadline for the whole hook-gate probe (dial + `ListCommands`).
+const HOOK_GATE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Outcome of probing whether the waddleai module is active.
+enum HookGate {
+    /// Provably inactive (socket absent/refused, or module not loaded): allow.
+    Allow(&'static str),
+    /// Module active: proceed with the real dispatch on this connection.
+    Active(DaemonClient<Channel>, Vec<pb::ModuleCommands>),
+    /// Inactivity cannot be proven (timeout, EACCES, RPC error): fail loud.
+    Fail(String),
+}
+
+/// True when the error chain contains an io error meaning "nothing is
+/// listening": the socket file is absent or the connection was refused.
+fn is_socket_absent(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            return matches!(
+                io.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            );
+        }
+        cur = e.source();
+    }
+    false
+}
+
+/// Probes the daemon within [`HOOK_GATE_TIMEOUT`]. Only a definite "daemon
+/// absent" or a successful module list without waddleai yields `Allow`.
+async fn hook_gate(socket_path: &str) -> HookGate {
+    let probe = async {
+        let channel = match penguin_ipc::dial_unix::dial(socket_path).await {
+            Ok(channel) => channel,
+            Err(err) if is_socket_absent(&err) => {
+                return HookGate::Allow("waddleai inactive: penguind is not running");
+            }
+            Err(err) => return HookGate::Fail(format!("cannot reach penguind: {err}")),
+        };
+        let mut client = DaemonClient::new(channel);
+        match fetch_modules(&mut client).await {
+            Ok(modules) if modules.iter().any(|m| m.module == "waddleai") => {
+                HookGate::Active(client, modules)
+            }
+            Ok(_) => HookGate::Allow("waddleai inactive: module disabled or not loaded"),
+            Err(status) => HookGate::Fail(format!(
+                "could not list module commands: {}",
+                penguin_cli_core::error::friendly_status_message(&status, socket_path)
+            )),
+        }
+    };
+    match tokio::time::timeout(HOOK_GATE_TIMEOUT, probe).await {
+        Ok(outcome) => outcome,
+        Err(_) => HookGate::Fail(format!(
+            "penguind did not answer within {}s",
+            HOOK_GATE_TIMEOUT.as_secs()
+        )),
+    }
+}
+
 /// Runs the CLI end to end: resolve the socket path, dial the daemon (best
 /// effort — see [`dial`]), build the command tree (static verbs always,
 /// dynamic module subtrees only if the daemon answered), parse `args`
@@ -85,26 +191,41 @@ pub async fn run(args: Vec<String>) -> ExitCode {
     let socket_path = penguin_cli_core::socket::extract_socket_override(&args[1..])
         .unwrap_or_else(|| penguin_cli_core::socket::DEFAULT_SOCKET_PATH.to_string());
 
-    let mut client = dial(&socket_path).await;
-
+    let hook_event = waddleai_hook_event(&args[1..]);
+    let mut client: Option<DaemonClient<Channel>>;
     let mut root = penguin_cli_core::tree::build_static_root();
     let mut modules: Vec<pb::ModuleCommands> = Vec::new();
-    if let Some(daemon_client) = client.as_mut() {
-        match with_timeout(DISCOVERY_TIMEOUT, fetch_modules(daemon_client)).await {
-            Ok(fetched) => {
+
+    if let Some(event) = hook_event {
+        match hook_gate(&socket_path).await {
+            HookGate::Allow(reason) => return print_inactive_hook_allow(event, reason),
+            HookGate::Fail(msg) => {
+                eprintln!("penguin: waddleai hook gate error: {msg}");
+                return ExitCode::from(HOOK_GATE_ERROR_EXIT);
+            }
+            HookGate::Active(daemon_client, fetched) => {
                 root = penguin_cli_core::tree::graft_modules(root, &fetched);
                 modules = fetched;
+                client = Some(daemon_client);
             }
-            // Deliberate divergence from Go, which discards this exact
-            // error and silently falls back to the static-only tree (see
-            // docs/PARITY.md). Rust still falls back — the daemon is
-            // reachable but this one call failed, so static verbs and
-            // --help should keep working — but it tells the operator why
-            // the module commands are missing instead of staying silent.
-            Err(status) => eprintln!(
-                "penguin: warning: could not list module commands: {}",
-                penguin_cli_core::error::friendly_status_message(&status, &socket_path)
-            ),
+        }
+    } else {
+        client = dial(&socket_path).await;
+        if let Some(daemon_client) = client.as_mut() {
+            match with_timeout(DISCOVERY_TIMEOUT, fetch_modules(daemon_client)).await {
+                Ok(fetched) => {
+                    root = penguin_cli_core::tree::graft_modules(root, &fetched);
+                    modules = fetched;
+                }
+                // Deliberate divergence from Go, which discards this exact
+                // error and silently falls back to the static-only tree (see
+                // docs/PARITY.md). Rust still falls back, but tells the
+                // operator why the module commands are missing.
+                Err(status) => eprintln!(
+                    "penguin: warning: could not list module commands: {}",
+                    penguin_cli_core::error::friendly_status_message(&status, &socket_path)
+                ),
+            }
         }
     }
 
@@ -534,6 +655,17 @@ async fn cmd_dispatch(
         return ExitCode::FAILURE;
     };
 
+    // Secret sources (`--stream-key-env`/`--stream-key-stdin`) are resolved
+    // here, client-side; the daemon only ever sees the resolved value.
+    if let Err(message) = penguin_cli_core::dispatch::resolve_secret_flags(
+        &mut request,
+        |var| std::env::var(var).ok(),
+        read_piped_stdin,
+    ) {
+        eprintln!("penguin: {message}");
+        return ExitCode::FAILURE;
+    }
+
     // A leaf command whose `CommandSpec` takes no literal positional
     // (`max_args: 0` — clap already rejected any stray shell token, see
     // `penguin_cli_core::tree::args_positional`) still gets a chance at a
@@ -575,6 +707,29 @@ async fn cmd_dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hook_event_is_recognised_only_for_the_exact_waddleai_hook_shape() {
+        let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            waddleai_hook_event(&v(&["waddleai", "hook", "pre-tool-use"])),
+            Some("pre-tool-use")
+        );
+        assert_eq!(
+            waddleai_hook_event(&v(&["--socket", "/x", "waddleai", "hook", "post-tool-use"])),
+            Some("post-tool-use")
+        );
+        assert_eq!(
+            waddleai_hook_event(&v(&["--socket=/x", "waddleai", "hook", "pre-tool-use"])),
+            Some("pre-tool-use")
+        );
+        assert_eq!(
+            waddleai_hook_event(&v(&["waddleai", "hook", "bogus"])),
+            None
+        );
+        assert_eq!(waddleai_hook_event(&v(&["waddleai", "status"])), None);
+        assert_eq!(waddleai_hook_event(&v(&["--socket"])), None);
+    }
 
     #[test]
     fn version_flag_matches_both_spellings_and_nothing_else() {

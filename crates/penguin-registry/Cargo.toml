@@ -22,3 +22,5 @@ penguin-module-waddles-social.workspace = true
 penguin-module-waddles-gateway.workspace = true
 penguin-module-waddleai.workspace = true
 penguin-module-aa.workspace = true
+penguin-module-gazer.workspace = true
+penguin-module-elder.workspace = true

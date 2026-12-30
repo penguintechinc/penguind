@@ -1,0 +1,16 @@
+[package]
+name = "penguin-client-opts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+# Header types only; no TLS or network code lives here.
+reqwest.workspace = true
+thiserror.workspace = true
