@@ -213,6 +213,7 @@ impl Supervisor {
         let host = match self.inner.host_factory.host_for(name, schema.as_deref()) {
             Ok(host) => host,
             Err(err) => {
+                stop_failed_instance(&module, name).await;
                 self.inner
                     .broker
                     .publish(error_event(name, &err.to_string()));
@@ -1795,6 +1796,40 @@ mod tests {
 
         let err = supervisor.load("alpha").await.unwrap_err();
         assert!(matches!(err, SupervisorError::Module(_)));
+        assert_eq!(control.stop_count.load(Ordering::SeqCst), 1);
+    }
+
+    struct FailingHostFactory;
+    impl HostFactory for FailingHostFactory {
+        fn host_for(
+            &self,
+            module: &str,
+            _schema: Option<&[u8]>,
+        ) -> Result<Arc<dyn HostServices>, HostError> {
+            Err(HostError::InvalidConfig {
+                module: module.to_string(),
+                reason: "bad config".to_string(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn host_failure_still_stops_the_instance_to_avoid_leaking_it() {
+        let control = register_control("ext-plugin");
+        let state_dir = TempDir::new().unwrap();
+        let supervisor = Supervisor::new(SupervisorConfig {
+            registry: BTreeMap::new(),
+            host_factory: Arc::new(FailingHostFactory),
+            broker: Arc::new(EventBroker::new(16)),
+            state_dir: state_dir.path().to_path_buf(),
+            max_restarts: 5,
+            health_interval: Duration::from_secs(3600),
+            stability_window: Duration::from_secs(3600),
+            external: Some(FakeExternalLoader::new(vec!["ext-plugin"], Vec::new())),
+        });
+
+        let err = supervisor.load("ext-plugin").await.unwrap_err();
+        assert!(matches!(err, SupervisorError::Host(_)));
         assert_eq!(control.stop_count.load(Ordering::SeqCst), 1);
     }
 
