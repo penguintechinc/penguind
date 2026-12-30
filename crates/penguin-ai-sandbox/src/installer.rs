@@ -323,7 +323,47 @@ fn absent(path: &Path, err: std::io::Error) -> AiSandboxError {
 /// The directory runtime files live in; it may itself be reached by a link.
 fn check_bin_dir(bin_dir: &Path) -> Result<(), AiSandboxError> {
     let meta = fs::metadata(bin_dir).map_err(|e| absent(bin_dir, e))?;
-    check_access(bin_dir, &meta)
+    check_access(bin_dir, &meta).map_err(|e| match chmod_remedy(bin_dir, &meta) {
+        Some(command) => mismatch(format!("{e}; run: {command}")),
+        None => e,
+    })
+}
+
+/// The command that closes a directory of this user that others can write to.
+#[cfg(unix)]
+fn chmod_remedy(dir: &Path, meta: &fs::Metadata) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let ours = meta.uid() == nix::unistd::geteuid().as_raw();
+    // Quoted for a shell, whatever the name holds.
+    let quoted = dir.display().to_string().replace('\'', r"'\''");
+    (ours && meta.mode() & 0o022 != 0).then(|| format!("chmod go-w '{quoted}'"))
+}
+
+#[cfg(not(unix))]
+fn chmod_remedy(_dir: &Path, _meta: &fs::Metadata) -> Option<String> {
+    None
+}
+
+/// Takes group and other write away from `bin_dir`, a directory this module
+/// chose, when it is this user's own. A directory the operator configured is
+/// theirs to change: see the command in the check's refusal.
+pub(crate) fn repair_bin_dir(bin_dir: &Path) -> Result<(), AiSandboxError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = match fs::symlink_metadata(bin_dir) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        if meta.is_dir() && chmod_remedy(bin_dir, &meta).is_some() {
+            set_mode(bin_dir, meta.mode() & 0o7755)?;
+            tracing::warn!(path = %bin_dir.display(), "removed group and other write access");
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = bin_dir;
+    Ok(())
 }
 
 /// A new directory only this user can enter.

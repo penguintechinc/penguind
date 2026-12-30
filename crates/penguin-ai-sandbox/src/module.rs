@@ -24,8 +24,8 @@ use crate::fd_budget::FdBudget;
 use crate::flags::ResolvedFlags;
 use crate::fs_pool::FsPool;
 use crate::installer::{
-    RuntimeInstallStatus, RuntimeTarget, file_sha256, install_agent_wrappers, runtime_target_for,
-    uninstall_runtime, write_runtime,
+    RuntimeInstallStatus, RuntimeTarget, file_sha256, install_agent_wrappers, repair_bin_dir,
+    runtime_target_for, uninstall_runtime, write_runtime,
 };
 use crate::ipc::PolicySnapshot;
 #[cfg(any(unix, test))]
@@ -98,6 +98,7 @@ async fn install_runtime(
     rt: &ModuleRuntime,
     force: bool,
 ) -> Result<RuntimeInstallStatus, AiSandboxError> {
+    repair_default_bin_dir(&rt.config, &rt.data_dir);
     let bin_dir = runtime_bin_dir(rt);
     let target = install_target(rt)?;
     let asset_dir = rt.config.runtime_asset_dir.as_deref().map(PathBuf::from);
@@ -372,6 +373,7 @@ impl Module for AiSandboxModule {
         let pin = compiled_pin();
         #[cfg(test)]
         let pin = self.test_pin.clone().or(pin);
+        repair_default_bin_dir(&config, &data_dir);
         let runtime = RuntimeCheck::new(bin_dir_of(&config, &data_dir), pin);
 
         // Raises the descriptor limit now, before anything is served.
@@ -2010,6 +2012,17 @@ async fn build_policy_snapshot(rt: &ModuleRuntime) -> PolicySnapshot {
 
 fn current_flags(rt: &ModuleRuntime) -> ResolvedFlags {
     ResolvedFlags::from_license(rt.host.license().as_ref())
+}
+
+/// Repairs the runtime directory, if it is the default one.
+fn repair_default_bin_dir(config: &ModuleConfig, data_dir: &std::path::Path) {
+    if config.runtime_bin_dir.is_some() {
+        return;
+    }
+    if let Err(err) = repair_bin_dir(&bin_dir_of(config, data_dir)) {
+        // The runtime check refuses the directory and says why.
+        tracing::warn!(error = %err, "cannot repair the runtime directory");
+    }
 }
 
 fn runtime_bin_dir(rt: &ModuleRuntime) -> PathBuf {
@@ -4309,6 +4322,36 @@ policy:
         let result = module.dispatch(&setup, &HashMap::new(), &[]).await;
         assert_eq!(result.unwrap().exit_code, 0);
         assert!(rt.runtime.last().installed);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_the_default_runtime_directory_is_repaired() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        for configured in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let bin = dir.path().join("bin");
+            let module = test_module(&dir);
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o777)).unwrap();
+            // The test host's data directory holds `bin`, the default.
+            let config = match configured {
+                true => format!("runtime_bin_dir: \"{}\"\n", bin.display()),
+                false => String::new(),
+            };
+            let host = host_with(&dir, &Arc::default(), &config);
+            module.init(host).await.unwrap();
+            let status = module.rt().unwrap().runtime.check().await;
+            if configured {
+                assert_eq!(mode(&bin), 0o777);
+                let command = format!("run: chmod go-w '{}'", bin.display());
+                let note = status.note.unwrap_or_default();
+                assert!(note.contains(&command), "{note}");
+            } else {
+                assert_eq!(mode(&bin), 0o755);
+                assert!(status.installed, "{status:?}");
+            }
+        }
     }
 
     #[tokio::test]
