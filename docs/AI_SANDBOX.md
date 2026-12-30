@@ -9,8 +9,10 @@ component, or a launcher, has to start and confine the process.
 
 - The per-user component talks to the module over a Unix socket.
 - Configuration, including the managed policy, comes from penguind through
-  `HostServices::config()`; penguind's hub-api supplies it. The module has no
-  server connection of its own.
+  `HostServices::config()`, which penguind fills from its own configuration.
+  The hub client does not yet pass a hub policy's `settings` to modules, so
+  nothing set in hub-api reaches these settings. The module has no server
+  connection of its own.
 - Commands such as `status`, `setup` and `plugin` reach it through penguind's
   command dispatch.
 
@@ -48,7 +50,12 @@ An unknown key is refused.
 
 ## Kill switches
 
-The `ai-sandbox.disable-*` flags come from the host's licence checker. A plugin
+The `ai-sandbox.disable-*` flags come from the host's licence checker. With the
+hub client running, penguind answers "licence and hub": a flag reads as set only
+when the licence sets it and the hub has not turned it off. A hub therefore
+cannot set one of these kill switches by itself, its `false` lifts one the
+licence sets, and the deny-all state after a corrupt hub cache reads them all as
+unset. A plugin
 process fetches them before `init`, within the start deadline, and again every
 60 seconds. One that has not answered takes its safe side until it does: the SNI
 check, binary check, guest Landlock and MCP isolation stay on; plugins, hot

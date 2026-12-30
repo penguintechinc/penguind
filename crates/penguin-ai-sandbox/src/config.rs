@@ -68,14 +68,14 @@ pub struct ModuleConfig {
     pub auto_install_runtime: bool,
     /// Enable the cross-platform plugin marketplace and dynamic harnesses.
     pub plugins_enabled: bool,
-    /// Optional hub-api allowlist of permitted plugin names (`None` = any).
+    /// Optional allowlist of permitted plugin names (`None` = any).
     pub allowed_plugins: Option<Vec<String>>,
-    /// Harnesses disabled by hub-api policy.
+    /// Harnesses the operator disabled.
     pub disabled_harnesses: Vec<String>,
     /// Default OS-native isolation mode for host MCP servers (`host` or `os`).
     pub mcp_isolation_mode: McpIsolationMode,
-    /// Inline sandbox policy pushed by `penguind`'s `hub-api` via
-    /// `HostServices::config()`.
+    /// Inline sandbox policy, from `penguind` via `HostServices::config()`.
+    /// The hub client does not pass hub policy settings there yet.
     pub policy: Option<LocalPolicyInput>,
     /// Version tag of the managed policy above (64 hex characters), shown in
     /// `status` as the applied policy version.

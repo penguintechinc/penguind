@@ -1,6 +1,6 @@
 //! Feature-flag resolution for `penguin-ai-sandbox`, backed by `penguind`'s
-//! `HostServices::license().feature_enabled(key)` (which `hub-api` `/api/v1/flags`
-//! and `penguin-licensing` populate and clamp).
+//! `HostServices::license()`. penguind answers from the licence, clamped by the
+//! hub's flags when its hub client runs: the hub can clear a flag, not set one.
 //!
 //! Uses opt-out kill-switch semantics (`ai-sandbox.disable-*`): unseen or
 //! `false` flags leave the corresponding control enabled so air-gapped
@@ -26,7 +26,7 @@ pub const FLAG_DISABLE_HOT_RELOAD: &str = "ai-sandbox.disable-hot-reload";
 /// Kill-switch disabling automatic gVisor runtime installation on `start()`.
 pub const FLAG_DISABLE_AUTO_INSTALL: &str = "ai-sandbox.disable-auto-install";
 
-/// All kill-switch keys managed through `hub-api` / `LicenseChecker`.
+/// All kill-switch keys read through `LicenseChecker`.
 pub const ALL_FLAG_KEYS: &[&str] = &[
     FLAG_DISABLE_SNI_CHECK,
     FLAG_DISABLE_BINARY_CHECK,
@@ -75,9 +75,7 @@ impl ResolvedFlags {
     ///
     /// A feature is enabled unless its `ai-sandbox.disable-*` kill-switch is
     /// set. There is no positive opt-in key that can override a kill-switch:
-    /// a disable flag always wins. `ModuleConfig` fields in `penguind`'s
-    /// `hub-api` provide the authoritative per-group/per-agent overrides on
-    /// top of this.
+    /// a disable flag always wins. `ModuleConfig` fields narrow things further.
     ///
     /// A plugin may not have a flag's value yet. Each then takes its safe
     /// side: a protection stays on, and something that adds code or changes
