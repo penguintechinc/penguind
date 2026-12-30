@@ -21,6 +21,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 #[cfg(unix)]
 use tokio::sync::Semaphore;
+#[cfg(unix)]
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -55,6 +56,7 @@ impl Default for IpcLimits {
 }
 
 /// How long requests being answered have to finish when the server stops.
+#[cfg(unix)]
 const CONNECTION_DRAIN: Duration = Duration::from_secs(2);
 /// First and longest pause after a failed `accept`.
 const ACCEPT_BACKOFF: (Duration, Duration) = (Duration::from_millis(50), Duration::from_secs(1));
@@ -558,6 +560,7 @@ async fn accept_loop(
     }
 }
 
+#[cfg(unix)]
 fn report_connection(ended: Result<(), tokio::task::JoinError>) {
     if let Err(err) = ended {
         tracing::error!(error = %err, "ai-sandbox IPC connection task failed");
@@ -1119,7 +1122,8 @@ mod tests {
     #[tokio::test]
     async fn a_socket_other_allowed_users_cannot_reach_is_an_error() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = TempDir::new().unwrap();
+        // Not under TMPDIR: on macOS that is already closed to other users.
+        let dir = TempDir::new_in("/tmp").unwrap();
         let run = dir.path().join("run");
         std::fs::create_dir(&run).unwrap();
         let sock = run.join("s");

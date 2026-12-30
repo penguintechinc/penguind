@@ -3553,6 +3553,7 @@ policy:
         assert!(proxies.contains_key("s-alive"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn registration_needs_a_process_the_daemon_can_see() {
         let dir = TempDir::new().unwrap();

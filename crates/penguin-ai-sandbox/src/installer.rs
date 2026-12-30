@@ -640,6 +640,7 @@ fn write_exec_script(dst: &Path, bytes: &[u8]) -> Result<(), AiSandboxError> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::sync::Arc;
 
     use super::*;
