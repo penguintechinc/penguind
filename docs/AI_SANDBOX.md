@@ -108,7 +108,10 @@ names a process the daemon can see.
 Connections of every proxy and of the IPC socket come from one budget of file
 descriptors, sized from the process limit at start (the soft limit is raised to
 the hard one first; the shipped unit sets `LimitNOFILE=65536`). A quarter of the
-limit is kept back and one UID gets at most half of the rest. Proxy connections
+limit is kept back, as is a pool of at most 64 for proxy connections whose
+owner is still being looked up, and one UID gets at most half of the rest. A
+proxy connection counts against its owner only once the owner check has passed.
+Proxy connections
 and their upstreams leave the last 16 of each share to the IPC socket. A
 connection over budget is closed, or answered `503` when its upstream cannot be
 opened.
