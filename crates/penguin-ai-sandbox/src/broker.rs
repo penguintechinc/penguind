@@ -183,11 +183,7 @@ impl SystemBroker for CoreSystemBroker {
             BrokerRequest::GitSign { payload } => {
                 Self::validate_git_sign_payload(&payload)
                     .map_err(|e| ModuleError::new(e.to_string()))?;
-                Ok(BrokerResponse {
-                    ok: true,
-                    data: Vec::new(),
-                    message: "git-sign payload validated".to_string(),
-                })
+                Err(not_supported("git sign"))
             }
             BrokerRequest::HostConfigPatch {
                 target_path,
@@ -200,11 +196,7 @@ impl SystemBroker for CoreSystemBroker {
                     .await
                     .ok_or_else(|| ModuleError::new("host config path check timed out"))?
                     .map_err(|e| ModuleError::new(e.to_string()))?;
-                Ok(BrokerResponse {
-                    ok: true,
-                    data: Vec::new(),
-                    message: format!("hook config {action} validated for {target_path}"),
-                })
+                Err(not_supported(&format!("host config {action}")))
             }
             BrokerRequest::McpGateway { server, method, .. } => {
                 if !self.effective_policy.mcp_servers.contains(&server) {
@@ -212,27 +204,19 @@ impl SystemBroker for CoreSystemBroker {
                         "mcp server '{server}' is not permitted by effective policy"
                     )));
                 }
-                Ok(BrokerResponse {
-                    ok: true,
-                    data: Vec::new(),
-                    message: format!("mcp gateway authorized {server}:{method}"),
-                })
+                Err(not_supported(&format!(
+                    "mcp gateway call {server}:{method}"
+                )))
             }
             BrokerRequest::DnsForward { query_bytes } => {
                 if query_bytes.is_empty() {
                     return Err(ModuleError::new("empty DNS query"));
                 }
-                Ok(BrokerResponse {
-                    ok: true,
-                    data: Vec::new(),
-                    message: "dns forward authorized".to_string(),
-                })
+                Err(not_supported("dns forward"))
             }
-            BrokerRequest::TunnelNet { action, interface } => Ok(BrokerResponse {
-                ok: true,
-                data: Vec::new(),
-                message: format!("tunnel {action} authorized on {interface}"),
-            }),
+            BrokerRequest::TunnelNet { action, interface } => {
+                Err(not_supported(&format!("tunnel {action} on {interface}")))
+            }
             BrokerRequest::SandboxExec { action, sandbox_id } => {
                 if action != "plan" {
                     return Err(ModuleError::new(format!(
@@ -251,6 +235,12 @@ impl SystemBroker for CoreSystemBroker {
             }
         }
     }
+}
+
+/// The refusal for a brokered operation that this build does not perform.
+/// The broker never reports success for work it did not do.
+fn not_supported(operation: &str) -> ModuleError {
+    ModuleError::new(format!("{operation} is not supported by this build"))
 }
 
 /// Builds the platform-native gVisor launch command prefix:
@@ -304,24 +294,24 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("not authorized"));
 
-        // waddleai can validate allowlisted hook config paths, not .ssh.
-        assert!(
-            broker
-                .execute(
-                    "waddleai",
-                    BrokerRequest::HostConfigPatch {
-                        target_path: dirs::home_dir()
-                            .expect("home")
-                            .join(".claude/settings.json")
-                            .display()
-                            .to_string(),
-                        action: "install".to_string(),
-                        payload: None,
-                    },
-                )
-                .await
-                .is_ok()
-        );
+        // waddleai may name an allowlisted hook config path, but the patch is
+        // not implemented, so it is refused rather than reported as done.
+        let err = broker
+            .execute(
+                "waddleai",
+                BrokerRequest::HostConfigPatch {
+                    target_path: dirs::home_dir()
+                        .expect("home")
+                        .join(".claude/settings.json")
+                        .display()
+                        .to_string(),
+                    action: "install".to_string(),
+                    payload: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not supported"), "{err}");
 
         assert!(
             broker
@@ -336,6 +326,64 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn unimplemented_broker_operations_are_refused_not_reported_ok() {
+        let policy = EffectivePolicy {
+            mcp_servers: vec!["anything".to_string()],
+            ..Default::default()
+        };
+        let broker = CoreSystemBroker::with_default_grants(policy);
+        let settings = dirs::home_dir()
+            .expect("home")
+            .join(".claude/settings.json")
+            .display()
+            .to_string();
+        let requests = [
+            (
+                "penguin-ai-sandbox",
+                BrokerRequest::GitSign {
+                    payload: b"tree 0000\n\nmsg".to_vec(),
+                },
+            ),
+            (
+                "waddleai",
+                BrokerRequest::HostConfigPatch {
+                    target_path: settings,
+                    action: "install".to_string(),
+                    payload: None,
+                },
+            ),
+            (
+                "squawk",
+                BrokerRequest::DnsForward {
+                    query_bytes: vec![1, 2, 3],
+                },
+            ),
+            (
+                "tobogganing",
+                BrokerRequest::TunnelNet {
+                    action: "up".to_string(),
+                    interface: "wg0".to_string(),
+                },
+            ),
+            (
+                "penguin-ai-sandbox",
+                BrokerRequest::McpGateway {
+                    server: "anything".to_string(),
+                    method: "tools/list".to_string(),
+                    params_json: "{}".to_string(),
+                },
+            ),
+        ];
+        for (module, req) in requests {
+            let label = format!("{req:?}");
+            match broker.execute(module, req).await {
+                Ok(resp) => panic!("{label} reported ok: {resp:?}"),
+                Err(e) => assert!(e.to_string().contains("not supported"), "{label}: {e}"),
+            }
+        }
     }
 
     #[tokio::test]

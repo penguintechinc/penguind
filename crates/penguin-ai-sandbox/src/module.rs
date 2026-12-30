@@ -2302,7 +2302,11 @@ policy:
                 },
             )
             .await;
-        assert!(matches!(broker_resp, IpcResponse::Broker { .. }));
+        // Signing is not implemented: refused with an error, never a success.
+        assert!(
+            matches!(&broker_resp, IpcResponse::Error { message } if message.contains("not supported")),
+            "{broker_resp:?}"
+        );
 
         let registered = handler
             .handle(
