@@ -108,6 +108,8 @@ impl RemoteHostServices {
         Ok(RemoteHostServices {
             logger: Arc::new(RemoteLogger {
                 client: client.clone(),
+                // Events come from any thread once tracing is forwarded here.
+                runtime: tokio::runtime::Handle::current(),
             }),
             secrets: Arc::new(RemoteSecretStore {
                 client: client.clone(),
@@ -203,6 +205,7 @@ async fn fetch_license_tier(mut client: HostServiceClient<Channel>) -> String {
 /// this fires and forgets rather than blocking `log()`'s sync caller.
 struct RemoteLogger {
     client: HostServiceClient<Channel>,
+    runtime: tokio::runtime::Handle,
 }
 
 impl Logger for RemoteLogger {
@@ -217,7 +220,7 @@ impl Logger for RemoteLogger {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
         };
-        tokio::spawn(async move {
+        self.runtime.spawn(async move {
             if let Err(status) = client.log(request).await {
                 tracing::debug!(error = %status, "HostService.Log failed");
             }
@@ -444,6 +447,8 @@ pub(crate) mod fake_host {
     pub(crate) struct Flags {
         pub(crate) on: Arc<AtomicBool>,
         pub(crate) delay: Duration,
+        /// The messages sent to the host's log.
+        pub(crate) logged: Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     /// Serves `flags` on a loopback port and connects to it.
@@ -481,7 +486,9 @@ pub(crate) mod fake_host {
         async fn config(&self, _: Request<pb::ConfigRequest>) -> Reply<pb::ConfigResponse> {
             Ok(Response::new(pb::ConfigResponse::default()))
         }
-        async fn log(&self, _: Request<pb::LogRequest>) -> Reply<pb::LogResponse> {
+        async fn log(&self, request: Request<pb::LogRequest>) -> Reply<pb::LogResponse> {
+            let message = request.into_inner().message;
+            self.logged.lock().unwrap().push(message);
             Ok(Response::new(pb::LogResponse {}))
         }
         async fn secrets_get(

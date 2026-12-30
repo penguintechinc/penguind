@@ -190,13 +190,22 @@ pub struct AuditQueue {
     meta_path: PathBuf,
     capacity: usize,
     max_bytes: usize,
-    /// Each event with the size of its log line.
-    events: VecDeque<(AuditEvent, usize)>,
+    events: VecDeque<Queued>,
     bytes: usize,
     /// Shared with the egress proxies, which count events they cannot hand
     /// over.
     dropped: Arc<AtomicU64>,
     loss_unknown: bool,
+}
+
+/// One queued event.
+#[derive(Debug)]
+struct Queued {
+    event: AuditEvent,
+    /// Size of its log line.
+    len: usize,
+    /// The user whose share of the queue it takes, where known.
+    owner: Option<u32>,
 }
 
 fn line_len(event: &AuditEvent) -> Result<usize, AiSandboxError> {
@@ -261,7 +270,11 @@ impl AuditQueue {
                     Ok(ev) => {
                         let len = line_len(&ev)?;
                         queue.bytes += len;
-                        queue.events.push_back((ev, len));
+                        queue.events.push_back(Queued {
+                            event: ev,
+                            len,
+                            owner: None,
+                        });
                     }
                     // Unreadable lines are lost events and count as dropped.
                     Err(_) => {
@@ -287,20 +300,75 @@ impl AuditQueue {
     }
 
     fn evict_oldest(&mut self) {
-        if let Some((_, len)) = self.events.pop_front() {
-            self.bytes -= len;
+        if let Some(oldest) = self.events.pop_front() {
+            self.bytes -= oldest.len;
             self.add_dropped(1);
         }
     }
 
-    /// Appends `event` in O(1) time, evicting the oldest events (and
-    /// compacting) only at a ceiling. Returns `true` if an event was dropped.
+    /// Names the owner of each event loaded from disk, which does not record it.
+    pub(crate) fn assign_owners(&mut self, owner_of: impl Fn(&str) -> Option<u32>) {
+        for queued in &mut self.events {
+            queued.owner = owner_of(&queued.event.sandbox_id);
+        }
+    }
+
+    /// [`Self::push_for`] an event of no particular user.
     pub fn push(&mut self, event: AuditEvent) -> Result<bool, AiSandboxError> {
+        self.push_for(None, event)
+    }
+
+    /// Drops the oldest events of `owner` when another of `len` bytes would
+    /// take that user past three quarters of the queue, so that one user's
+    /// flood leaves room for everyone else's events.
+    fn hold_to_share(&mut self, owner: u32, len: usize) -> Result<bool, AiSandboxError> {
+        let share = |ceiling: usize| (ceiling - ceiling / 4).max(1);
+        let (max_count, max_bytes) = (share(self.capacity), share(self.max_bytes));
+        // Below both, no user can be over its share.
+        if self.events.len() < max_count && self.bytes + len <= max_bytes {
+            return Ok(false);
+        }
+        let own = self.events.iter().filter(|q| q.owner == Some(owner));
+        let (mut count, mut bytes) = own.fold((0, 0), |(n, b), q| (n + 1, b + q.len));
+        if count < max_count && bytes + len <= max_bytes {
+            return Ok(false);
+        }
+        // A block at once, so the log is rewritten once per block.
+        let keep_count = max_count.saturating_sub((max_count / 10).max(1));
+        let keep_bytes = (max_bytes - max_bytes / 10).saturating_sub(len);
+        let mut dropped = 0;
+        self.events.retain(|q| {
+            let go = q.owner == Some(owner) && (count > keep_count || bytes > keep_bytes);
+            if go {
+                count -= 1;
+                bytes -= q.len;
+                self.bytes -= q.len;
+                dropped += 1;
+            }
+            !go
+        });
+        self.add_dropped(dropped);
+        self.compact()?;
+        Ok(dropped > 0)
+    }
+
+    /// Appends `event` of the user `owner` in O(1) time, evicting the oldest
+    /// events (and compacting) only at a ceiling. Returns `true` if an event
+    /// was dropped.
+    pub(crate) fn push_for(
+        &mut self,
+        owner: Option<u32>,
+        event: AuditEvent,
+    ) -> Result<bool, AiSandboxError> {
         let len = line_len(&event)?;
         if len > self.max_bytes {
             self.add_dropped(1);
             return Ok(true);
         }
+        let trimmed = match owner {
+            Some(owner) => self.hold_to_share(owner, len)?,
+            None => false,
+        };
         let over_count = self.events.len() >= self.capacity;
         let over_bytes = self.bytes + len > self.max_bytes;
         if over_count || over_bytes {
@@ -322,7 +390,7 @@ impl AuditQueue {
                 self.evict_oldest();
             }
             self.bytes += len;
-            self.events.push_back((event, len));
+            self.events.push_back(Queued { event, len, owner });
             if let Err(err) = self.compact() {
                 // The caller is told it was not stored, so it must not be.
                 self.events.pop_back();
@@ -348,8 +416,8 @@ impl AuditQueue {
         }
         f.write_all(&line)?;
         self.bytes += len;
-        self.events.push_back((event, len));
-        Ok(false)
+        self.events.push_back(Queued { event, len, owner });
+        Ok(trimmed)
     }
 
     /// Whether `event` is small enough to be queued at all.
@@ -397,7 +465,7 @@ impl AuditQueue {
     ) -> (Vec<AuditEvent>, u32) {
         let mut batch = Vec::new();
         let mut approx_bytes = 64usize;
-        for (ev, len) in &self.events {
+        for Queued { event: ev, len, .. } in &self.events {
             if batch.len() >= max_events.min(MAX_AUDIT_BATCH_EVENTS) {
                 break;
             }
@@ -428,7 +496,7 @@ impl AuditQueue {
 
     fn compact(&self) -> Result<(), AiSandboxError> {
         let mut buf = Vec::new();
-        for (ev, _) in &self.events {
+        for Queued { event: ev, .. } in &self.events {
             let line = serde_json::to_vec(ev)?;
             buf.extend_from_slice(&line);
             buf.push(b'\n');
@@ -873,6 +941,66 @@ mod tests {
         assert_eq!(dropped, 1);
         assert_eq!(batch.len(), 2);
         assert_eq!(batch[0].event_id, "00000000-0000-4000-8000-000000000002");
+    }
+
+    #[test]
+    fn one_users_flood_leaves_the_others_events_queued() {
+        let event = |sandbox: &str, n: u64| AuditEvent {
+            event_id: format!("e-{n}"),
+            occurred_at: format!("2026-12-26T10:00:{n:02}Z"),
+            sandbox_id: sandbox.to_string(),
+            host: None,
+            port: 443,
+            allowed: true,
+            reason: None,
+            matched_rule: None,
+            binary_path: None,
+        };
+        let line = line_len(&event("mine", 0)).unwrap();
+        // Held by the count, then by the bytes.
+        for (capacity, max_bytes) in [(8, 1 << 20), (1000, line * 8)] {
+            let dir = TempDir::new().unwrap();
+            let mut queue = AuditQueue::load_bounded(dir.path(), capacity, max_bytes).unwrap();
+            for n in 0..2 {
+                queue.push_for(Some(2), event("mine", n)).unwrap();
+            }
+            for n in 0..40 {
+                queue.push_for(Some(1), event("loud", n)).unwrap();
+            }
+            let (kept, dropped) = queue.peek_batch();
+            let of = |id: &str| kept.iter().filter(|e| e.sandbox_id == id).count();
+            assert_eq!(of("mine"), 2, "{capacity}/{max_bytes}: {kept:?}");
+            assert!(of("loud") <= 6 && of("loud") >= 4, "{}", of("loud"));
+            assert_eq!(dropped as usize, 40 - of("loud"));
+            // The newest are the ones kept, and the log holds the same.
+            assert_eq!(kept.last().unwrap().occurred_at, "2026-12-26T10:00:39Z");
+            let again = AuditQueue::load_bounded(dir.path(), capacity, max_bytes).unwrap();
+            assert_eq!(again.len(), queue.len());
+        }
+    }
+
+    #[test]
+    fn loaded_events_count_against_their_owner_again() {
+        let dir = TempDir::new().unwrap();
+        let event = AuditEvent {
+            event_id: "e".to_string(),
+            occurred_at: "2026-12-26T10:00:00Z".to_string(),
+            sandbox_id: "loud".to_string(),
+            host: None,
+            port: 443,
+            allowed: true,
+            reason: None,
+            matched_rule: None,
+            binary_path: None,
+        };
+        let mut queue = AuditQueue::load(dir.path(), 8).unwrap();
+        for _ in 0..6 {
+            queue.push_for(Some(1), event.clone()).unwrap();
+        }
+        let mut queue = AuditQueue::load(dir.path(), 8).unwrap();
+        queue.assign_owners(|_| Some(1));
+        assert!(queue.push_for(Some(1), event).unwrap());
+        assert!(queue.len() <= 6, "{}", queue.len());
     }
 
     #[test]

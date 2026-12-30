@@ -36,6 +36,8 @@ const CLIENT_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONCURRENT_TUNNELS: usize = 64;
 /// Connections per proxy that have not yet authenticated.
 const MAX_PREAUTH_CONNECTIONS: usize = 32;
+/// Connections per proxy whose owner is being looked up at once.
+const MAX_PEER_LOOKUPS: usize = 16;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(900);
 const RECHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// At most one failed-login summary event is written per this interval.
@@ -57,6 +59,7 @@ const RELAY_BUFFER_BYTES: usize = 8192;
 pub(crate) struct ProxyLimits {
     pub header_timeout: Duration,
     pub preauth_slots: usize,
+    pub lookup_slots: usize,
     pub tunnel_slots: usize,
     pub idle_timeout: Duration,
     pub recheck_interval: Duration,
@@ -73,6 +76,7 @@ impl Default for ProxyLimits {
         Self {
             header_timeout: HEADER_TIMEOUT,
             preauth_slots: MAX_PREAUTH_CONNECTIONS,
+            lookup_slots: MAX_PEER_LOOKUPS,
             tunnel_slots: MAX_CONCURRENT_TUNNELS,
             idle_timeout: IDLE_TIMEOUT,
             recheck_interval: RECHECK_INTERVAL,
@@ -274,6 +278,7 @@ async fn start_egress_proxy_with(
     let loop_cancel = cancel.clone();
     let auth_token = generate_proxy_token();
     let preauth = Arc::new(Semaphore::new(limits.preauth_slots));
+    let lookups = Arc::new(Semaphore::new(limits.lookup_slots));
     let tunnel_slots = Arc::new(Semaphore::new(limits.tunnel_slots));
     let shared = Arc::new(TunnelContext {
         sandbox_id,
@@ -295,28 +300,43 @@ async fn start_egress_proxy_with(
                 _ = loop_cancel.cancelled() => break,
                 res = listener.accept() => match res {
                     Ok((stream, peer)) => {
-                        // Before a slot is taken. Dropping the stream closes it.
-                        if let Some(access) = &access
-                            && !access.permits(peer, listen_addr).await
-                        {
-                            shared.auth_failures.peers_refused.fetch_add(1, Ordering::Relaxed);
-                            continue;
-                        }
-                        // Dropping the stream closes it: no task for the excess.
-                        let Ok(permit) = Arc::clone(&preauth).try_acquire_owned() else {
-                            continue;
+                        // Waiting here leaves the excess in the backlog.
+                        let lookup = tokio::select! {
+                            _ = loop_cancel.cancelled() => break,
+                            lookup = Arc::clone(&lookups).acquire_owned() => lookup,
                         };
+                        let Ok(lookup) = lookup else {
+                            break;
+                        };
+                        // Dropping the stream closes it: no task for the excess.
                         let limits = &shared.limits;
                         let Some(fd) = limits.budget.take(limits.account, FdUse::Proxy) else {
                             continue;
                         };
                         let ctx = Arc::clone(&shared);
+                        let (access, preauth) = (access.clone(), Arc::clone(&preauth));
                         let conn_cancel = loop_cancel.child_token();
                         tokio::spawn(async move {
                             let _fd = fd;
+                            let serve = async {
+                                // Before a slot is taken.
+                                if let Some(access) = &access
+                                    && !access.permits(peer, listen_addr).await
+                                {
+                                    ctx.auth_failures.peers_refused.fetch_add(1, Ordering::Relaxed);
+                                    return;
+                                }
+                                drop(lookup);
+                                let Ok(permit) = preauth.try_acquire_owned() else {
+                                    return;
+                                };
+                                if let Err(err) = handle_connect_client(stream, permit, &ctx).await {
+                                    tracing::debug!(error = %err, "egress tunnel ended");
+                                }
+                            };
                             tokio::select! {
                                 _ = conn_cancel.cancelled() => {}
-                                _ = handle_connect_client(stream, permit, &ctx) => {}
+                                _ = serve => {}
                             }
                         });
                     }
@@ -1609,6 +1629,62 @@ mod tests {
         assert_eq!(events.len(), 1, "{events:?}");
         assert_ne!(events[0].sandbox_id, "sbx-t");
         assert!(crate::store::validate_audit_event(&events[0]).is_ok());
+    }
+
+    /// A proxy whose owner lookup hangs for the first connection only, until
+    /// the returned sender is used.
+    async fn with_a_stuck_lookup(
+        lookup_slots: usize,
+    ) -> (SandboxEgressProxy, std::sync::mpsc::Sender<()>) {
+        let (release, stuck) = std::sync::mpsc::channel::<()>();
+        let stuck = Mutex::new(Some(stuck));
+        let owner = me();
+        let access = PeerAccess {
+            owner_uid: owner,
+            lookup: Arc::new(move |_, _| {
+                let first = stuck.lock().unwrap().take();
+                if let Some(stuck) = first {
+                    let _ = stuck.recv_timeout(Duration::from_secs(10));
+                }
+                Some(owner)
+            }),
+        };
+        let limits = ProxyLimits {
+            lookup_slots,
+            ..ProxyLimits::default()
+        };
+        let (tx, _rx) = mpsc::channel(AUDIT_CHANNEL_CAPACITY);
+        let proxy = start_egress_proxy_with(
+            "sbx-t".to_string(),
+            Arc::default(),
+            tx,
+            Arc::default(),
+            Arc::default(),
+            limits,
+            Some(access),
+        )
+        .await
+        .unwrap();
+        (proxy, release)
+    }
+
+    #[tokio::test]
+    async fn a_stuck_owner_lookup_holds_up_only_its_own_connection() {
+        for (slots, served) in [(2, true), (1, false)] {
+            let (proxy, release) = with_a_stuck_lookup(slots).await;
+            let _first = TcpStream::connect(proxy.listen_addr).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut second = TcpStream::connect(proxy.listen_addr).await.unwrap();
+            second
+                .write_all(b"CONNECT a:1 HTTP/1.1\r\n\r\n")
+                .await
+                .unwrap();
+            let mut reply = [0u8; 16];
+            let wait = Duration::from_millis(500);
+            let read = tokio::time::timeout(wait, second.read(&mut reply)).await;
+            assert_eq!(read.is_ok(), served, "{slots}: {read:?}");
+            release.send(()).unwrap();
+        }
     }
 
     #[tokio::test]

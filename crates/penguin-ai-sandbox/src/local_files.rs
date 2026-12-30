@@ -58,6 +58,19 @@ impl LocalFiles {
             .unwrap_or_else(|| vec![Err("reading did not finish in time".to_string()); count])
     }
 
+    /// Whether the last look at `path` found it unusable while an earlier
+    /// version is on hand.
+    #[cfg(test)]
+    pub(crate) fn is_broken(&self, path: &str) -> bool {
+        let last_good = self
+            .last_good
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        last_good
+            .get(path)
+            .is_some_and(|g| g.broken_since.is_some())
+    }
+
     /// Reads that have outlived the deadline.
     pub(crate) fn stuck(&self) -> usize {
         self.pool.stuck()

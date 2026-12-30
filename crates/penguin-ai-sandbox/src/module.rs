@@ -311,7 +311,7 @@ impl Module for AiSandboxModule {
                 }
             }
         }
-        let audit_queue = AuditQueue::load_bounded(
+        let mut audit_queue = AuditQueue::load_bounded(
             &data_dir,
             config.audit_queue_capacity,
             config.audit_queue_max_bytes,
@@ -321,6 +321,7 @@ impl Module for AiSandboxModule {
             SandboxInventory::load(&data_dir).map_err(|e| ModuleError::new(e.to_string()))?;
         // A previous run's sandboxes lost their proxies with that run.
         let recovered = inventory.recover();
+        audit_queue.assign_owners(|id| inventory.get(id).and_then(|r| r.owner_uid));
         let ended = inventory.reap(current_boot_id().as_deref(), inspect_process);
         if recovered || !ended.is_empty() {
             inventory
@@ -825,8 +826,10 @@ impl Module for AiSandboxModule {
                     }
                     "check" => {
                         let mut issues = Vec::new();
-                        for path_str in &rt.config.local_overlays {
-                            match std::fs::read_to_string(path_str) {
+                        let paths = rt.config.local_overlays.clone();
+                        let contents = rt.local_files.read(paths.clone()).await;
+                        for (path_str, content) in paths.iter().zip(contents) {
+                            match content {
                                 Ok(raw) => {
                                     for v in check_overlay_for_managed(&raw) {
                                         issues.push(format!("{path_str}: {v}"));
@@ -1232,9 +1235,8 @@ async fn refresh_policy(rt: Arc<ModuleRuntime>, cancel: CancellationToken) {
             _ = tokio::time::sleep(POLICY_REFRESH_INTERVAL) => {}
         }
         reap_ended(&rt).await;
-        if rt.proxies.lock().await.is_empty() {
-            continue;
-        }
+        // Also with no proxy, so that a broken file's grace runs from when it
+        // broke and not from when a sandbox next starts.
         let snapshot = build_policy_snapshot(&rt).await;
         *rt.shared_policy.write().await = snapshot.policy;
     }
@@ -1545,10 +1547,11 @@ impl IpcHandler for RuntimeIpcHandler {
                 for ev in &events {
                     count_decision(&self.rt, ev);
                 }
-                let (unstored, failure) = match enqueue_audit(&self.rt, events).await {
-                    Ok(written) => written,
-                    Err(message) => return IpcResponse::Error { message },
-                };
+                let (unstored, failure) =
+                    match enqueue_audit(&self.rt, Some(peer_uid), events).await {
+                        Ok(written) => written,
+                        Err(message) => return IpcResponse::Error { message },
+                    };
                 let accepted = taken.len() - unstored.len();
                 refused.extend(unstored.iter().filter_map(|&n| taken.get(n)));
                 refused.sort_unstable();
@@ -1676,8 +1679,11 @@ fn count_decision(rt: &ModuleRuntime, event: &AuditEvent) {
 
 async fn record_proxy_event(rt: &ModuleRuntime, event: AuditEvent) {
     count_decision(rt, &event);
+    let inventory = rt.inventory.lock().await;
+    let owner = inventory.get(&event.sandbox_id).and_then(|r| r.owner_uid);
+    drop(inventory);
     // Failures are counted and logged by the writer; nobody awaits a reply.
-    let _ = enqueue_audit(rt, vec![event]).await;
+    let _ = enqueue_audit(rt, owner, vec![event]).await;
 }
 
 /// Stores the proxies' events until `stopping`, then what they had already
@@ -1748,7 +1754,11 @@ type Written = (Vec<usize>, Option<String>);
 
 /// Appends `events` to the audit queue on a blocking thread: a full queue
 /// rewrites and syncs its log, which must not stall the async runtime.
-async fn enqueue_audit(rt: &ModuleRuntime, events: Vec<AuditEvent>) -> Result<Written, String> {
+async fn enqueue_audit(
+    rt: &ModuleRuntime,
+    owner: Option<u32>,
+    events: Vec<AuditEvent>,
+) -> Result<Written, String> {
     let count = events.len() as u64;
     let mut unstored = Unstored { rt, events: count };
     let mut queue = Arc::clone(&rt.audit_queue).lock_owned().await;
@@ -1763,7 +1773,7 @@ async fn enqueue_audit(rt: &ModuleRuntime, events: Vec<AuditEvent>) -> Result<Wr
             if !queue.takes(&event) {
                 unstored.push(position);
             }
-            if let Err(err) = queue.push(event) {
+            if let Err(err) = queue.push_for(owner, event) {
                 tracing::warn!(error = %err, "failed to store audit event");
                 queue.record_lost();
                 unstored.push(position);
@@ -4121,6 +4131,99 @@ policy:
         for key in ResolvedFlags::default().as_map().keys() {
             assert!(named.contains(&key.as_str()), "{key}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_policy_file_is_watched_while_no_sandbox_runs() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("local.yaml");
+        std::fs::write(&path, "version: 1\n").unwrap();
+        let file = path.display().to_string();
+        let config = format!(
+            "auto_install_runtime: false\nlocal_policy_path: \"{file}\"\n\
+             user_socket_path: \"{}\"\n",
+            dir.path().join("s.sock").display()
+        );
+        let module = module_with(&dir, &Arc::default(), &config).await;
+        module.start().await.unwrap();
+        let broken = || module.rt().unwrap().local_files.is_broken(&file);
+        // The first poll keeps a good version, the next one sees it broken.
+        tokio::time::sleep(POLICY_REFRESH_INTERVAL * 2).await;
+        std::fs::write(&path, "{").unwrap();
+        tokio::time::sleep(POLICY_REFRESH_INTERVAL * 2).await;
+        assert!(broken());
+        module.stop().await.unwrap();
+    }
+
+    /// A read that hangs, here a pipe nobody writes, must not hold the runtime.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn policy_check_reads_off_the_runtime() {
+        let dir = TempDir::new().unwrap();
+        let pipe = dir.path().join("overlay.yaml");
+        nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let config = format!("local_overlays: [\"{}\"]\n", pipe.display());
+        let module = module_with(&dir, &Arc::default(), &config).await;
+        // Ends the read after the deadline of the bounded reads.
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(8));
+            std::fs::write(&pipe, "version: 1\n").unwrap();
+        });
+        let command = ["policy".to_string(), "check".to_string()];
+        let result = module
+            .dispatch(&command, &HashMap::new(), &[])
+            .await
+            .unwrap();
+        assert!(
+            result.output.contains("did not finish"),
+            "{}",
+            result.output
+        );
+        writer.join().unwrap();
+    }
+
+    /// Both ways into the queue count an event against the sandbox's owner.
+    #[tokio::test]
+    async fn audit_events_are_bounded_by_their_owner() {
+        let dir = TempDir::new().unwrap();
+        let module = module_with(&dir, &Arc::default(), "audit_queue_capacity: 8\n").await;
+        allow_any_pid_owner(&module);
+        let other = test_owner_uid() + 1;
+        proxy_of(ipc(&module, register("s-mine", "claude")).await);
+        proxy_of(ipc_as(&module, other, register("s-loud", "claude")).await);
+        ipc(&module, audit("s-mine", 2)).await;
+        let rt = module.rt().unwrap();
+        let queued = async |id: &str| {
+            let (events, _) = rt.audit_queue.lock().await.peek_batch();
+            events.iter().filter(|e| e.sandbox_id == id).count()
+        };
+        // Over the socket.
+        ipc_as(&module, other, audit("s-loud", 30)).await;
+        assert_eq!(queued("s-mine").await, 2);
+        assert!(queued("s-loud").await <= 6);
+        // From the proxy.
+        let IpcRequest::RecordAudit { events } = audit("s-loud", 30) else {
+            unreachable!()
+        };
+        for event in events {
+            record_proxy_event(rt, event).await;
+        }
+        assert_eq!(queued("s-mine").await, 2);
+        assert!(queued("s-loud").await <= 6);
+    }
+
+    #[tokio::test]
+    async fn queued_events_keep_their_owner_across_a_restart() {
+        let dir = TempDir::new().unwrap();
+        let config = "audit_queue_capacity: 8\n";
+        let first = module_with(&dir, &Arc::default(), config).await;
+        proxy_of(ipc(&first, register("s-loud", "claude")).await);
+        ipc(&first, audit("s-loud", 6)).await;
+        drop(first);
+        let second = module_with(&dir, &Arc::default(), config).await;
+        ipc(&second, audit("s-loud", 2)).await;
+        let queued = second.rt().unwrap().audit_queue.lock().await.len();
+        assert!(queued <= 6, "{queued}");
     }
 
     #[tokio::test]

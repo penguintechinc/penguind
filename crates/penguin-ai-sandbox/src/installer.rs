@@ -10,8 +10,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -355,33 +357,76 @@ fn read_archive(path: &Path) -> Result<Vec<u8>, AiSandboxError> {
     Ok(bytes)
 }
 
+/// Sets its flag when dropped, so that work on a blocking thread learns that
+/// whoever waited for it has given up.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Runs `command` with `input` on its stdin until it ends. Once `cancelled` is
+/// set the child is killed, and the result is an error however it ended.
+fn run_cancellable(
+    mut command: Command,
+    input: &[u8],
+    cancelled: &AtomicBool,
+) -> std::io::Result<ExitStatus> {
+    use std::io::Write;
+    let mut child = command.stdin(Stdio::piped()).spawn()?;
+    let stdin = child.stdin.take();
+    std::thread::scope(|scope| {
+        let feeder = stdin.map(|mut pipe| scope.spawn(move || pipe.write_all(input)));
+        let status = loop {
+            if cancelled.load(Ordering::SeqCst) {
+                // Killing a child that has just ended is no error to report.
+                let _ = child.kill();
+                child.wait()?;
+                break Err(std::io::Error::other("cancelled"));
+            }
+            match child.try_wait()? {
+                Some(status) => break Ok(status),
+                None => std::thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        let fed = match feeder.map(|thread| thread.join()) {
+            Some(Ok(fed)) => fed,
+            _ => Err(std::io::Error::other("the child was not fed")),
+        };
+        let status = status?;
+        // A failed child says more than the broken pipe it left behind.
+        if status.success() {
+            fed?;
+        }
+        Ok(status)
+    })
+}
+
 /// Extracts `archive` into `dest` if it is the one `sha256` names. The bytes
 /// hashed are the bytes extracted, whatever happens to any file meanwhile.
-fn extract_pinned(archive: &[u8], sha256: &str, dest: &Path) -> Result<(), AiSandboxError> {
-    use std::io::Write;
+fn extract_pinned(
+    archive: &[u8],
+    sha256: &str,
+    dest: &Path,
+    cancelled: &AtomicBool,
+) -> Result<(), AiSandboxError> {
     let actual = hex(&Sha256::digest(archive));
     if !actual.eq_ignore_ascii_case(sha256) {
         return Err(mismatch(format!(
             "checksum mismatch for the gVisor archive: got {actual}, expected {sha256}"
         )));
     }
-    let mut tar = Command::new("tar")
-        .arg("-xjf")
-        .arg("-")
-        .arg("-C")
-        .arg(dest)
-        .stdin(Stdio::piped())
-        .spawn()
-        .map_err(|e| mismatch(format!("failed to invoke tar: {e}")))?;
-    // Reap tar before reporting a failed write.
-    let fed = tar.stdin.take().map(|mut input| input.write_all(archive));
-    let status = tar.wait()?;
+    let mut tar = Command::new("tar");
+    tar.arg("-xjf").arg("-").arg("-C").arg(dest);
+    let status = run_cancellable(tar, archive, cancelled)
+        .map_err(|e| mismatch(format!("failed to run tar: {e}")))?;
     if !status.success() {
         return Err(mismatch(format!(
             "tar extraction failed with status {status}"
         )));
     }
-    fed.unwrap_or_else(|| Err(std::io::Error::other("tar has no input")))?;
     Ok(())
 }
 
@@ -411,12 +456,13 @@ fn pinned_hashes(archive: &[u8], sha256: &str) -> Result<FileHashes, AiSandboxEr
         rand::rng().next_u64()
     ));
     create_private_dir(&scratch)?;
-    let hashes = extract_pinned(archive, sha256, &scratch).and_then(|()| {
-        extracted_files(&scratch)?
-            .into_iter()
-            .map(|(name, path)| Ok((name, file_sha256(&path)?)))
-            .collect()
-    });
+    let hashes =
+        extract_pinned(archive, sha256, &scratch, &AtomicBool::new(false)).and_then(|()| {
+            extracted_files(&scratch)?
+                .into_iter()
+                .map(|(name, path)| Ok((name, file_sha256(&path)?)))
+                .collect()
+        });
     let removed = fs::remove_dir_all(&scratch);
     if let Err(err) = removed {
         tracing::warn!(error = %err, path = %scratch.display(), "failed to remove scratch files");
@@ -664,12 +710,15 @@ async fn install_linux(
 
     let expected_sha = sha256.to_string();
     let bin_dir_owned = bin_dir.to_path_buf();
+    // Dropping this future, as `stop` does, ends the extraction too.
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _on_drop = CancelOnDrop(Arc::clone(&cancelled));
     tokio::task::spawn_blocking(move || -> Result<(), AiSandboxError> {
         let stage = work.dir.as_path();
         let archive = read_archive(&archive_path)?;
         let extract_dir = stage.join("extract");
         create_private_dir(&extract_dir)?;
-        extract_pinned(&archive, &expected_sha, &extract_dir)?;
+        extract_pinned(&archive, &expected_sha, &extract_dir, &cancelled)?;
         let files = extracted_files(&extract_dir)?;
 
         let helpers = stage.join(HELPER_DIR);
@@ -1062,6 +1111,25 @@ pub(crate) mod test_runtime {
 mod tests {
     #[cfg(unix)]
     use std::sync::Arc;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_whose_waiter_gave_up_is_killed() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let waiter = CancelOnDrop(Arc::clone(&cancelled));
+        let gave_up = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(waiter);
+        });
+        let mut sleep = Command::new("sleep");
+        sleep.arg("30");
+        let started = std::time::Instant::now();
+        assert!(run_cancellable(sleep, b"", &cancelled).is_err());
+        assert!(started.elapsed() < Duration::from_secs(10));
+        gave_up.join().unwrap();
+        // Even one that had already ended does not count.
+        assert!(run_cancellable(Command::new("true"), b"", &cancelled).is_err());
+    }
 
     use super::*;
     use tempfile::TempDir;

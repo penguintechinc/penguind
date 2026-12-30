@@ -37,6 +37,7 @@ mod broker;
 mod error;
 mod handshake;
 mod hostservices;
+mod log_bridge;
 mod mtls;
 mod serve;
 mod services;

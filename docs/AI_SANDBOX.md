@@ -129,6 +129,10 @@ not own the sandbox, when one is too large for the queue, or when its write
 fails. The reply is an error only when nothing was stored. One event with an
 invalid field refuses the whole batch, so nothing from it is stored.
 
+One UID's events, from the socket or from its proxies, take at most three
+quarters of the queue (by count and by bytes); past that its own oldest events
+are dropped and counted.
+
 ## The gVisor runtime
 
 ### Install

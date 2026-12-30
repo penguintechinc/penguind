@@ -54,6 +54,7 @@ use crate::plugin::broker::{self, BrokerService, BrokerState, HOST_SERVICE_BROKE
 use crate::plugin::error::PluginError;
 use crate::plugin::handshake;
 use crate::plugin::hostservices::RemoteHostServices;
+use crate::plugin::log_bridge;
 use crate::plugin::mtls::{self, PluginIdentity};
 use crate::plugin::services::{ControllerImpl, ModuleServiceImpl, StdioImpl};
 use crate::plugin::tls_incoming::TlsIncoming;
@@ -170,6 +171,22 @@ async fn serve_async(module: Arc<dyn Module>) {
     let _ = server_handle.await;
 }
 
+/// Calls [`Module::init`]. A module whose init fails is still served, so it can
+/// report its state, and `start` fails with the cause.
+async fn init_module(
+    module: &dyn Module,
+    host: Arc<dyn HostServices>,
+    host_error: &OnceLock<String>,
+) {
+    // First, so that what `init` itself reports reaches the host.
+    log_bridge::install(host.logger());
+    if let Err(e) = module.init(host).await {
+        tracing::error!(error = %e, "Module::init failed");
+        // The only writer, so the cell cannot already be set.
+        let _ = host_error.set(format!("module init failed: {e}"));
+    }
+}
+
 /// Dials the host's `HostService`, calls [`Module::init`], and opens the
 /// readiness gate every `ModuleServiceImpl` handler but
 /// `info`/`commands`/`config_schema` is waiting on. When the host cannot be
@@ -186,13 +203,7 @@ async fn run_init_sequence(
     let flags = module.feature_flags();
     match build_host_services(broker_state, &identity, host_cert, flags).await {
         Ok(host_services) => {
-            if let Err(e) = module.init(host_services).await {
-                // A module whose init fails must still become "usable" — it is
-                // responsible for reporting its own broken state through
-                // `status()`/`health()`; the alternative (never opening the
-                // readiness gate) would hang every RPC forever instead.
-                tracing::warn!(error = %e, "Module::init returned an error; module will still be served");
-            }
+            init_module(module.as_ref(), host_services, &host_error).await;
         }
         Err(e) => {
             tracing::error!(error = %e, "module not initialised");
@@ -344,6 +355,45 @@ fn set_private_permissions(dir: &std::path::Path) -> Result<(), PluginError> {
 mod tests {
     use super::*;
 
+    /// A module whose `init` fails; nothing else of it is used.
+    struct Broken;
+
+    #[async_trait::async_trait]
+    impl Module for Broken {
+        fn info(&self) -> crate::ModuleInfo {
+            unimplemented!("not used")
+        }
+        async fn init(&self, _: Arc<dyn HostServices>) -> Result<(), crate::ModuleError> {
+            Err(crate::ModuleError::new("the policy file is missing"))
+        }
+        async fn start(&self) -> Result<(), crate::ModuleError> {
+            unimplemented!("not used")
+        }
+        async fn stop(&self) -> Result<(), crate::ModuleError> {
+            unimplemented!("not used")
+        }
+        async fn status(&self) -> Result<crate::Status, crate::ModuleError> {
+            unimplemented!("not used")
+        }
+        async fn health(&self) -> crate::HealthReport {
+            unimplemented!("not used")
+        }
+        fn commands(&self) -> Vec<crate::CommandSpec> {
+            unimplemented!("not used")
+        }
+        async fn dispatch(
+            &self,
+            _: &[String],
+            _: &std::collections::HashMap<String, String>,
+            _: &[String],
+        ) -> Result<crate::CommandResult, crate::ModuleError> {
+            unimplemented!("not used")
+        }
+        fn config_schema(&self) -> Option<Vec<u8>> {
+            unimplemented!("not used")
+        }
+    }
+
     #[tokio::test]
     async fn an_unreachable_host_service_is_an_error_not_a_no_op_host() {
         let refused = async { Err(PluginError::HostConnect("refused".to_string())) };
@@ -375,6 +425,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(host.license().cached_feature("x.disable-a"), Some(true));
+    }
+
+    #[tokio::test]
+    async fn a_failed_init_keeps_its_cause_for_start() {
+        use crate::plugin::hostservices::fake_host::{Flags, serve};
+        let fake = Flags::default();
+        let channel = serve(fake.clone()).await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let host = remote_host_services(channel, deadline, &[]).await.unwrap();
+        let cause = OnceLock::new();
+        init_module(&Broken, host, &cause).await;
+        let said = cause.get().expect("no cause recorded");
+        assert!(said.contains("the policy file is missing"), "{said}");
+        // And the event reaches the host's log, which is sent in the background.
+        let logged = || fake.logged.lock().unwrap().clone();
+        for _ in 0..200 {
+            if logged().iter().any(|line| line == "Module::init failed") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the host logged {:?}", logged());
     }
 
     #[tokio::test]
