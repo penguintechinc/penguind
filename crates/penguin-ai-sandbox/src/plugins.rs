@@ -53,7 +53,8 @@ const SYSTEM_RO_DIRS: &[&str] = &[
 ];
 
 /// Device nodes of the baseline. Writable on an unmanaged machine; on a
-/// managed one only where the policy grants `read_write`.
+/// managed one only [`SINK_DEVICES`] and those the policy grants
+/// `read_write`.
 const DEVICE_PATHS: &[&str] = &[
     "/dev/null",
     "/dev/zero",
@@ -61,6 +62,10 @@ const DEVICE_PATHS: &[&str] = &[
     "/dev/urandom",
     "/dev/tty",
 ];
+
+/// Devices that keep nothing written to them, and that ordinary programs open
+/// for writing (`2>/dev/null`). Writable wherever no `deny` touches them.
+const SINK_DEVICES: &[&str] = &["/dev/null", "/dev/zero"];
 
 /// Scratch directory: the host's on an unmanaged machine, a private one on a
 /// managed machine.
@@ -278,8 +283,9 @@ impl ManagedMcp<'_> {
         let mut rules: BTreeMap<PathBuf, bool> =
             system.map(|dir| (PathBuf::from(dir), true)).collect();
         for device in DEVICE_PATHS.iter().filter(|dir| !denied(dir)) {
-            let access = resolve_fs_access(self.policy, device, home);
-            rules.insert(PathBuf::from(device), access != FsAccess::ReadWrite);
+            let writable = SINK_DEVICES.contains(device)
+                || resolve_fs_access(self.policy, device, home) == FsAccess::ReadWrite;
+            rules.insert(PathBuf::from(device), !writable);
         }
         let private_tmp = !touches_rule(self.policy, TMP_DIR, true, home);
         (rules, private_tmp)
@@ -1228,17 +1234,22 @@ mod tests {
             ..Default::default()
         };
         let plan = baseline_plan(&policy, &[]);
-        assert!(plan.path_rules.iter().all(|r| r.read_only), "{plan:?}");
-        assert!(grants(&plan, "/usr") && grants(&plan, "/dev/null"));
+        // Only the devices that keep nothing are writable.
+        let writable = |plan: &McpOsIsolationPlan| -> Vec<PathBuf> {
+            let rules = plan.path_rules.iter().filter(|r| !r.read_only);
+            rules.map(|r| r.path.clone()).collect()
+        };
+        let sinks = [Path::new("/dev/null"), Path::new("/dev/zero")];
+        assert_eq!(writable(&plan), sinks, "{plan:?}");
+        assert!(grants(&plan, "/usr") && grants(&plan, "/dev/urandom"));
         assert!(!grants(&plan, "/tmp"));
         assert!(plan.private_tmp);
 
-        // A device is writable only when the policy says so.
-        policy.filesystem.read_write = vec!["/dev/null".to_string()];
+        // Any other device is writable only when the policy says so.
+        policy.filesystem.read_write = vec!["/dev/tty".to_string()];
         let plan = baseline_plan(&policy, &[]);
-        let writable: Vec<_> = plan.path_rules.iter().filter(|r| !r.read_only).collect();
-        assert_eq!(writable.len(), 1, "{writable:?}");
-        assert_eq!(writable[0].path, Path::new("/dev/null"));
+        let tty = [sinks[0], Path::new("/dev/tty"), sinks[1]];
+        assert_eq!(writable(&plan), tty, "{plan:?}");
 
         // A policy keeping `/tmp` read-only gets no writable tmp at all.
         for entry in ["/tmp", "/"] {
@@ -1263,6 +1274,7 @@ mod tests {
             ("/usr", "/usr"),
             ("/dev", "/dev"),
             ("/dev/null", "/dev/null"),
+            ("/dev/zero", "/dev/zero"),
             ("/etc/shadow", "/etc"),
             ("/tmp", "/tmp"),
         ] {

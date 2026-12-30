@@ -239,8 +239,8 @@ managed machine:
 
 - an entry is left out when a `deny` lies above, at or beneath it, also through
   a link (`deny: [/usr]` removes `/bin` where it links into `/usr`);
-- a device is writable only where the policy grants it `read_write`, so a
-  server that writes to `/dev/null` needs that grant;
+- `/dev/null` and `/dev/zero` are writable, so that `2>/dev/null` works. Any
+  other device is writable only where the policy grants it `read_write`;
 - the host's `/tmp` is not granted. `private_tmp` asks the launcher to give the
   server its own empty `/tmp`, and is off when a `deny` or `read_only` entry
   touches `/tmp`;
