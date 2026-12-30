@@ -6,7 +6,11 @@
 //! peer whose UID cannot be read, or is not in the allowlist, is refused on
 //! every OS. Zero `unsafe` code.
 
+#[cfg(unix)]
+use nix::fcntl::{Flock, FlockArg};
 use std::collections::{BTreeSet, HashMap};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -321,6 +325,58 @@ pub(crate) struct IpcServer {
     path: PathBuf,
     allowed_uids: BTreeSet<u32>,
     limits: IpcLimits,
+    /// Device and inode of the socket this server created.
+    identity: (u64, u64),
+    /// Held while serving, so that no other instance takes the path.
+    _lock: Flock<std::fs::File>,
+}
+
+/// Device and inode of the file at `path` itself.
+#[cfg(unix)]
+fn identity(path: &Path) -> std::io::Result<(u64, u64)> {
+    let meta = std::fs::symlink_metadata(path)?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+/// Takes `<socket>.lock`, which stays on disk: removing it would let two
+/// instances each lock a different file.
+#[cfg(unix)]
+fn lock_socket(socket_path: &Path) -> Result<Flock<std::fs::File>, AiSandboxError> {
+    let mut name = socket_path.as_os_str().to_os_string();
+    name.push(".lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+        .open(PathBuf::from(name))?;
+    Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|(_, err)| {
+        AiSandboxError::Ipc(format!(
+            "another instance holds {}: {err}",
+            socket_path.display()
+        ))
+    })
+}
+
+/// Removes a socket nothing listens on. Anything that may still be in use is
+/// left and reported.
+#[cfg(unix)]
+fn remove_stale_socket(socket_path: &Path) -> Result<(), AiSandboxError> {
+    match std::os::unix::net::UnixStream::connect(socket_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
+            Ok(std::fs::remove_file(socket_path)?)
+        }
+        Ok(_) => Err(AiSandboxError::Ipc(format!(
+            "{} is in use by another process",
+            socket_path.display()
+        ))),
+        Err(err) => Err(AiSandboxError::Ipc(format!(
+            "cannot tell whether {} is in use: {err}",
+            socket_path.display()
+        ))),
+    }
 }
 
 /// Binds `socket_path` for the peers in `allowed_uids`.
@@ -338,9 +394,8 @@ pub(crate) fn bind_ipc(
     if let Some(parent) = socket_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    if socket_path.exists() {
-        let _ = std::fs::remove_file(socket_path);
-    }
+    let lock = lock_socket(socket_path)?;
+    remove_stale_socket(socket_path)?;
 
     let listener = UnixListener::bind(socket_path)?;
     if let Err(err) = secure_socket(socket_path, socket_gid) {
@@ -348,6 +403,8 @@ pub(crate) fn bind_ipc(
         return Err(err);
     }
     Ok(IpcServer {
+        identity: identity(socket_path)?,
+        _lock: lock,
         listener,
         path: socket_path.to_path_buf(),
         allowed_uids,
@@ -372,7 +429,9 @@ impl IpcServer {
             cancel,
         )
         .await;
-        let _ = std::fs::remove_file(&self.path);
+        if identity(&self.path).is_ok_and(|now| now == self.identity) {
+            std::fs::remove_file(&self.path)?;
+        }
         Ok(())
     }
 }
@@ -959,6 +1018,55 @@ mod tests {
             // Only the test and the handler hold it: the request is gone.
             assert!(Arc::strong_count(&running) <= 2, "{delay:?}");
         }
+    }
+
+    fn me() -> BTreeSet<u32> {
+        BTreeSet::from([nix::unistd::geteuid().as_raw()])
+    }
+
+    #[tokio::test]
+    async fn a_second_instance_does_not_take_a_live_socket() {
+        let dir = TempDir::new().unwrap();
+        let sock = dir.path().join("s");
+        let first = bind_ipc(&sock, me(), None).unwrap();
+        let cancel = CancellationToken::new();
+        let serving = tokio::spawn(first.serve(Arc::new(DummyHandler), cancel.clone()));
+
+        assert!(
+            bind_ipc(&sock, me(), None).is_err(),
+            "second instance bound"
+        );
+        let mut client = UnixStream::connect(&sock).await.unwrap();
+        assert!(answered(&mut client).await);
+        cancel.cancel();
+        serving.await.unwrap().unwrap();
+        assert!(!sock.exists());
+        bind_ipc(&sock, me(), None).expect("free once the first has gone");
+    }
+
+    #[tokio::test]
+    async fn a_live_socket_held_without_the_lock_is_left_alone() {
+        let dir = TempDir::new().unwrap();
+        let sock = dir.path().join("s");
+        let other = UnixListener::bind(&sock).unwrap();
+        assert!(bind_ipc(&sock, me(), None).is_err());
+        assert!(UnixStream::connect(&sock).await.is_ok());
+        // Once nobody listens, what is left is stale and replaced.
+        drop(other);
+        bind_ipc(&sock, me(), None).expect("stale socket");
+    }
+
+    #[tokio::test]
+    async fn an_exiting_server_leaves_a_socket_that_is_not_its_own() {
+        let dir = TempDir::new().unwrap();
+        let sock = dir.path().join("s");
+        let server = bind_ipc(&sock, me(), None).unwrap();
+        std::fs::remove_file(&sock).unwrap();
+        let _other = UnixListener::bind(&sock).unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        server.serve(Arc::new(DummyHandler), cancel).await.unwrap();
+        assert!(sock.exists(), "another server's socket was deleted");
     }
 
     struct Shared(Arc<UnixListener>);
