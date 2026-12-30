@@ -105,6 +105,12 @@ fn file_id(path: &Path) -> FileId {
 fn identity(bin_dir: &Path) -> Vec<FileId> {
     let mut ids = vec![
         file_id(bin_dir),
+        // The check judges the directory a link leads to, so its mode and
+        // owner count too.
+        FileId {
+            path: bin_dir.to_path_buf(),
+            stat: std::fs::metadata(bin_dir).ok().map(|m| stat(&m)),
+        },
         file_id(&bin_dir.join(RELEASES_DIR)),
         file_id(&bin_dir.join(CURRENT_LINK)),
     ];
@@ -351,6 +357,19 @@ mod tests {
         assert_eq!(checks(), 1);
         assert!(!check.refresh().await.installed);
         assert_eq!(checks(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_change_to_the_directory_behind_a_link_is_noticed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (real, link) = (dir.path().join("real"), dir.path().join("link"));
+        let pin = seed(&real);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let check = RuntimeCheck::new(link, Some(pin));
+        tokio::time::sleep(UNSETTLED + Duration::from_millis(100)).await;
+        assert!(check.check().await.installed);
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(!check.check().await.installed);
     }
 
     /// Being unable to look at a file says nothing about it.
