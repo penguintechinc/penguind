@@ -21,7 +21,7 @@ use crate::config::{CONFIG_SCHEMA, ModuleConfig, SandboxMode};
 use crate::error::AiSandboxError;
 #[cfg(any(unix, test))]
 use crate::fd_budget::FdBudget;
-use crate::flags::ResolvedFlags;
+use crate::flags::{FLAG_DISABLE_AUTO_INSTALL, ResolvedFlags};
 use crate::fs_pool::FsPool;
 use crate::installer::{
     RuntimeInstallStatus, RuntimeTarget, file_sha256, install_agent_wrappers, repair_bin_dir,
@@ -144,12 +144,34 @@ fn next_retry(wait: Duration) -> Duration {
     wait.saturating_mul(2).min(INSTALL_RETRY_MAX)
 }
 
+/// What to log when the auto-install kill switch is read as `switch`, after
+/// `last` time. Only a change is worth a line.
+fn switch_change(last: &mut Option<bool>, switch: Option<bool>) -> Option<&'static str> {
+    if std::mem::replace(last, switch) == switch {
+        return None;
+    }
+    Some(match switch {
+        Some(false) => "auto-install of the gVisor runtime is on again",
+        Some(true) => "auto-install of the gVisor runtime is off: the kill switch is set",
+        None => "auto-install of the gVisor runtime waits: the kill switch is not known yet",
+    })
+}
+
 /// Installs the runtime, trying again until it is there. The caller ends it
 /// when the module stops.
 async fn auto_install(rt: &ModuleRuntime) {
     let mut wait = rt.install_retry;
-    // Read each time: the kill switch may be set between attempts.
-    while current_flags(rt).auto_install {
+    let mut last = Some(false);
+    loop {
+        // Read each time: the switch may change, or arrive late.
+        let switch = rt.host.license().cached_feature(FLAG_DISABLE_AUTO_INSTALL);
+        if let Some(line) = switch_change(&mut last, switch) {
+            tracing::info!("{line}");
+        }
+        if switch != Some(false) {
+            tokio::time::sleep(rt.install_retry).await;
+            continue;
+        }
         let Err(err) = install_runtime(rt, false).await else {
             return;
         };
@@ -4419,6 +4441,10 @@ policy:
     #[cfg(target_os = "linux")]
     struct SwitchedLicense(Arc<AtomicBool>);
 
+    /// The switch as a license that has not answered for it yet.
+    #[cfg(target_os = "linux")]
+    struct UnfetchedHost(Arc<TestHost>, Arc<AtomicBool>);
+
     #[cfg(target_os = "linux")]
     impl penguin_sdk::LicenseChecker for SwitchedLicense {
         fn feature_enabled(&self, key: &str) -> bool {
@@ -4454,11 +4480,55 @@ policy:
         }
     }
 
+    #[cfg(target_os = "linux")]
+    struct UnfetchedLicense(Arc<AtomicBool>);
+
+    #[cfg(target_os = "linux")]
+    impl penguin_sdk::LicenseChecker for UnfetchedLicense {
+        fn feature_enabled(&self, _key: &str) -> bool {
+            false
+        }
+        fn cached_feature(&self, key: &str) -> Option<bool> {
+            let waiting = key == FLAG_DISABLE_AUTO_INSTALL && self.0.load(Ordering::SeqCst);
+            (!waiting).then_some(false)
+        }
+        fn tier(&self) -> String {
+            String::new()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl HostServices for UnfetchedHost {
+        fn logger(&self) -> Arc<dyn Logger> {
+            self.0.logger()
+        }
+        fn data_dir(&self) -> PathBuf {
+            self.0.data_dir()
+        }
+        fn secrets(&self) -> Arc<dyn SecretStore> {
+            self.0.secrets()
+        }
+        fn license(&self) -> Arc<dyn penguin_sdk::LicenseChecker> {
+            Arc::new(UnfetchedLicense(Arc::clone(&self.1)))
+        }
+        fn metrics(&self) -> Arc<dyn Metrics> {
+            self.0.metrics()
+        }
+        fn config(&self) -> Vec<u8> {
+            self.0.config()
+        }
+        fn events(&self) -> Arc<dyn EventSink> {
+            self.0.events()
+        }
+    }
+
     /// A started module whose assets are not there yet, so that the automatic
     /// install fails, with its kill switch and where the archive belongs.
     #[cfg(target_os = "linux")]
-    async fn failing_auto_install(
+    async fn failing_auto_install<H: HostServices + 'static>(
         dir: &TempDir,
+        off_at_start: bool,
+        wrap: fn(Arc<TestHost>, Arc<AtomicBool>) -> H,
     ) -> (AiSandboxModule, Arc<AtomicBool>, PathBuf, Vec<u8>) {
         use crate::installer::test_runtime::{RUNSC, pack};
         let assets = dir.path().join("assets");
@@ -4478,9 +4548,9 @@ policy:
             assets.display(),
             dir.path().join("s.sock").display()
         );
-        let off = Arc::new(AtomicBool::new(false));
+        let off = Arc::new(AtomicBool::new(off_at_start));
         let inner = host_with(dir, &Arc::default(), &config);
-        let host = Arc::new(SwitchedHost(inner, Arc::clone(&off)));
+        let host = Arc::new(wrap(inner, Arc::clone(&off)));
         module.init(host).await.unwrap();
         module.start().await.unwrap();
         // Long enough for the first attempts to fail.
@@ -4503,7 +4573,7 @@ policy:
     #[tokio::test]
     async fn auto_install_tries_again_while_the_module_runs() {
         let dir = TempDir::new().unwrap();
-        let (module, _off, at, archive) = failing_auto_install(&dir).await;
+        let (module, _off, at, archive) = failing_auto_install(&dir, false, SwitchedHost).await;
         std::fs::write(&at, archive).unwrap();
         // Past the floor under repeated runtime checks.
         assert!(installed_within(&module, Duration::from_secs(30)).await);
@@ -4514,12 +4584,49 @@ policy:
     #[tokio::test]
     async fn the_kill_switch_ends_the_auto_install_retries() {
         let dir = TempDir::new().unwrap();
-        let (module, off, at, archive) = failing_auto_install(&dir).await;
+        let (module, off, at, archive) = failing_auto_install(&dir, false, SwitchedHost).await;
         off.store(true, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_secs(1)).await;
         std::fs::write(&at, archive).unwrap();
         assert!(!installed_within(&module, Duration::from_secs(8)).await);
         module.stop().await.unwrap();
+    }
+
+    /// A switch that is set, or not known, when the module starts.
+    #[cfg(target_os = "linux")]
+    async fn installs_once_the_switch_allows<H: HostServices + 'static>(
+        wrap: fn(Arc<TestHost>, Arc<AtomicBool>) -> H,
+    ) {
+        let dir = TempDir::new().unwrap();
+        let (module, off, at, archive) = failing_auto_install(&dir, true, wrap).await;
+        std::fs::write(&at, archive).unwrap();
+        assert!(!installed_within(&module, Duration::from_secs(1)).await);
+        off.store(false, Ordering::SeqCst);
+        assert!(installed_within(&module, Duration::from_secs(30)).await);
+        module.stop().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn auto_install_starts_once_a_set_switch_is_cleared() {
+        installs_once_the_switch_allows(SwitchedHost).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn auto_install_starts_once_a_late_switch_arrives() {
+        installs_once_the_switch_allows(UnfetchedHost).await;
+    }
+
+    #[test]
+    fn the_switch_state_is_logged_once_per_change() {
+        let mut last = Some(false);
+        let seen = [Some(false), None, None, Some(true), Some(true), Some(false)];
+        let lines: Vec<_> = seen
+            .into_iter()
+            .map(|switch| switch_change(&mut last, switch).is_some())
+            .collect();
+        assert_eq!(lines, [false, true, false, true, false, true]);
     }
 
     #[test]
