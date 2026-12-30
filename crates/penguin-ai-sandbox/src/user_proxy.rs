@@ -9,10 +9,14 @@ use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use rand::RngCore;
+use subtle::ConstantTimeEq;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::{RwLock, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::AiSandboxError;
@@ -20,55 +24,105 @@ use crate::policy::{EffectivePolicy, check_egress, host_matches, new_uuid_v4, no
 use crate::store::AuditEvent;
 
 const CONNECT_HEADER_MAX_BYTES: usize = 8192;
-const TLS_PEEK_MAX_BYTES: usize = 4096;
+/// Maximum bytes buffered while reassembling a TLS ClientHello.
+const CLIENT_HELLO_MAX_BYTES: usize = 64 * 1024;
+const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const CLIENT_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Concurrent CONNECT tunnels allowed per sandbox proxy.
+const MAX_CONCURRENT_TUNNELS: usize = 64;
+/// Resolved addresses tried (each one checked against policy) per CONNECT.
+const MAX_CONNECT_ATTEMPTS: usize = 6;
+/// Bounded audit queue between tunnels and the audit sink.
+pub const AUDIT_CHANNEL_CAPACITY: usize = 1024;
+const PROXY_TOKEN_BYTES: usize = 32;
 
 /// Running per-sandbox egress proxy handle.
 pub struct SandboxEgressProxy {
     /// Loopback address (`127.0.0.1:<port>`) the sandbox connects to.
     pub listen_addr: SocketAddr,
+    /// Per-sandbox secret (256-bit, hex). Required as
+    /// `Proxy-Authorization: Bearer <token>` on every CONNECT. Never logged.
+    pub auth_token: String,
+    audit_dropped: Arc<AtomicU64>,
     cancel: CancellationToken,
 }
 
 impl SandboxEgressProxy {
-    /// Stops the proxy listener and active tunnels for this sandbox.
+    /// Stops the accept loop and closes every active tunnel for this sandbox.
     pub fn stop(&self) {
         self.cancel.cancel();
     }
+
+    /// Number of audit events dropped because the bounded audit queue was full.
+    pub fn audit_dropped(&self) -> u64 {
+        self.audit_dropped.load(Ordering::Relaxed)
+    }
+}
+
+/// Per-sandbox state shared by every tunnel task of one proxy.
+struct TunnelContext {
+    sandbox_id: String,
+    policy: Arc<RwLock<EffectivePolicy>>,
+    audit_tx: mpsc::Sender<AuditEvent>,
+    audit_dropped: Arc<AtomicU64>,
+    expected_token: Arc<str>,
 }
 
 /// Starts a loopback HTTP `CONNECT` egress proxy for `sandbox_id`.
 ///
 /// Every outbound connection is:
-/// 1. Resolved once via DNS (`tokio::net::lookup_host`).
-/// 2. Checked against `policy` using the **exact resolved IP** (`check_egress`),
-///    preventing DNS rebinding and private/metadata SSRF.
-/// 3. Connected directly to that checked `SocketAddr`.
-/// 4. On port 443 (when `policy.gvisor.enforce_tls_sni` is true), inspected for
+/// 1. Authenticated with the per-sandbox bearer token (`407` otherwise).
+/// 2. Resolved once via DNS (`tokio::net::lookup_host`), up to six addresses.
+/// 3. Each address is checked against `policy` using the **exact resolved IP**
+///    (`check_egress`), preventing DNS rebinding and private/metadata SSRF.
+/// 4. Connected directly to the first checked address that accepts.
+/// 5. On port 443 (when `policy.gvisor.enforce_tls_sni` is true), inspected for
 ///    a TLS ClientHello whose SNI matches the `CONNECT` hostname.
-/// 5. Recorded as an [`AuditEvent`] sent to `audit_tx`.
+/// 6. Recorded as an [`AuditEvent`] sent to `audit_tx` (bounded; drops counted).
+///
+/// `stop()` cancels the accept loop and every tunnel task.
 pub async fn start_egress_proxy(
     sandbox_id: String,
     policy: Arc<RwLock<EffectivePolicy>>,
-    audit_tx: mpsc::UnboundedSender<AuditEvent>,
+    audit_tx: mpsc::Sender<AuditEvent>,
 ) -> Result<SandboxEgressProxy, AiSandboxError> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let listen_addr = listener.local_addr()?;
     let cancel = CancellationToken::new();
     let loop_cancel = cancel.clone();
+    let auth_token = generate_proxy_token();
+    let audit_dropped = Arc::new(AtomicU64::new(0));
+    let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_TUNNELS));
+    let shared = Arc::new(TunnelContext {
+        sandbox_id,
+        policy,
+        audit_tx,
+        audit_dropped: Arc::clone(&audit_dropped),
+        expected_token: Arc::from(auth_token.as_str()),
+    });
 
     tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = loop_cancel.cancelled() => break,
-                res = listener.accept() => {
-                    if let Ok((stream, _peer)) = res {
-                        let sbx = sandbox_id.clone();
-                        let pol = Arc::clone(&policy);
-                        let tx = audit_tx.clone();
+                res = listener.accept() => match res {
+                    Ok((stream, _peer)) => {
+                        let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+                            tokio::spawn(refuse_busy(stream));
+                            continue;
+                        };
+                        let ctx = Arc::clone(&shared);
+                        let conn_cancel = loop_cancel.child_token();
                         tokio::spawn(async move {
-                            let _ = handle_connect_client(stream, &sbx, pol, tx).await;
+                            let _permit = permit;
+                            tokio::select! {
+                                _ = conn_cancel.cancelled() => {}
+                                _ = handle_connect_client(stream, &ctx) => {}
+                            }
                         });
                     }
+                    Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
                 }
             }
         }
@@ -76,44 +130,115 @@ pub async fn start_egress_proxy(
 
     Ok(SandboxEgressProxy {
         listen_addr,
+        auth_token,
+        audit_dropped,
         cancel,
     })
 }
 
-async fn handle_connect_client(
-    mut client: TcpStream,
-    sandbox_id: &str,
-    policy_lock: Arc<RwLock<EffectivePolicy>>,
-    audit_tx: mpsc::UnboundedSender<AuditEvent>,
-) -> Result<(), AiSandboxError> {
-    let mut buf = vec![0u8; CONNECT_HEADER_MAX_BYTES];
+/// Returns a fresh 256-bit random token, hex-encoded, from the thread CSPRNG.
+fn generate_proxy_token() -> String {
+    let mut bytes = [0u8; PROXY_TOKEN_BYTES];
+    rand::rng().fill_bytes(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+async fn refuse_busy(mut stream: TcpStream) {
+    let _ = tokio::time::timeout(
+        HEADER_TIMEOUT,
+        write_http_error(&mut stream, 503, "proxy_busy", None),
+    )
+    .await;
+}
+
+/// Returns `true` only when the header carries `Proxy-Authorization: Bearer <expected>`.
+fn proxy_authorized(header: &[u8], expected: &str) -> bool {
+    let Ok(text) = std::str::from_utf8(header) else {
+        return false;
+    };
+    let presented = text.lines().skip(1).find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        if !name.trim().eq_ignore_ascii_case("proxy-authorization") {
+            return None;
+        }
+        value.trim().strip_prefix("Bearer ").map(str::trim)
+    });
+    presented.is_some_and(|tok| bool::from(tok.as_bytes().ct_eq(expected.as_bytes())))
+}
+
+enum HeaderRead {
+    Complete { header_end: usize, total: usize },
+    TooLarge,
+    Closed,
+}
+
+async fn read_connect_header(
+    client: &mut TcpStream,
+    buf: &mut [u8],
+) -> std::io::Result<HeaderRead> {
     let mut total = 0usize;
-    let header_end;
     loop {
         if total >= buf.len() {
-            let _ = write_http_error(&mut client, 400, "header_too_large").await;
-            return Ok(());
+            return Ok(HeaderRead::TooLarge);
         }
         let n = client.read(&mut buf[total..]).await?;
         if n == 0 {
-            return Ok(());
+            return Ok(HeaderRead::Closed);
         }
         total += n;
-        if let Some(pos) = find_header_end(&buf[..total]) {
-            header_end = pos;
-            break;
+        if let Some(header_end) = find_header_end(&buf[..total]) {
+            return Ok(HeaderRead::Complete { header_end, total });
         }
+    }
+}
+
+/// Orders resolved addresses IPv4 first (matching gshell) and caps the list.
+fn order_candidates(mut addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    addrs.sort_by_key(|a| !a.is_ipv4());
+    addrs.truncate(MAX_CONNECT_ATTEMPTS);
+    addrs
+}
+
+async fn handle_connect_client(
+    mut client: TcpStream,
+    ctx: &TunnelContext,
+) -> Result<(), AiSandboxError> {
+    let mut buf = vec![0u8; CONNECT_HEADER_MAX_BYTES];
+    let (header_end, total) = match tokio::time::timeout(
+        HEADER_TIMEOUT,
+        read_connect_header(&mut client, &mut buf),
+    )
+    .await
+    {
+        Ok(Ok(HeaderRead::Complete { header_end, total })) => (header_end, total),
+        Ok(Ok(HeaderRead::TooLarge)) => {
+            let _ = write_http_error(&mut client, 400, "header_too_large", None).await;
+            return Ok(());
+        }
+        Ok(Ok(HeaderRead::Closed)) | Ok(Err(_)) | Err(_) => return Ok(()),
+    };
+
+    if !proxy_authorized(&buf[..header_end], &ctx.expected_token) {
+        emit_audit(ctx, None, 0, false, Some("proxy_auth_required"), None);
+        let _ = write_http_error(
+            &mut client,
+            407,
+            "proxy_auth_required",
+            Some("Proxy-Authenticate: Bearer"),
+        )
+        .await;
+        return Ok(());
     }
 
     let (host, port) = match parse_http_connect(&buf[..header_end]) {
         Some(parsed) => parsed,
         None => {
-            let _ = write_http_error(&mut client, 400, "invalid_connect_request").await;
+            let _ = write_http_error(&mut client, 400, "invalid_connect_request", None).await;
             return Ok(());
         }
     };
 
-    let policy = policy_lock.read().await.clone();
+    let policy = ctx.policy.read().await.clone();
     let has_matching_rule = policy
         .network
         .endpoints
@@ -121,158 +246,248 @@ async fn handle_connect_client(
         .any(|r| r.port == port && host_matches(&r.host, &host));
     if !has_matching_rule {
         emit_audit(
-            &audit_tx,
-            sandbox_id,
+            ctx,
             Some(&host),
             port,
             false,
             Some("no_matching_endpoint_rule"),
             None,
         );
-        let _ = write_http_error(&mut client, 403, "no_matching_endpoint_rule").await;
+        let _ = write_http_error(&mut client, 403, "no_matching_endpoint_rule", None).await;
         return Ok(());
     }
 
-    let mut addrs: Vec<SocketAddr> = match tokio::net::lookup_host((host.as_str(), port)).await {
-        Ok(iter) => iter.collect(),
-        Err(_) => {
+    let resolved = match tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        tokio::net::lookup_host((host.as_str(), port)),
+    )
+    .await
+    {
+        Ok(Ok(iter)) => iter.collect::<Vec<_>>(),
+        _ => {
             emit_audit(
-                &audit_tx,
-                sandbox_id,
+                ctx,
                 Some(&host),
                 port,
                 false,
                 Some("dns_resolution_failed"),
                 None,
             );
-            let _ = write_http_error(&mut client, 502, "dns_resolution_failed").await;
+            let _ = write_http_error(&mut client, 502, "dns_resolution_failed", None).await;
             return Ok(());
         }
     };
-    // Prefer IPv4 first, matching gshell's multi-IP connect order.
-    addrs.sort_by_key(|a| !a.is_ipv4());
-
-    let Some(chosen) = addrs.first().copied() else {
+    let candidates = order_candidates(resolved);
+    if candidates.is_empty() {
         emit_audit(
-            &audit_tx,
-            sandbox_id,
+            ctx,
             Some(&host),
             port,
             false,
             Some("no_resolved_addresses"),
             None,
         );
-        let _ = write_http_error(&mut client, 502, "no_resolved_addresses").await;
-        return Ok(());
-    };
-
-    let decision = check_egress(&policy, &host, port, chosen.ip(), None);
-    if !decision.allowed {
-        emit_audit(
-            &audit_tx,
-            sandbox_id,
-            Some(&host),
-            port,
-            false,
-            Some(&decision.reason),
-            decision.matched_rule.as_deref(),
-        );
-        let _ = write_http_error(&mut client, 403, &decision.reason).await;
+        let _ = write_http_error(&mut client, 502, "no_resolved_addresses", None).await;
         return Ok(());
     }
 
-    let mut upstream = match TcpStream::connect(chosen).await {
-        Ok(s) => s,
-        Err(_) => {
-            emit_audit(
-                &audit_tx,
-                sandbox_id,
-                Some(&host),
-                port,
-                false,
-                Some("upstream_connect_failed"),
-                decision.matched_rule.as_deref(),
-            );
-            let _ = write_http_error(&mut client, 502, "upstream_connect_failed").await;
-            return Ok(());
+    // Every candidate is checked against policy with its own IP; the first
+    // allowed address that accepts the connection wins.
+    let mut last_reason = String::from("no_matching_endpoint_rule");
+    let mut last_rule: Option<String> = None;
+    let mut connected: Option<(TcpStream, Option<String>)> = None;
+    for addr in candidates {
+        let decision = check_egress(&policy, &host, port, addr.ip(), None);
+        if !decision.allowed {
+            last_reason = decision.reason;
+            last_rule = decision.matched_rule;
+            continue;
         }
+        match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
+                connected = Some((stream, decision.matched_rule));
+                break;
+            }
+            _ => {
+                last_reason = "upstream_connect_failed".to_string();
+                last_rule = decision.matched_rule;
+            }
+        }
+    }
+
+    let Some((mut upstream, matched_rule)) = connected else {
+        let code = if last_reason == "upstream_connect_failed" {
+            502
+        } else {
+            403
+        };
+        emit_audit(
+            ctx,
+            Some(&host),
+            port,
+            false,
+            Some(&last_reason),
+            last_rule.as_deref(),
+        );
+        let _ = write_http_error(&mut client, code, &last_reason, None).await;
+        return Ok(());
     };
 
     client
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await?;
 
-    // Flush any pipelined bytes sent after the CONNECT headers.
-    let leftover = &buf[header_end..total];
+    // Bytes pipelined after the CONNECT header belong to the tunnel.
+    let leftover = buf[header_end..total].to_vec();
     if port == 443 && policy.gvisor.enforce_tls_sni {
-        let mut hello = Vec::with_capacity(TLS_PEEK_MAX_BYTES);
-        hello.extend_from_slice(leftover);
-        if hello.len() < 5 {
-            let mut tmp = [0u8; TLS_PEEK_MAX_BYTES];
-            let n = client.read(&mut tmp).await?;
-            if n == 0 {
+        let hello = match tokio::time::timeout(
+            CLIENT_HELLO_TIMEOUT,
+            read_client_hello(&mut client, leftover),
+        )
+        .await
+        {
+            Ok(Ok(hello)) => hello,
+            Ok(Err(reason)) => {
+                emit_audit(
+                    ctx,
+                    Some(&host),
+                    port,
+                    false,
+                    Some(reason),
+                    matched_rule.as_deref(),
+                );
                 return Ok(());
             }
-            hello.extend_from_slice(&tmp[..n]);
-        }
-        let sni = parse_tls_client_hello_sni(&hello);
-        let sni_ok = sni.as_deref().is_some_and(|s| host_matches(&host, s));
-        if !sni_ok {
-            emit_audit(
-                &audit_tx,
-                sandbox_id,
-                Some(&host),
-                port,
-                false,
-                Some("tls_sni_mismatch"),
-                decision.matched_rule.as_deref(),
-            );
-            return Ok(());
+            Err(_) => {
+                emit_audit(
+                    ctx,
+                    Some(&host),
+                    port,
+                    false,
+                    Some("tls_client_hello_incomplete"),
+                    matched_rule.as_deref(),
+                );
+                return Ok(());
+            }
+        };
+        match parse_tls_client_hello_sni(&hello) {
+            None => {
+                emit_audit(
+                    ctx,
+                    Some(&host),
+                    port,
+                    false,
+                    Some("tls_sni_missing"),
+                    matched_rule.as_deref(),
+                );
+                return Ok(());
+            }
+            Some(sni) if !host_matches(&host, &sni) => {
+                emit_audit(
+                    ctx,
+                    Some(&host),
+                    port,
+                    false,
+                    Some("tls_sni_mismatch"),
+                    matched_rule.as_deref(),
+                );
+                return Ok(());
+            }
+            Some(_) => {}
         }
         upstream.write_all(&hello).await?;
     } else if !leftover.is_empty() {
-        upstream.write_all(leftover).await?;
+        upstream.write_all(&leftover).await?;
     }
 
     emit_audit(
-        &audit_tx,
-        sandbox_id,
+        ctx,
         Some(&host),
         port,
         true,
         Some("allowed"),
-        decision.matched_rule.as_deref(),
+        matched_rule.as_deref(),
     );
 
     let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
     Ok(())
 }
 
+/// Reads until `initial` plus later reads hold one complete ClientHello
+/// handshake message (possibly fragmented across TLS records). Returns the
+/// raw bytes read, or a stable reason code.
+async fn read_client_hello<R: AsyncRead + Unpin>(
+    client: &mut R,
+    initial: Vec<u8>,
+) -> Result<Vec<u8>, &'static str> {
+    let mut hello = initial;
+    let mut tmp = [0u8; 4096];
+    loop {
+        match reassemble_client_hello(&hello) {
+            Ok(_) => return Ok(hello),
+            Err(HelloState::Invalid) => return Err("tls_client_hello_invalid"),
+            Err(HelloState::Incomplete) => {}
+        }
+        if hello.len() >= CLIENT_HELLO_MAX_BYTES {
+            return Err("tls_client_hello_too_large");
+        }
+        let n = client
+            .read(&mut tmp)
+            .await
+            .map_err(|_| "tls_client_hello_incomplete")?;
+        if n == 0 {
+            return Err("tls_client_hello_incomplete");
+        }
+        hello.extend_from_slice(&tmp[..n]);
+    }
+}
+
 fn emit_audit(
-    tx: &mpsc::UnboundedSender<AuditEvent>,
-    sandbox_id: &str,
+    ctx: &TunnelContext,
     host: Option<&str>,
     port: u16,
     allowed: bool,
     reason: Option<&str>,
     matched_rule: Option<&str>,
 ) {
-    let _ = tx.send(AuditEvent {
+    let event = AuditEvent {
         event_id: new_uuid_v4(),
         occurred_at: now_utc_z(),
-        sandbox_id: sandbox_id.to_string(),
+        sandbox_id: ctx.sandbox_id.clone(),
         host: host.map(ToOwned::to_owned),
         port,
         allowed,
         reason: reason.map(ToOwned::to_owned),
         binary_path: None,
         matched_rule: matched_rule.map(ToOwned::to_owned),
-    });
+    };
+    if ctx.audit_tx.try_send(event).is_err() {
+        let total = ctx.audit_dropped.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::warn!(
+            sandbox_id = %ctx.sandbox_id,
+            dropped_total = total,
+            "egress audit event dropped: queue full or closed"
+        );
+    }
 }
 
-async fn write_http_error(stream: &mut TcpStream, code: u16, reason: &str) -> std::io::Result<()> {
+async fn write_http_error<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    code: u16,
+    reason: &str,
+    extra_header: Option<&str>,
+) -> std::io::Result<()> {
+    let phrase = match code {
+        400 => "Bad Request",
+        403 => "Forbidden",
+        407 => "Proxy Authentication Required",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "Error",
+    };
+    let extra = extra_header.map(|h| format!("{h}\r\n")).unwrap_or_default();
     let msg = format!(
-        "HTTP/1.1 {code} Forbidden\r\nX-GShell-Reason: {reason}\r\nConnection: close\r\n\r\n"
+        "HTTP/1.1 {code} {phrase}\r\nX-GShell-Reason: {reason}\r\n{extra}Connection: close\r\n\r\n"
     );
     stream.write_all(msg.as_bytes()).await
 }
@@ -309,19 +524,54 @@ pub fn parse_http_connect(header_bytes: &[u8]) -> Option<(String, u16)> {
     Some((host.to_string(), port))
 }
 
+/// Outcome of trying to reassemble a ClientHello from buffered bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HelloState {
+    /// More record bytes are needed.
+    Incomplete,
+    /// Not a ClientHello, or framing is inconsistent.
+    Invalid,
+}
+
+/// Reassembles the handshake message of a ClientHello from one or more TLS
+/// handshake records. Returns the complete handshake message (type, length,
+/// body) once every fragment has arrived.
+fn reassemble_client_hello(data: &[u8]) -> Result<Vec<u8>, HelloState> {
+    let mut pos = 0usize;
+    let mut hs: Vec<u8> = Vec::new();
+    loop {
+        let header = data.get(pos..pos + 5).ok_or(HelloState::Incomplete)?;
+        if header[0] != 0x16 {
+            return Err(HelloState::Invalid);
+        }
+        let rec_len = u16::from_be_bytes([header[3], header[4]]) as usize;
+        let payload = data
+            .get(pos + 5..pos + 5 + rec_len)
+            .ok_or(HelloState::Incomplete)?;
+        hs.extend_from_slice(payload);
+        pos += 5 + rec_len;
+        if hs.len() >= 4 {
+            if hs[0] != 0x01 {
+                return Err(HelloState::Invalid);
+            }
+            let hs_len = ((hs[1] as usize) << 16) | ((hs[2] as usize) << 8) | (hs[3] as usize);
+            if hs_len > CLIENT_HELLO_MAX_BYTES {
+                return Err(HelloState::Invalid);
+            }
+            if hs.len() >= 4 + hs_len {
+                hs.truncate(4 + hs_len);
+                return Ok(hs);
+            }
+        }
+    }
+}
+
 /// Extracts the Server Name Indication (SNI) hostname from a TLS ClientHello
-/// record, or returns `None` if the bytes are not a valid ClientHello with SNI.
+/// (single or multi-record), or returns `None` if the bytes are not a complete
+/// valid ClientHello with SNI.
 pub fn parse_tls_client_hello_sni(data: &[u8]) -> Option<String> {
-    // TLS record header: type=0x16 (Handshake), version(2), len(2)
-    if data.len() < 9 || data[0] != 0x16 {
-        return None;
-    }
-    let rec_len = u16::from_be_bytes([data[3], data[4]]) as usize;
-    let record = data.get(5..5 + rec_len)?;
+    let record = reassemble_client_hello(data).ok()?;
     // Handshake header: type=0x01 (ClientHello), len(3)
-    if record.len() < 4 || record[0] != 0x01 {
-        return None;
-    }
     let hs_len = ((record[1] as usize) << 16) | ((record[2] as usize) << 8) | (record[3] as usize);
     let body = record.get(4..4 + hs_len)?;
 
@@ -383,11 +633,18 @@ pub fn parse_tls_client_hello_sni(data: &[u8]) -> Option<String> {
     None
 }
 
-/// Expands version-manager (`rustup`, `nvm`, `pyenv`) binary paths under
-/// read-only mounts for endpoints that already allow the launcher binary,
-/// and refuses any trusted tool folder that is covered by a `read_write` mount.
+/// Expands version-manager (`rustup`) launcher binaries to their toolchain
+/// equivalents for endpoint rules that already name the launcher binary.
 ///
-/// Per `2026-12-24-ai-sandbox-design.md` ("Host tools and version managers").
+/// Safety rules (per `2026-12-24-ai-sandbox-design.md`, "Host tools and version
+/// managers"):
+/// - Refuses any trusted tool folder that overlaps a `read_write` mount.
+/// - A candidate is kept only if its canonical path stays under the canonical
+///   toolchains root (symlinks leaving the root are dropped), lies under a
+///   canonical `read_only` mount, and is outside every canonical `read_write`
+///   path. Anything else is dropped, never trusted.
+/// - Only rules that already name the launcher are widened; no new host or
+///   program is added.
 pub fn expand_version_manager_binaries(
     policy: &mut EffectivePolicy,
     home_dir: &Path,
@@ -399,10 +656,16 @@ pub fn expand_version_manager_binaries(
         home_dir.join(".pyenv").join("versions"),
     ];
 
-    for rw in &policy.filesystem.read_write {
-        let rw_path = expand_home(rw, home_dir);
+    let rw_mounts: Vec<PathBuf> = policy
+        .filesystem
+        .read_write
+        .iter()
+        .map(|raw| canonical_or_raw(&expand_home(raw, home_dir)))
+        .collect();
+    for rw in &rw_mounts {
         for root in &tool_roots {
-            if root.starts_with(&rw_path) || rw_path.starts_with(root) {
+            let root_canon = canonical_or_raw(root);
+            if root_canon.starts_with(rw) || rw.starts_with(&root_canon) {
                 return Err(AiSandboxError::Policy(format!(
                     "trusted tool folder '{}' cannot be mounted read-write",
                     root.display()
@@ -411,29 +674,49 @@ pub fn expand_version_manager_binaries(
         }
     }
 
-    let cargo_launcher = home_dir
-        .join(".cargo")
-        .join("bin")
-        .to_string_lossy()
-        .to_string();
+    let ro_mounts: Vec<PathBuf> = policy
+        .filesystem
+        .read_only
+        .iter()
+        .map(|raw| canonical_or_raw(&expand_home(raw, home_dir)))
+        .collect();
+    let toolchains_dir = home_dir.join(".rustup").join("toolchains");
+    let Ok(toolchains_canon) = std::fs::canonicalize(&toolchains_dir) else {
+        return Ok(());
+    };
+    let cargo_launcher = home_dir.join(".cargo").join("bin");
+
     for rule in &mut policy.network.endpoints {
         if rule.binaries.is_empty() {
             continue;
         }
         let mut extra = BTreeSet::new();
         for bin in &rule.binaries {
-            if bin.starts_with(&cargo_launcher)
-                && let Some(name) = Path::new(bin).file_name().and_then(|n| n.to_str())
-            {
-                let toolchains_dir = home_dir.join(".rustup").join("toolchains");
-                if let Ok(entries) = std::fs::read_dir(&toolchains_dir) {
-                    for entry in entries.flatten() {
-                        let candidate = entry.path().join("bin").join(name);
-                        if candidate.is_file() {
-                            extra.insert(candidate.to_string_lossy().to_string());
-                        }
-                    }
+            let bin_path = expand_home(bin, home_dir);
+            if bin_path.parent() != Some(cargo_launcher.as_path()) {
+                continue;
+            }
+            let Some(name) = bin_path.file_name() else {
+                continue;
+            };
+            let Ok(entries) = std::fs::read_dir(&toolchains_dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let candidate = entry.path().join("bin").join(name);
+                let Ok(canon) = std::fs::canonicalize(&candidate) else {
+                    continue;
+                };
+                if !canon.starts_with(&toolchains_canon) || !canon.is_file() {
+                    continue;
                 }
+                if !ro_mounts.iter().any(|m| canon.starts_with(m)) {
+                    continue;
+                }
+                if rw_mounts.iter().any(|m| canon.starts_with(m)) {
+                    continue;
+                }
+                extra.insert(candidate.to_string_lossy().to_string());
             }
         }
         for e in extra {
@@ -444,6 +727,10 @@ pub fn expand_version_manager_binaries(
     }
 
     Ok(())
+}
+
+fn canonical_or_raw(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn expand_home(raw: &str, home_dir: &Path) -> PathBuf {
@@ -571,6 +858,7 @@ mod tests {
 
         let launcher = home.path().join(".cargo/bin/cargo");
         let mut pol = EffectivePolicy::default();
+        pol.filesystem.read_only = vec![home.path().join(".rustup").to_string_lossy().to_string()];
         pol.network.endpoints.push(EndpointRule {
             host: "crates.io".to_string(),
             port: 443,
@@ -584,6 +872,226 @@ mod tests {
                 .binaries
                 .contains(&bin.to_string_lossy().to_string())
         );
+    }
+
+    fn rustup_policy(home: &Path, read_only: bool) -> EffectivePolicy {
+        let launcher = home.join(".cargo/bin/cargo");
+        let mut pol = EffectivePolicy::default();
+        if read_only {
+            pol.filesystem.read_only = vec![home.join(".rustup").to_string_lossy().to_string()];
+        }
+        pol.network.endpoints.push(EndpointRule {
+            host: "crates.io".to_string(),
+            port: 443,
+            binaries: vec![launcher.to_string_lossy().to_string()],
+            allow_private: false,
+        });
+        pol
+    }
+
+    #[test]
+    fn version_manager_expansion_requires_read_only_mount() {
+        let home = TempDir::new().unwrap();
+        let bin = home.path().join(".rustup/toolchains/stable/bin/cargo");
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, b"").unwrap();
+        let mut pol = rustup_policy(home.path(), false);
+        expand_version_manager_binaries(&mut pol, home.path()).unwrap();
+        assert_eq!(pol.network.endpoints[0].binaries.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn version_manager_expansion_drops_symlink_leaving_toolchain_root() {
+        let home = TempDir::new().unwrap();
+        let outside = home.path().join("outside-cargo");
+        std::fs::write(&outside, b"").unwrap();
+        let link = home.path().join(".rustup/toolchains/stable/bin/cargo");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let mut pol = rustup_policy(home.path(), true);
+        expand_version_manager_binaries(&mut pol, home.path()).unwrap();
+        assert_eq!(pol.network.endpoints[0].binaries.len(), 1);
+    }
+
+    #[test]
+    fn version_manager_expansion_ignores_lookalike_launcher_dirs() {
+        let home = TempDir::new().unwrap();
+        let bin = home.path().join(".rustup/toolchains/stable/bin/cargo");
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, b"").unwrap();
+        let mut pol = rustup_policy(home.path(), true);
+        pol.network.endpoints[0].binaries = vec![
+            home.path()
+                .join(".cargo/bin-x/cargo")
+                .to_string_lossy()
+                .to_string(),
+        ];
+        expand_version_manager_binaries(&mut pol, home.path()).unwrap();
+        assert_eq!(pol.network.endpoints[0].binaries.len(), 1);
+    }
+
+    #[test]
+    fn scoped_rule_denies_when_binary_unidentified() {
+        let mut pol = EffectivePolicy::default();
+        pol.network.endpoints.push(EndpointRule {
+            host: "api.github.com".to_string(),
+            port: 443,
+            binaries: vec!["/usr/bin/git".to_string()],
+            allow_private: false,
+        });
+        let ip: IpAddr = "140.82.112.6".parse().unwrap();
+        assert!(!check_egress(&pol, "api.github.com", 443, ip, None).allowed);
+        assert!(check_egress(&pol, "api.github.com", 443, ip, Some("/usr/bin/git")).allowed);
+    }
+
+    #[test]
+    fn order_candidates_prefers_ipv4_and_caps_attempts() {
+        let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let mut addrs = vec![v6];
+        for i in 1..=9u8 {
+            addrs.push(SocketAddr::new(IpAddr::from([198, 51, 100, i]), 443));
+        }
+        let ordered = order_candidates(addrs);
+        assert_eq!(ordered.len(), MAX_CONNECT_ATTEMPTS);
+        assert!(ordered.iter().all(|a| a.is_ipv4()));
+    }
+
+    #[test]
+    fn tls_client_hello_reassembles_across_records() {
+        let hello = client_hello_record("api.github.com");
+        // Split the single handshake record into two TLS records.
+        let body = &hello[5..];
+        let (a, b) = body.split_at(20);
+        let mut split = vec![0x16, 0x03, 0x01];
+        split.extend_from_slice(&(a.len() as u16).to_be_bytes());
+        split.extend_from_slice(a);
+        split.extend_from_slice(&[0x16, 0x03, 0x01]);
+        split.extend_from_slice(&(b.len() as u16).to_be_bytes());
+        split.extend_from_slice(b);
+        assert_eq!(
+            parse_tls_client_hello_sni(&split),
+            Some("api.github.com".to_string())
+        );
+        // A prefix is incomplete, not a missing-SNI result.
+        assert_eq!(
+            reassemble_client_hello(&hello[..10]).unwrap_err(),
+            HelloState::Incomplete
+        );
+    }
+
+    /// Builds a complete single-record ClientHello carrying `sni`.
+    fn client_hello_record(sni: &str) -> Vec<u8> {
+        let sni = sni.as_bytes();
+        let ext_len = 2 + 1 + 2 + sni.len();
+        let exts_total = 4 + ext_len;
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0u8; 32]);
+        body.push(0);
+        body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
+        body.extend_from_slice(&[0x01, 0x00]);
+        body.extend_from_slice(&(exts_total as u16).to_be_bytes());
+        body.extend_from_slice(&[0x00, 0x00]);
+        body.extend_from_slice(&(ext_len as u16).to_be_bytes());
+        body.extend_from_slice(&((ext_len - 2) as u16).to_be_bytes());
+        body.push(0x00);
+        body.extend_from_slice(&(sni.len() as u16).to_be_bytes());
+        body.extend_from_slice(sni);
+        let hs_len = body.len();
+        let mut rec = vec![0x01, 0x00, (hs_len >> 8) as u8, hs_len as u8];
+        rec.extend_from_slice(&body);
+        let mut pkt = vec![0x16, 0x03, 0x01];
+        pkt.extend_from_slice(&(rec.len() as u16).to_be_bytes());
+        pkt.extend_from_slice(&rec);
+        pkt
+    }
+
+    #[tokio::test]
+    async fn proxy_refuses_connect_without_correct_token() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut pol = EffectivePolicy::default();
+        pol.network.endpoints.push(EndpointRule {
+            host: "127.0.0.1".to_string(),
+            port: 9,
+            binaries: vec![],
+            allow_private: true,
+        });
+        let lock = Arc::new(RwLock::new(pol));
+        let (tx, _rx) = mpsc::channel(AUDIT_CHANNEL_CAPACITY);
+        let proxy = start_egress_proxy("sbx-auth".to_string(), lock, tx)
+            .await
+            .unwrap();
+        assert_eq!(proxy.auth_token.len(), 64);
+        assert!(proxy.auth_token.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        for header in [
+            "CONNECT 127.0.0.1:9 HTTP/1.1\r\n\r\n".to_string(),
+            "CONNECT 127.0.0.1:9 HTTP/1.1\r\nProxy-Authorization: Bearer 00\r\n\r\n".to_string(),
+        ] {
+            let mut c = TcpStream::connect(proxy.listen_addr).await.unwrap();
+            c.write_all(header.as_bytes()).await.unwrap();
+            let mut resp = vec![0u8; 256];
+            let n = c.read(&mut resp).await.unwrap();
+            let text = String::from_utf8_lossy(&resp[..n]).to_string();
+            assert!(text.contains("407"), "{text}");
+            assert!(!text.contains(&proxy.auth_token));
+        }
+
+        let mut ok = TcpStream::connect(proxy.listen_addr).await.unwrap();
+        let req = format!(
+            "CONNECT 127.0.0.1:9 HTTP/1.1\r\nProxy-Authorization: Bearer {}\r\n\r\n",
+            proxy.auth_token
+        );
+        ok.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = vec![0u8; 128];
+        let n = ok.read(&mut resp).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&resp[..n]).contains("403")
+                || String::from_utf8_lossy(&resp[..n]).contains("502")
+        );
+        proxy.stop();
+    }
+
+    #[tokio::test]
+    async fn stop_closes_active_tunnels() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((_s, _)) = upstream.accept().await {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+        let mut pol = EffectivePolicy::default();
+        pol.network.endpoints.push(EndpointRule {
+            host: "127.0.0.1".to_string(),
+            port: up_addr.port(),
+            binaries: vec![],
+            allow_private: true,
+        });
+        let lock = Arc::new(RwLock::new(pol));
+        let (tx, _rx) = mpsc::channel(AUDIT_CHANNEL_CAPACITY);
+        let proxy = start_egress_proxy("sbx-stop".to_string(), lock, tx)
+            .await
+            .unwrap();
+        let mut c = TcpStream::connect(proxy.listen_addr).await.unwrap();
+        let req = format!(
+            "CONNECT 127.0.0.1:{} HTTP/1.1\r\nProxy-Authorization: Bearer {}\r\n\r\n",
+            up_addr.port(),
+            proxy.auth_token
+        );
+        c.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = vec![0u8; 128];
+        let n = c.read(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp[..n]).contains("200"));
+
+        proxy.stop();
+        let mut buf = [0u8; 16];
+        let read = tokio::time::timeout(Duration::from_secs(2), c.read(&mut buf))
+            .await
+            .expect("tunnel must close promptly after stop");
+        assert!(matches!(read, Ok(0) | Err(_)));
     }
 
     #[tokio::test]
@@ -610,14 +1118,15 @@ mod tests {
             allow_private: true,
         });
         let lock = Arc::new(RwLock::new(pol));
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(AUDIT_CHANNEL_CAPACITY);
         let proxy = start_egress_proxy("sbx-test".to_string(), lock, tx)
             .await
             .unwrap();
+        let auth = format!("Proxy-Authorization: Bearer {}\r\n", proxy.auth_token);
 
         // 1. Denied host gets 403 + X-GShell-Reason.
         let mut c1 = TcpStream::connect(proxy.listen_addr).await.unwrap();
-        c1.write_all(b"CONNECT evil.example.com:443 HTTP/1.1\r\n\r\n")
+        c1.write_all(format!("CONNECT evil.example.com:443 HTTP/1.1\r\n{auth}\r\n").as_bytes())
             .await
             .unwrap();
         let mut resp1 = vec![0u8; 256];
@@ -628,7 +1137,10 @@ mod tests {
 
         // 2. Allowed loopback endpoint relays bytes.
         let mut c2 = TcpStream::connect(proxy.listen_addr).await.unwrap();
-        let req2 = format!("CONNECT 127.0.0.1:{} HTTP/1.1\r\n\r\n", up_addr.port());
+        let req2 = format!(
+            "CONNECT 127.0.0.1:{} HTTP/1.1\r\n{auth}\r\n",
+            up_addr.port()
+        );
         c2.write_all(req2.as_bytes()).await.unwrap();
         let mut resp2 = vec![0u8; 128];
         let n2 = c2.read(&mut resp2).await.unwrap();

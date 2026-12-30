@@ -31,7 +31,7 @@ use crate::policy::{
     compile_unmanaged_policy, resolve_fs_access,
 };
 use crate::store::{AuditEvent, AuditQueue, CachedPolicyState, SandboxInventory, SandboxRecord};
-use crate::user_proxy::{SandboxEgressProxy, start_egress_proxy};
+use crate::user_proxy::{AUDIT_CHANNEL_CAPACITY, SandboxEgressProxy, start_egress_proxy};
 
 const MODULE_NAME: &str = "penguin-ai-sandbox";
 const MODULE_VERSION: &str = "0.1.0";
@@ -53,7 +53,7 @@ struct ModuleRuntime {
     plugins: Mutex<PluginRegistry>,
     proxies: Mutex<HashMap<String, SandboxEgressProxy>>,
     shared_policy: Arc<RwLock<EffectivePolicy>>,
-    audit_tx: Mutex<Option<mpsc::UnboundedSender<AuditEvent>>>,
+    audit_tx: Mutex<Option<mpsc::Sender<AuditEvent>>>,
     metrics: AiSandboxMetrics,
     host: Arc<dyn HostServices>,
     /// True when a managed marker or persisted managed state exists.
@@ -197,7 +197,7 @@ impl Module for AiSandboxModule {
         rt.metrics.up.set(1);
 
         // Start audit-event sink that persists proxy audit events into AuditQueue.
-        let (tx, mut rx) = mpsc::unbounded_channel::<AuditEvent>();
+        let (tx, mut rx) = mpsc::channel::<AuditEvent>(AUDIT_CHANNEL_CAPACITY);
         *rt.audit_tx.lock().await = Some(tx);
         let audit_rt = Arc::clone(&rt);
         let audit_cancel = cancel.clone();
@@ -879,7 +879,7 @@ impl IpcHandler for RuntimeIpcHandler {
                 let audit_tx = match tx {
                     Some(t) => t,
                     None => {
-                        let (t, _rx) = mpsc::unbounded_channel();
+                        let (t, _rx) = mpsc::channel(1);
                         t
                     }
                 };
@@ -898,6 +898,7 @@ impl IpcHandler for RuntimeIpcHandler {
                     }
                 };
                 let proxy_addr = proxy.listen_addr.to_string();
+                let proxy_token = proxy.auth_token.clone();
 
                 {
                     let mut proxies = self.rt.proxies.lock().await;
@@ -923,6 +924,7 @@ impl IpcHandler for RuntimeIpcHandler {
                 }
                 IpcResponse::Registered {
                     egress_proxy_addr: proxy_addr,
+                    proxy_token,
                 }
             }
             IpcRequest::UpdateSandboxState { sandbox_id, state } => {
@@ -1467,8 +1469,12 @@ policy:
             })
             .await;
         match resp {
-            IpcResponse::Registered { egress_proxy_addr } => {
+            IpcResponse::Registered {
+                egress_proxy_addr,
+                proxy_token,
+            } => {
                 assert!(egress_proxy_addr.starts_with("127.0.0.1:"));
+                assert_eq!(proxy_token.len(), 64);
             }
             other => panic!("unexpected response: {other:?}"),
         }
