@@ -1819,14 +1819,14 @@ policy:
     async fn invalid_config_policy_refuses_instead_of_defaulting() {
         let dir = TempDir::new().unwrap();
         let secrets = Arc::new(TestSecrets::default());
+        // An unsupported managed policy version is a load failure: the module
+        // does not start, so no sandbox can be created on defaults.
         let module = AiSandboxModule::new();
-        module
+        let err = module
             .init(host_with(&dir, &secrets, "policy:\n  version: 2\n"))
             .await
-            .unwrap();
-        let snap = policy_snapshot(&module).await;
-        assert!(!snap.allow_new_sandboxes);
-        assert!(snap.deny_reason.unwrap().contains("version"));
+            .expect_err("version 2 managed policy must fail module load");
+        assert!(err.to_string().contains("version"), "{err}");
     }
 
     #[tokio::test]

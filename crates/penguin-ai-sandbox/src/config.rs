@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::AiSandboxError;
 use crate::plugins::McpIsolationMode;
-use crate::policy::LocalPolicyInput;
+use crate::policy::{LocalPolicyInput, validate_etag_hex};
 
 /// Default offline staleness ceiling (7 days, in seconds).
 pub const DEFAULT_MAX_STALE_S: u64 = 604_800;
@@ -119,6 +119,20 @@ impl ModuleConfig {
         if self.hot_reload_interval_s == 0 {
             return Err(AiSandboxError::Config(
                 "hot_reload_interval_s must be at least 1".to_string(),
+            ));
+        }
+        if let Some(etag) = &self.policy_etag
+            && !validate_etag_hex(etag)
+        {
+            return Err(AiSandboxError::Config(
+                "policy_etag must be 64 lowercase hex characters".to_string(),
+            ));
+        }
+        if let Some(policy) = &self.policy
+            && policy.version != Some(1)
+        {
+            return Err(AiSandboxError::Config(
+                "managed policy must declare version: 1".to_string(),
             ));
         }
         Ok(())
@@ -252,5 +266,30 @@ mod tests {
                 "schema must reject {key}"
             );
         }
+    }
+
+    #[test]
+    fn policy_etag_must_be_64_lowercase_hex() {
+        for bad in ["abc", &"AB".repeat(32), &"zz".repeat(32)] {
+            let raw = format!("policy_etag: {bad}\n");
+            assert!(
+                ModuleConfig::from_bytes(raw.as_bytes()).is_err(),
+                "etag must be refused: {bad}"
+            );
+        }
+        let ok = format!("policy_etag: {}\n", "ab".repeat(32));
+        assert!(ModuleConfig::from_bytes(ok.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn managed_policy_must_declare_version_1() {
+        let unversioned = "policy:\n  network:\n    endpoints: []\n";
+        let err = ModuleConfig::from_bytes(unversioned.as_bytes())
+            .expect_err("unversioned managed policy must be refused");
+        assert!(err.to_string().contains("version"), "{err}");
+        let v2 = "policy:\n  version: 2\n";
+        assert!(ModuleConfig::from_bytes(v2.as_bytes()).is_err());
+        let v1 = "policy:\n  version: 1\n";
+        assert!(ModuleConfig::from_bytes(v1.as_bytes()).is_ok());
     }
 }
