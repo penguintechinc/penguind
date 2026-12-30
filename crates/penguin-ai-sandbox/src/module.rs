@@ -1305,11 +1305,16 @@ impl IpcHandler for RuntimeIpcHandler {
                     },
                 }
             }
-            IpcRequest::CheckFsAccess { path, home_dir } => {
+            IpcRequest::CheckFsAccess { path } => {
                 let snap = build_policy_snapshot(&self.rt).await;
+                // The home is the peer's own, from the system, never the client's.
+                // Without one, `~` entries cannot be applied, so the check is denied.
                 let decision = FsPool::shared()
-                    .run(move || resolve_fs(&snap.policy, &path, home_dir.as_deref()))
-                    .await;
+                    .run(move || {
+                        home_of(peer_uid).map(|home| resolve_fs(&snap.policy, &path, Some(&home)))
+                    })
+                    .await
+                    .flatten();
                 // A check that does not finish in time is a denial.
                 let (access, resolved_path) =
                     decision.map_or((FsAccess::Deny, None), |d| (d.access, d.resolved));
@@ -2269,7 +2274,6 @@ policy:
                 TEST_OWNER_UID,
                 IpcRequest::CheckFsAccess {
                     path: "/etc/passwd".to_string(),
-                    home_dir: None,
                 },
             )
             .await;
@@ -3172,6 +3176,59 @@ policy:
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn fs_check_takes_home_from_the_kernel_not_the_client() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let uid = nix::unistd::geteuid();
+        let real_home = nix::unistd::User::from_uid(uid)
+            .unwrap()
+            .unwrap()
+            .dir
+            .canonicalize()
+            .unwrap();
+        // Read-write for the whole real home, but its ~/.ssh is denied.
+        let policy = root.join("policy.yaml");
+        let yaml = format!(
+            "version: 1\nfilesystem:\n  read_write: [\"{}\"]\n  deny: [\"~/.ssh\"]\n",
+            real_home.display()
+        );
+        std::fs::write(&policy, yaml).unwrap();
+        let config = format!("local_policy_path: \"{}\"\n", policy.display());
+        let module = module_with(&dir, &Arc::default(), &config).await;
+        let handler = RuntimeIpcHandler {
+            rt: Arc::clone(module.rt().unwrap()),
+        };
+        let check = |peer: u32, path: std::path::PathBuf| {
+            let handler = &handler;
+            async move {
+                let request = IpcRequest::CheckFsAccess {
+                    path: path.display().to_string(),
+                };
+                match handler.handle(peer, request).await {
+                    IpcResponse::FsDecision { access, .. } => access,
+                    other => panic!("no decision: {other:?}"),
+                }
+            }
+        };
+        // Positive control: the kernel's home is used, so the grant applies.
+        assert_eq!(
+            check(uid.as_raw(), real_home.join("notes.txt")).await,
+            "read_write"
+        );
+        // The deny is matched against the same home, so ~/.ssh is refused.
+        assert_eq!(
+            check(uid.as_raw(), real_home.join(".ssh/config")).await,
+            "deny"
+        );
+        // A peer with no passwd entry has no home, so every check is refused.
+        assert_eq!(
+            check(4_000_000_000, real_home.join("notes.txt")).await,
+            "deny"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn fs_check_reports_the_resolved_path() {
         let dir = TempDir::new().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -3191,7 +3248,6 @@ policy:
         ] {
             let request = IpcRequest::CheckFsAccess {
                 path: root.join(rel).display().to_string(),
-                home_dir: None,
             };
             let IpcResponse::FsDecision {
                 access: got,

@@ -61,10 +61,9 @@ pub enum IpcRequest {
     },
     /// Evaluate filesystem access under the active policy.
     CheckFsAccess {
-        /// Target path to evaluate.
+        /// Target path to evaluate. `~/` expands to the caller's own home,
+        /// looked up by kernel-checked peer UID.
         path: String,
-        /// Optional home directory for `~/` expansion.
-        home_dir: Option<String>,
     },
     /// Compile and validate an OS-native MCP isolation plan.
     PlanMcpIsolation {
