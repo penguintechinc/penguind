@@ -1069,6 +1069,17 @@ mod tests {
         assert!(sock.exists(), "another server's socket was deleted");
     }
 
+    /// Two instances starting together: neither listens yet.
+    #[tokio::test]
+    async fn an_instance_still_starting_already_holds_the_path() {
+        let dir = TempDir::new().unwrap();
+        let sock = dir.path().join("s");
+        let starting = lock_socket(&sock).unwrap();
+        assert!(bind_ipc(&sock, me(), None).is_err());
+        drop(starting);
+        bind_ipc(&sock, me(), None).expect("free again");
+    }
+
     struct Shared(Arc<UnixListener>);
 
     #[async_trait::async_trait]
