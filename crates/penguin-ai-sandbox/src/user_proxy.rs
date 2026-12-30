@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::AiSandboxError;
 use crate::policy::{EffectivePolicy, check_egress, host_matches, new_uuid_v4, now_utc_z};
-use crate::store::AuditEvent;
+use crate::store::{AuditEvent, bound_audit_strings};
 
 const CONNECT_HEADER_MAX_BYTES: usize = 8192;
 /// Maximum bytes buffered while reassembling a TLS ClientHello.
@@ -462,7 +462,7 @@ fn emit_audit(
     reason: Option<&str>,
     matched_rule: Option<&str>,
 ) {
-    let event = AuditEvent {
+    let mut event = AuditEvent {
         event_id: new_uuid_v4(),
         occurred_at: now_utc_z(),
         sandbox_id: ctx.sandbox_id.clone(),
@@ -473,6 +473,7 @@ fn emit_audit(
         binary_path: None,
         matched_rule: matched_rule.map(ToOwned::to_owned),
     };
+    bound_audit_strings(&mut event);
     if ctx.audit_tx.try_send(event).is_err() {
         let total = ctx.audit_dropped.fetch_add(1, Ordering::Relaxed) + 1;
         tracing::warn!(

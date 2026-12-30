@@ -5,12 +5,17 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
 use crate::error::AiSandboxError;
-use crate::policy::EffectivePolicy;
+use crate::policy::{
+    EffectivePolicy, is_unsafe_char, parse_iso8601_utc_secs, sanitize_unsafe_chars,
+    validate_sandbox_id,
+};
 
 /// Maximum number of audit events in a single `POST /agent/audit` upload.
 pub const MAX_AUDIT_BATCH_EVENTS: usize = 500;
@@ -88,95 +93,233 @@ impl CachedPolicyState {
     }
 }
 
+/// Default ceiling on the bytes the audit queue holds.
+pub const DEFAULT_AUDIT_QUEUE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const MAX_EVENT_HOST: usize = 255;
+const MAX_EVENT_REASON: usize = 255;
+const MAX_EVENT_RULE: usize = 300;
+const MAX_EVENT_BINARY: usize = 4096;
+/// How far ahead of this machine's clock a timestamp may be.
+const MAX_CLOCK_SKEW_SECS: i64 = 24 * 60 * 60;
+
+/// Parses a timestamp with offset that is at most 24 hours in the future.
+pub(crate) fn valid_timestamp(text: &str) -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    parse_iso8601_utc_secs(text).is_some_and(|t| t <= now + MAX_CLOCK_SKEW_SECS)
+}
+
+fn is_canonical_uuid(text: &str) -> bool {
+    text.len() == 36
+        && text.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => matches!(b, b'0'..=b'9' | b'a'..=b'f'),
+        })
+}
+
+/// Checks an event supplied over IPC. Events the proxy creates are bounded
+/// with [`bound_audit_strings`] so they pass the same rules.
+pub(crate) fn validate_audit_event(event: &AuditEvent) -> Result<(), &'static str> {
+    let text = |value: &Option<String>, max: usize| {
+        value
+            .as_deref()
+            .is_none_or(|v| v.len() <= max && !v.chars().any(is_unsafe_char))
+    };
+    if !is_canonical_uuid(&event.event_id) {
+        Err("event_id")
+    } else if !valid_timestamp(&event.occurred_at) {
+        Err("occurred_at")
+    } else if !validate_sandbox_id(&event.sandbox_id) {
+        Err("sandbox_id")
+    } else if event.port == 0 {
+        Err("port")
+    } else if !text(&event.host, MAX_EVENT_HOST) {
+        Err("host")
+    } else if !text(&event.reason, MAX_EVENT_REASON) {
+        Err("reason")
+    } else if !text(&event.binary_path, MAX_EVENT_BINARY) {
+        Err("binary_path")
+    } else if !text(&event.matched_rule, MAX_EVENT_RULE) {
+        Err("matched_rule")
+    } else {
+        Ok(())
+    }
+}
+
+/// Replaces unsafe characters and truncates every free-text field.
+pub(crate) fn bound_audit_strings(event: &mut AuditEvent) {
+    let bound = |value: &mut Option<String>, max: usize| {
+        if let Some(v) = value {
+            // Cut by bytes first, on a character boundary.
+            let mut clean = sanitize_unsafe_chars(v, max);
+            while clean.len() > max {
+                clean.pop();
+            }
+            *v = clean;
+        }
+    };
+    bound(&mut event.host, MAX_EVENT_HOST);
+    bound(&mut event.reason, MAX_EVENT_REASON);
+    bound(&mut event.binary_path, MAX_EVENT_BINARY);
+    bound(&mut event.matched_rule, MAX_EVENT_RULE);
+}
+
 /// Persisted metadata for the append-only audit queue.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct AuditMetaDisk {
     dropped: u32,
+    /// Set once the previous metadata was damaged: an unknown number of
+    /// events may have been lost without being counted.
+    #[serde(default)]
+    loss_unknown: bool,
 }
 
 /// Bounded on-disk audit event queue that survives daemon restarts.
 ///
 /// Uses an append-only JSONL log (`audit_queue.jsonl`) for O(1) `push`
-/// operations. Compacts only when capacity is reached, evicting a block of
-/// the oldest events at once, and when load trims or skips lines.
+/// operations. Compacts only when the event or byte ceiling is reached,
+/// evicting a block of the oldest events at once, and when load trims or
+/// skips lines.
 #[derive(Debug)]
 pub struct AuditQueue {
     log_path: PathBuf,
     meta_path: PathBuf,
     capacity: usize,
-    events: VecDeque<AuditEvent>,
-    dropped: u32,
+    max_bytes: usize,
+    /// Each event with the size of its log line.
+    events: VecDeque<(AuditEvent, usize)>,
+    bytes: usize,
+    /// Shared with the egress proxies, which count events they cannot hand
+    /// over.
+    dropped: Arc<AtomicU64>,
+    loss_unknown: bool,
+}
+
+fn line_len(event: &AuditEvent) -> Result<usize, AiSandboxError> {
+    Ok(serde_json::to_vec(event)?.len() + 1)
 }
 
 impl AuditQueue {
-    /// Loads the audit queue from `dir/audit_queue.jsonl` and `dir/audit_meta.json`.
+    /// Loads the audit queue from `dir/audit_queue.jsonl` and `dir/audit_meta.json`
+    /// with the default byte ceiling.
     pub fn load(dir: &Path, capacity: usize) -> Result<Self, AiSandboxError> {
+        Self::load_bounded(dir, capacity, DEFAULT_AUDIT_QUEUE_MAX_BYTES)
+    }
+
+    /// [`Self::load`] with a caller-chosen byte ceiling.
+    pub fn load_bounded(
+        dir: &Path,
+        capacity: usize,
+        max_bytes: usize,
+    ) -> Result<Self, AiSandboxError> {
         let cap = capacity.max(1);
         let log_path = dir.join("audit_queue.jsonl");
         let meta_path = dir.join("audit_meta.json");
 
-        // A corrupt meta file is refused: its dropped count cannot be recovered,
-        // so silently resetting it would under-report loss.
-        let mut meta: AuditMetaDisk = if meta_path.exists() {
-            let bytes = fs::read(&meta_path)?;
-            serde_json::from_slice(&bytes)?
-        } else {
-            AuditMetaDisk::default()
+        let mut rewrite = false;
+        let meta: AuditMetaDisk = match fs::read(&meta_path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(meta) => meta,
+                Err(err) => {
+                    // Losing a counter is not losing policy: keep the damaged
+                    // file for inspection and record that loss is unknown.
+                    let aside = dir.join("audit_meta.json.corrupt");
+                    tracing::warn!(error = %err, "audit metadata is corrupt; setting it aside");
+                    fs::rename(&meta_path, aside)?;
+                    rewrite = true;
+                    AuditMetaDisk {
+                        dropped: 0,
+                        loss_unknown: true,
+                    }
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => AuditMetaDisk::default(),
+            Err(e) => return Err(e.into()),
         };
 
-        let mut events = VecDeque::new();
-        let mut skipped_any = false;
-        if log_path.exists() {
-            let raw = fs::read_to_string(&log_path)?;
-            for line in raw.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
+        let mut queue = Self {
+            log_path,
+            meta_path,
+            capacity: cap,
+            max_bytes,
+            events: VecDeque::new(),
+            bytes: 0,
+            dropped: Arc::new(AtomicU64::new(u64::from(meta.dropped))),
+            loss_unknown: meta.loss_unknown,
+        };
+
+        if queue.log_path.exists() {
+            for line in fs::read(&queue.log_path)?.split(|b| *b == b'\n') {
+                if line.trim_ascii().is_empty() {
                     continue;
                 }
-                match serde_json::from_str::<AuditEvent>(trimmed) {
-                    Ok(ev) => events.push_back(ev),
+                match serde_json::from_slice::<AuditEvent>(line) {
+                    Ok(ev) => {
+                        let len = line_len(&ev)?;
+                        queue.bytes += len;
+                        queue.events.push_back((ev, len));
+                    }
                     // Unreadable lines are lost events and count as dropped.
                     Err(_) => {
-                        meta.dropped = meta.dropped.saturating_add(1).min(i32::MAX as u32);
-                        skipped_any = true;
+                        queue.add_dropped(1);
+                        rewrite = true;
                     }
                 }
             }
         }
 
-        let mut trimmed_any = skipped_any;
-        while events.len() > cap {
-            events.pop_front();
-            meta.dropped = meta.dropped.saturating_add(1).min(i32::MAX as u32);
-            trimmed_any = true;
+        while queue.events.len() > cap || queue.bytes > max_bytes {
+            queue.evict_oldest();
+            rewrite = true;
         }
-
-        let queue = Self {
-            log_path,
-            meta_path,
-            capacity: cap,
-            events,
-            dropped: meta.dropped,
-        };
-        if trimmed_any {
+        if rewrite {
             queue.compact()?;
         }
         Ok(queue)
     }
 
-    /// Appends `event` in O(1) time, dropping the oldest event (and compacting)
-    /// only when at capacity. Returns `true` if an old event was dropped.
+    fn add_dropped(&self, n: u64) {
+        self.dropped.fetch_add(n, Ordering::Relaxed);
+    }
+
+    fn evict_oldest(&mut self) {
+        if let Some((_, len)) = self.events.pop_front() {
+            self.bytes -= len;
+            self.add_dropped(1);
+        }
+    }
+
+    /// Appends `event` in O(1) time, evicting the oldest events (and
+    /// compacting) only at a ceiling. Returns `true` if an event was dropped.
     pub fn push(&mut self, event: AuditEvent) -> Result<bool, AiSandboxError> {
-        if self.events.len() >= self.capacity {
+        let len = line_len(&event)?;
+        if len > self.max_bytes {
+            self.add_dropped(1);
+            return Ok(true);
+        }
+        let over_count = self.events.len() >= self.capacity;
+        let over_bytes = self.bytes + len > self.max_bytes;
+        if over_count || over_bytes {
             // Evict a block of the oldest events so the full-log rewrite below
             // happens once per block rather than once per event.
-            let block = (self.capacity / 10).max(1);
-            for _ in 0..block {
-                if self.events.pop_front().is_some() {
-                    self.dropped = self.dropped.saturating_add(1).min(i32::MAX as u32);
-                }
+            let keep = if over_count {
+                self.events
+                    .len()
+                    .saturating_sub((self.capacity / 10).max(1))
+            } else {
+                self.events.len()
+            };
+            let target = if over_bytes {
+                (self.max_bytes - self.max_bytes / 10).saturating_sub(len)
+            } else {
+                self.max_bytes
+            };
+            while !self.events.is_empty() && (self.events.len() > keep || self.bytes > target) {
+                self.evict_oldest();
             }
-            self.events.push_back(event);
+            self.bytes += len;
+            self.events.push_back((event, len));
             self.compact()?;
             return Ok(true);
         }
@@ -196,13 +339,34 @@ impl AuditQueue {
             f.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
         f.write_all(&line)?;
-        self.events.push_back(event);
+        self.bytes += len;
+        self.events.push_back((event, len));
         Ok(false)
     }
 
     /// Counts one event that could not be stored.
     pub fn record_lost(&mut self) {
-        self.dropped = self.dropped.saturating_add(1).min(i32::MAX as u32);
+        self.add_dropped(1);
+    }
+
+    /// The dropped-event counter, for producers that lose events before they
+    /// reach the queue.
+    pub fn drop_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.dropped)
+    }
+
+    /// `true` when damaged metadata left an unknown number of losses.
+    pub fn loss_unknown(&self) -> bool {
+        self.loss_unknown
+    }
+
+    /// Persists the dropped count and loss marker.
+    pub fn flush(&self) -> Result<(), AiSandboxError> {
+        let meta = serde_json::to_vec(&AuditMetaDisk {
+            dropped: self.dropped(),
+            loss_unknown: self.loss_unknown,
+        })?;
+        write_atomic_private(&self.meta_path, &meta)
     }
 
     /// Returns a batch of up to `MAX_AUDIT_BATCH_EVENTS` fitting within
@@ -220,18 +384,18 @@ impl AuditQueue {
     ) -> (Vec<AuditEvent>, u32) {
         let mut batch = Vec::new();
         let mut approx_bytes = 64usize;
-        for ev in &self.events {
+        for (ev, len) in &self.events {
             if batch.len() >= max_events.min(MAX_AUDIT_BATCH_EVENTS) {
                 break;
             }
-            let item_bytes = serde_json::to_vec(ev).map(|v| v.len() + 2).unwrap_or(512);
+            let item_bytes = len + 1;
             if !batch.is_empty() && approx_bytes + item_bytes > max_bytes {
                 break;
             }
             approx_bytes += item_bytes;
             batch.push(ev.clone());
         }
-        (batch, self.dropped)
+        (batch, self.dropped())
     }
 
     /// Current number of queued events.
@@ -246,21 +410,18 @@ impl AuditQueue {
 
     /// Number of dropped events since the last `200` upload.
     pub fn dropped(&self) -> u32 {
-        self.dropped
+        self.dropped.load(Ordering::Relaxed).min(i32::MAX as u64) as u32
     }
 
     fn compact(&self) -> Result<(), AiSandboxError> {
         let mut buf = Vec::new();
-        for ev in &self.events {
+        for (ev, _) in &self.events {
             let line = serde_json::to_vec(ev)?;
             buf.extend_from_slice(&line);
             buf.push(b'\n');
         }
         write_atomic_private(&self.log_path, &buf)?;
-        let meta = serde_json::to_vec(&AuditMetaDisk {
-            dropped: self.dropped,
-        })?;
-        write_atomic_private(&self.meta_path, &meta)
+        self.flush()
     }
 }
 
@@ -466,5 +627,18 @@ mod tests {
         let q = AuditQueue::load(dir.path(), 10).unwrap();
         assert_eq!(q.len(), 1);
         assert_eq!(q.dropped(), 1);
+    }
+
+    #[test]
+    fn a_line_that_is_not_utf8_is_skipped_and_counted() {
+        let dir = TempDir::new().unwrap();
+        let good =
+            serde_json::to_string(&sample_event("00000000-0000-4000-8000-000000000001")).unwrap();
+        let mut bytes = b"\xff\xfe garbage\n".to_vec();
+        bytes.extend_from_slice(good.as_bytes());
+        bytes.push(b'\n');
+        std::fs::write(dir.path().join("audit_queue.jsonl"), bytes).unwrap();
+        let q = AuditQueue::load(dir.path(), 10).unwrap();
+        assert_eq!((q.len(), q.dropped()), (1, 1));
     }
 }

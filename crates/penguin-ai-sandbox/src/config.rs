@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::AiSandboxError;
 use crate::plugins::McpIsolationMode;
 use crate::policy::{LocalPolicyInput, validate_etag_hex};
+use crate::store::DEFAULT_AUDIT_QUEUE_MAX_BYTES;
 
 /// Default bounded on-disk audit queue capacity (events).
 pub const DEFAULT_AUDIT_QUEUE_CAPACITY: usize = 10_000;
@@ -38,6 +39,8 @@ pub struct ModuleConfig {
     pub local_overlays: Vec<String>,
     /// Maximum number of queued audit events persisted on disk.
     pub audit_queue_capacity: usize,
+    /// Maximum bytes of queued audit events persisted on disk.
+    pub audit_queue_max_bytes: usize,
     /// Optional Unix socket path for system <-> user component IPC.
     pub user_socket_path: Option<String>,
     /// UIDs allowed to connect to the IPC socket. Empty means only the UID
@@ -78,6 +81,7 @@ impl Default for ModuleConfig {
             local_policy_path: None,
             local_overlays: Vec::new(),
             audit_queue_capacity: DEFAULT_AUDIT_QUEUE_CAPACITY,
+            audit_queue_max_bytes: DEFAULT_AUDIT_QUEUE_MAX_BYTES,
             user_socket_path: None,
             allowed_uids: Vec::new(),
             socket_gid: None,
@@ -110,6 +114,11 @@ impl ModuleConfig {
         if self.audit_queue_capacity == 0 {
             return Err(AiSandboxError::Config(
                 "audit_queue_capacity must be at least 1".to_string(),
+            ));
+        }
+        if self.audit_queue_max_bytes == 0 {
+            return Err(AiSandboxError::Config(
+                "audit_queue_max_bytes must be at least 1".to_string(),
             ));
         }
         if let Some(etag) = &self.policy_etag
@@ -153,6 +162,11 @@ pub const CONFIG_SCHEMA: &[u8] = br#"{
       "type": "integer",
       "minimum": 1,
       "default": 10000
+    },
+    "audit_queue_max_bytes": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 67108864
     },
     "user_socket_path": {
       "type": ["string", "null"]

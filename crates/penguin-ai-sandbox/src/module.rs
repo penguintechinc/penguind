@@ -4,10 +4,11 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use tokio::sync::{Mutex, RwLock, mpsc};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use penguin_sdk::{
@@ -30,9 +31,14 @@ use crate::policy::{
     EffectivePolicy, apply_managed_overlay, check_overlay_for_managed, compile_policy_input,
     compile_unmanaged_policy, resolve_fs_access,
 };
-use crate::store::{AuditEvent, AuditQueue, CachedPolicyState, SandboxInventory, SandboxRecord};
+use crate::store::{
+    AuditEvent, AuditQueue, CachedPolicyState, SandboxInventory, SandboxRecord,
+    validate_audit_event,
+};
 use crate::user_proxy::{AUDIT_CHANNEL_CAPACITY, SandboxEgressProxy, start_egress_proxy_counting};
 
+/// How long `stop` spends storing events the proxies had already queued.
+const AUDIT_DRAIN_DEADLINE: Duration = Duration::from_secs(5);
 const MODULE_NAME: &str = "penguin-ai-sandbox";
 const MODULE_VERSION: &str = "0.1.0";
 /// Secret written once a managed policy is accepted. Its presence keeps the
@@ -53,8 +59,10 @@ struct ModuleRuntime {
     state: Mutex<CachedPolicyState>,
     /// Shared with the blocking tasks that do its file I/O.
     audit_queue: Arc<Mutex<AuditQueue>>,
-    /// Events proxies could not hand to the audit sink.
-    audit_channel_dropped: Arc<AtomicU64>,
+    /// The queue's dropped-event counter, shared with the proxies.
+    audit_dropped: Arc<AtomicU64>,
+    /// Set when damaged audit metadata left losses uncounted.
+    audit_loss_unknown: bool,
     inventory: Mutex<SandboxInventory>,
     plugins: Mutex<PluginRegistry>,
     proxies: Mutex<HashMap<String, SandboxEgressProxy>>,
@@ -73,6 +81,8 @@ pub struct AiSandboxModule {
     runtime: OnceLock<Arc<ModuleRuntime>>,
     running: AtomicBool,
     cancel: Mutex<Option<CancellationToken>>,
+    /// Background tasks `stop` waits for.
+    tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl Default for AiSandboxModule {
@@ -88,6 +98,17 @@ impl AiSandboxModule {
             runtime: OnceLock::new(),
             running: AtomicBool::new(false),
             cancel: Mutex::new(None),
+            tasks: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Waits for the background tasks of a cancelled run.
+    async fn join_tasks(&self) {
+        let tasks = std::mem::take(&mut *self.tasks.lock().await);
+        for task in tasks {
+            if let Err(err) = task.await {
+                tracing::error!(error = %err, "ai-sandbox background task failed");
+            }
         }
     }
 
@@ -169,8 +190,12 @@ impl Module for AiSandboxModule {
                 }
             }
         }
-        let audit_queue = AuditQueue::load(&data_dir, config.audit_queue_capacity)
-            .map_err(|e| ModuleError::new(e.to_string()))?;
+        let audit_queue = AuditQueue::load_bounded(
+            &data_dir,
+            config.audit_queue_capacity,
+            config.audit_queue_max_bytes,
+        )
+        .map_err(|e| ModuleError::new(e.to_string()))?;
         let inventory =
             SandboxInventory::load(&data_dir).map_err(|e| ModuleError::new(e.to_string()))?;
         let plugins =
@@ -186,8 +211,9 @@ impl Module for AiSandboxModule {
             config,
             data_dir,
             state: Mutex::new(state),
+            audit_dropped: audit_queue.drop_counter(),
+            audit_loss_unknown: audit_queue.loss_unknown(),
             audit_queue: Arc::new(Mutex::new(audit_queue)),
-            audit_channel_dropped: Arc::default(),
             inventory: Mutex::new(inventory),
             plugins: Mutex::new(plugins),
             proxies: Mutex::new(HashMap::new()),
@@ -211,6 +237,7 @@ impl Module for AiSandboxModule {
             let mut guard = self.cancel.lock().await;
             if let Some(old) = guard.take() {
                 old.cancel();
+                self.join_tasks().await;
             }
             *guard = Some(cancel.clone());
         }
@@ -222,23 +249,19 @@ impl Module for AiSandboxModule {
         *rt.audit_tx.lock().await = Some(tx);
         let audit_rt = Arc::clone(&rt);
         let audit_cancel = cancel.clone();
-        tokio::spawn(async move {
+        let sink = tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = audit_cancel.cancelled() => break,
                     maybe_ev = rx.recv() => {
                         let Some(ev) = maybe_ev else { break };
-                        let decision = if ev.allowed { "allowed" } else { "denied" };
-                        audit_rt
-                            .metrics
-                            .egress_decisions_total
-                            .with_label_values(&[decision])
-                            .inc();
-                        enqueue_audit(&audit_rt, vec![ev]).await;
+                        record_proxy_event(&audit_rt, ev).await;
                     }
                 }
             }
+            drain_audit(&audit_rt, rx).await;
         });
+        self.tasks.lock().await.push(sink);
 
         if rt.config.auto_install_runtime && current_flags(&rt).auto_install {
             let install_rt = Arc::clone(&rt);
@@ -308,6 +331,7 @@ impl Module for AiSandboxModule {
                 proxy.stop();
             }
         }
+        self.join_tasks().await;
         Ok(())
     }
 
@@ -316,11 +340,8 @@ impl Module for AiSandboxModule {
         // Built before the locks below: it takes the same ones.
         let snap = build_policy_snapshot(rt).await;
         // Read and release the queue first: it may be waiting on the disk.
-        let (depth, dropped) = {
-            let q = rt.audit_queue.lock().await;
-            (q.len(), u64::from(q.dropped()))
-        };
-        let dropped = dropped + rt.audit_channel_dropped.load(Ordering::Relaxed);
+        let depth = rt.audit_queue.lock().await.len();
+        let dropped = rt.audit_dropped.load(Ordering::Relaxed);
         let st = rt.state.lock().await;
         let inv = rt.inventory.lock().await;
         let mut detail = HashMap::new();
@@ -353,6 +374,9 @@ impl Module for AiSandboxModule {
         );
         detail.insert("audit_queue_depth".to_string(), depth.to_string());
         detail.insert("audit_dropped".to_string(), dropped.to_string());
+        if rt.audit_loss_unknown {
+            detail.insert("audit_loss_unknown".to_string(), "true".to_string());
+        }
         if let Some(etag) = rt.config.policy_etag.as_ref().or(st.policy_etag.as_ref()) {
             detail.insert("applied_policy_etag".to_string(), etag.clone());
         }
@@ -386,6 +410,14 @@ impl Module for AiSandboxModule {
             return HealthReport {
                 level: HealthLevel::Degraded,
                 message: reason,
+                checked_at: SystemTime::now(),
+            };
+        }
+        if rt.audit_loss_unknown {
+            return HealthReport {
+                level: HealthLevel::Degraded,
+                message: "audit metadata was corrupt: an unknown number of events was lost"
+                    .to_string(),
                 checked_at: SystemTime::now(),
             };
         }
@@ -984,7 +1016,7 @@ impl IpcHandler for RuntimeIpcHandler {
                     sandbox_id.clone(),
                     Arc::clone(&self.rt.shared_policy),
                     audit_tx,
-                    Arc::clone(&self.rt.audit_channel_dropped),
+                    Arc::clone(&self.rt.audit_dropped),
                 )
                 .await
                 {
@@ -1106,16 +1138,22 @@ impl IpcHandler for RuntimeIpcHandler {
                         };
                     }
                 }
-                for ev in &events {
-                    let decision = if ev.allowed { "allowed" } else { "denied" };
-                    self.rt
-                        .metrics
-                        .egress_decisions_total
-                        .with_label_values(&[decision])
-                        .inc();
+                if let Some(field) = events.iter().find_map(|ev| validate_audit_event(ev).err()) {
+                    // The whole batch is refused, so all of it is lost.
+                    let lost = events.len() as u64;
+                    self.rt.audit_dropped.fetch_add(lost, Ordering::Relaxed);
+                    self.rt.metrics.audit_dropped_total.inc_by(lost);
+                    return IpcResponse::Error {
+                        message: format!("invalid audit event field: {field}"),
+                    };
                 }
-                enqueue_audit(&self.rt, events).await;
-                IpcResponse::Ok
+                for ev in &events {
+                    count_decision(&self.rt, ev);
+                }
+                match enqueue_audit(&self.rt, events).await {
+                    Ok(()) => IpcResponse::Ok,
+                    Err(message) => IpcResponse::Error { message },
+                }
             }
             IpcRequest::BrokerCall { request } => {
                 let snap = build_policy_snapshot(&self.rt).await;
@@ -1171,30 +1209,78 @@ impl IpcHandler for RuntimeIpcHandler {
     }
 }
 
+fn count_decision(rt: &ModuleRuntime, event: &AuditEvent) {
+    let decision = if event.allowed { "allowed" } else { "denied" };
+    rt.metrics
+        .egress_decisions_total
+        .with_label_values(&[decision])
+        .inc();
+}
+
+async fn record_proxy_event(rt: &ModuleRuntime, event: AuditEvent) {
+    count_decision(rt, &event);
+    // Failures are counted and logged by the writer; nobody awaits a reply.
+    let _ = enqueue_audit(rt, vec![event]).await;
+}
+
+/// Stores what the proxies had already queued, within a deadline, counting
+/// anything left behind.
+async fn drain_audit(rt: &ModuleRuntime, mut rx: mpsc::Receiver<AuditEvent>) {
+    rx.close();
+    let drain = async {
+        while let Some(event) = rx.recv().await {
+            record_proxy_event(rt, event).await;
+        }
+    };
+    if tokio::time::timeout(AUDIT_DRAIN_DEADLINE, drain)
+        .await
+        .is_err()
+    {
+        rt.audit_dropped
+            .fetch_add(rx.len() as u64, Ordering::Relaxed);
+    }
+    let queue = Arc::clone(&rt.audit_queue).lock_owned().await;
+    let flushed = tokio::task::spawn_blocking(move || queue.flush()).await;
+    if !matches!(flushed, Ok(Ok(()))) {
+        tracing::warn!(?flushed, "failed to persist the audit drop count");
+    }
+}
+
 /// Appends `events` to the audit queue on a blocking thread: a full queue
 /// rewrites and syncs its log, which must not stall the async runtime.
-async fn enqueue_audit(rt: &ModuleRuntime, events: Vec<AuditEvent>) {
+async fn enqueue_audit(rt: &ModuleRuntime, events: Vec<AuditEvent>) -> Result<(), String> {
     let mut queue = Arc::clone(&rt.audit_queue).lock_owned().await;
     let count = events.len() as u64;
     let written = tokio::task::spawn_blocking(move || {
         let before = queue.dropped();
+        let mut failure = None;
         for event in events {
             if let Err(err) = queue.push(event) {
                 tracing::warn!(error = %err, "failed to store audit event");
                 queue.record_lost();
+                failure = Some(format!("failed to store audit event: {err}"));
             }
         }
-        (queue.dropped().saturating_sub(before), queue.len())
+        if failure.is_some()
+            && let Err(err) = queue.flush()
+        {
+            tracing::warn!(error = %err, "failed to persist the audit drop count");
+        }
+        let dropped = queue.dropped().saturating_sub(before);
+        (dropped, queue.len(), failure)
     })
     .await;
     match written {
-        Ok((dropped, depth)) => {
+        Ok((dropped, depth, failure)) => {
             rt.metrics.audit_dropped_total.inc_by(u64::from(dropped));
             rt.metrics.audit_queue_depth.set(depth as i64);
+            failure.map_or(Ok(()), Err)
         }
         Err(err) => {
             tracing::error!(error = %err, "audit writer task failed");
+            rt.audit_dropped.fetch_add(count, Ordering::Relaxed);
             rt.metrics.audit_dropped_total.inc_by(count);
+            Err("audit writer failed".to_string())
         }
     }
 }
@@ -2677,5 +2763,118 @@ policy:
         );
         assert!(matches!(record.await.unwrap(), IpcResponse::Ok));
         assert!(!reader.join().unwrap().is_empty());
+    }
+
+    fn one_event(edit: impl FnOnce(&mut AuditEvent)) -> IpcRequest {
+        let IpcRequest::RecordAudit { mut events } = audit("s-audit", 1) else {
+            unreachable!()
+        };
+        edit(&mut events[0]);
+        IpcRequest::RecordAudit { events }
+    }
+
+    async fn detail(module: &AiSandboxModule, key: &str) -> Option<String> {
+        module.status().await.unwrap().detail.get(key).cloned()
+    }
+
+    #[tokio::test]
+    async fn record_audit_refuses_invalid_events_and_counts_them() {
+        let dir = TempDir::new().unwrap();
+        let module = module_with(&dir, &Arc::default(), "").await;
+        ipc(&module, register("s-audit", "claude")).await;
+        let bad: [fn(&mut AuditEvent); 9] = [
+            |e| e.event_id = "not-a-uuid".to_string(),
+            |e| e.event_id = "00000000-0000-4000-8000-00000000000A".to_string(),
+            |e| e.occurred_at = "yesterday".to_string(),
+            |e| e.occurred_at = "2126-12-26T10:00:00Z".to_string(),
+            |e| e.occurred_at = "2026-12-26T10:00\u{e9}+00:00".to_string(),
+            |e| e.port = 0,
+            |e| e.host = Some("h".repeat(256)),
+            |e| e.reason = Some("a\nb".to_string()),
+            |e| e.binary_path = Some("b".repeat(4097)),
+        ];
+        let total = bad.len();
+        for (n, edit) in bad.into_iter().enumerate() {
+            let resp = ipc(&module, one_event(edit)).await;
+            assert!(
+                matches!(resp, IpcResponse::Error { .. }),
+                "case {n}: {resp:?}"
+            );
+        }
+        assert_eq!(detail(&module, "audit_queue_depth").await.unwrap(), "0");
+        assert_eq!(
+            detail(&module, "audit_dropped").await.unwrap(),
+            total.to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn record_audit_reports_a_failed_write() {
+        let dir = TempDir::new().unwrap();
+        let module = module_with(&dir, &Arc::default(), "").await;
+        ipc(&module, register("s-audit", "claude")).await;
+        std::fs::create_dir(dir.path().join("audit_queue.jsonl")).unwrap();
+        let resp = ipc(&module, audit("s-audit", 1)).await;
+        assert!(matches!(resp, IpcResponse::Error { .. }), "{resp:?}");
+        assert_eq!(detail(&module, "audit_dropped").await.unwrap(), "1");
+    }
+
+    #[tokio::test]
+    async fn audit_queue_is_capped_by_total_bytes() {
+        let dir = TempDir::new().unwrap();
+        let module = module_with(&dir, &Arc::default(), "audit_queue_max_bytes: 2000\n").await;
+        ipc(&module, register("s-audit", "claude")).await;
+        ipc(&module, audit("s-audit", 100)).await;
+        let size = std::fs::metadata(dir.path().join("audit_queue.jsonl"))
+            .unwrap()
+            .len();
+        assert!(size <= 2000, "{size}");
+        assert_ne!(detail(&module, "audit_dropped").await.unwrap(), "0");
+        assert_ne!(detail(&module, "audit_queue_depth").await.unwrap(), "0");
+    }
+
+    #[tokio::test]
+    async fn stop_drains_queued_proxy_events() {
+        let dir = TempDir::new().unwrap();
+        let config = format!(
+            "auto_install_runtime: false\nuser_socket_path: \"{}\"\n",
+            dir.path().join("s.sock").display()
+        );
+        let module = module_with(&dir, &Arc::default(), &config).await;
+        module.start().await.unwrap();
+        let tx = module.rt().unwrap().audit_tx.lock().await.clone().unwrap();
+        let IpcRequest::RecordAudit { events } = audit("s-audit", 300) else {
+            unreachable!()
+        };
+        for event in events {
+            tx.try_send(event).unwrap();
+        }
+        module.stop().await.unwrap();
+        assert_eq!(detail(&module, "audit_queue_depth").await.unwrap(), "300");
+    }
+
+    #[tokio::test]
+    async fn corrupt_audit_meta_is_shown_degraded_and_does_not_refuse_sandboxes() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("audit_meta.json"), b"{oops").unwrap();
+        let config = format!(
+            "auto_install_runtime: false\nuser_socket_path: \"{}\"\n",
+            dir.path().join("s.sock").display()
+        );
+        // Twice: the loss stays visible after the file has been set aside.
+        for _ in 0..2 {
+            let module = module_with(&dir, &Arc::default(), &config).await;
+            module.start().await.unwrap();
+            let health = module.health().await;
+            assert_eq!(health.level, HealthLevel::Degraded);
+            assert!(health.message.contains("audit"), "{}", health.message);
+            assert_eq!(
+                detail(&module, "audit_loss_unknown").await.as_deref(),
+                Some("true")
+            );
+            assert!(policy_snapshot(&module).await.allow_new_sandboxes);
+            module.stop().await.unwrap();
+        }
+        assert!(dir.path().join("audit_meta.json.corrupt").exists());
     }
 }

@@ -1103,6 +1103,10 @@ pub fn now_utc_z() -> String {
 
 /// Parses an ISO-8601 timestamp with `Z` or `±hh:mm` offset into UNIX epoch seconds.
 pub fn parse_iso8601_utc_secs(s: &str) -> Option<i64> {
+    // The offset is sliced by byte position below.
+    if !s.is_ascii() || s.len() > 40 {
+        return None;
+    }
     let (dt, offset_secs) = if let Some(stripped) = s.strip_suffix('Z') {
         (stripped, 0i64)
     } else if s.len() >= 6 {
