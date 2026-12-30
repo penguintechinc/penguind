@@ -4,8 +4,10 @@
 //! Implements the exact contract from WaddleAI's `ai-sandbox-machine-api.md`
 //! and `2026-12-24-ai-sandbox-design.md`.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rand::RngCore;
@@ -221,6 +223,25 @@ pub struct LocalFilesystemInput {
     pub deny: Option<Vec<String>>,
 }
 
+impl LocalFilesystemInput {
+    /// Normalises every path, refusing relative paths and `..`.
+    fn normalized(self) -> Result<Self, AiSandboxError> {
+        let all = |list: Option<Vec<String>>| {
+            list.map(|l| {
+                l.iter()
+                    .map(|p| normalize_path(p))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()
+        };
+        Ok(Self {
+            read_only: all(self.read_only)?,
+            read_write: all(self.read_write)?,
+            deny: all(self.deny)?,
+        })
+    }
+}
+
 /// Resource ceilings in a local policy/overlay.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -251,10 +272,15 @@ pub fn check_overlay_for_managed(raw: &str) -> Vec<String> {
 
     collect_overlay_violations(&parsed, "", &mut violations);
 
-    if violations.is_empty()
-        && let Err(err) = serde_json::from_value::<LocalPolicyInput>(parsed)
-    {
-        violations.push(format!("unsupported overlay field: {err}"));
+    if violations.is_empty() {
+        match serde_json::from_value::<LocalPolicyInput>(parsed) {
+            Ok(input) => {
+                if let Some(Err(err)) = input.filesystem.map(LocalFilesystemInput::normalized) {
+                    violations.push(err.to_string());
+                }
+            }
+            Err(err) => violations.push(format!("unsupported overlay field: {err}")),
+        }
     }
 
     violations
@@ -317,13 +343,27 @@ pub fn apply_managed_overlay(
         out.network.endpoints = intersect_endpoints(&out.network.endpoints, eps);
     }
 
-    if let Some(fs) = &overlay.filesystem {
+    if let Some(fs) = overlay.filesystem {
+        let fs = fs.normalized()?;
         // Read-only protection is monotonic: an overlay may add read-only
         // paths (downgrading access) but can never drop a managed entry,
         // which may be the only thing protecting a read_write subtree.
         if let Some(ro) = &fs.read_only {
             let mut set: BTreeSet<String> = out.filesystem.read_only.iter().cloned().collect();
             for p in ro {
+                // A read-only entry also grants read access, so it must sit
+                // inside a tree the managed policy already grants.
+                let granted = managed
+                    .filesystem
+                    .read_only
+                    .iter()
+                    .chain(&managed.filesystem.read_write)
+                    .any(|m| path_covers(m, p, false));
+                if !granted {
+                    return Err(AiSandboxError::Policy(format!(
+                        "read_only path '{p}' is outside the paths the managed policy grants"
+                    )));
+                }
                 set.insert(p.clone());
             }
             out.filesystem.read_only = set.into_iter().collect();
@@ -419,6 +459,7 @@ pub fn compile_policy_input(input: LocalPolicyInput) -> Result<EffectivePolicy, 
         out.network.endpoints = eps;
     }
     if let Some(fs) = input.filesystem {
+        let fs = fs.normalized()?;
         if let Some(ro) = fs.read_only {
             out.filesystem.read_only = ro;
         }
@@ -489,11 +530,21 @@ fn intersect_endpoints(a: &[EndpointRule], b: &[EndpointRule]) -> Vec<EndpointRu
                         inter
                     }
                 };
+                // Every managed rule that overlaps this entry must agree,
+                // including wildcard rules the overlay did not list: the
+                // egress check can no longer see a rule that was dropped.
+                let managed_private = a
+                    .iter()
+                    .filter(|m| {
+                        m.port == ea.port
+                            && (host_matches(&m.host, &ea.host) || host_matches(&ea.host, &m.host))
+                    })
+                    .all(|m| m.allow_private);
                 out.push(EndpointRule {
                     host: ea.host.clone(),
                     port: ea.port,
                     binaries,
-                    allow_private: ea.allow_private && eb.allow_private,
+                    allow_private: managed_private && eb.allow_private,
                 });
             }
         }
@@ -730,92 +781,190 @@ pub enum FsAccess {
 /// - `deny` always wins.
 /// - Between `read_only` and `read_write`, the deepest matching path wins.
 /// - On equal depth, `read_only` wins.
-/// - `/` does not cover `~/...` paths (unexpanded `~/` is its own root).
+/// - Symlinks are resolved in the request and in every policy entry. A request
+///   that cannot be resolved (relative, `..`, `~` without a home directory,
+///   dangling or looping link, unreadable parent) is denied.
+/// - An entry nested inside another allow entry never grants access outside
+///   that enclosing entry, however its symlinks point. A redirected
+///   `read_only` entry still downgrades whatever it points at.
+/// - On macOS, `deny` and `read_only` match case-insensitively; grants match
+///   exactly, so a case mismatch refuses rather than allows.
 pub fn resolve_fs_access(
     policy: &EffectivePolicy,
     target_path: &str,
     home_dir: Option<&str>,
 ) -> FsAccess {
-    let target = normalize_policy_path(target_path, home_dir);
+    let fold = cfg!(target_os = "macos");
+    let home = match home_dir.map(normalize_path) {
+        Some(Ok(h)) if h.starts_with('/') => Some(h),
+        Some(_) => return FsAccess::Deny,
+        None => None,
+    };
+    let expand = |raw: &str| expand_home(&normalize_path(raw).ok()?, home.as_deref());
+    let Some(Ok(target)) = expand(target_path).map(|p| real_path(&p)) else {
+        return FsAccess::Deny;
+    };
 
-    for deny in &policy.filesystem.deny {
-        let d = normalize_policy_path(deny, home_dir);
-        if path_covers(&d, &target) {
+    for raw in &policy.filesystem.deny {
+        // A deny entry that cannot be applied refuses the request.
+        let Some(lexical) = expand(raw) else {
+            return FsAccess::Deny;
+        };
+        // An unresolvable entry denies its deepest resolvable ancestor.
+        let real = real_path(&lexical).unwrap_or_else(|ancestor| ancestor);
+        if path_covers(&lexical, &target, fold) || path_covers(&real, &target, fold) {
             return FsAccess::Deny;
         }
     }
 
+    struct Entry {
+        lexical: String,
+        real: Option<String>,
+        read_only: bool,
+    }
+    let mut entries = Vec::new();
+    let mut force_read_only = false;
+    let fs = &policy.filesystem;
+    let allow = fs.read_only.iter().map(|p| (p, true));
+    for (raw, read_only) in allow.chain(fs.read_write.iter().map(|p| (p, false))) {
+        match expand(raw) {
+            Some(lexical) => entries.push(Entry {
+                real: real_path(&lexical).ok(),
+                lexical,
+                read_only,
+            }),
+            // A protection that cannot be placed downgrades every grant.
+            None => force_read_only |= read_only,
+        }
+    }
+
     let mut best_ro: Option<usize> = None;
-    for ro in &policy.filesystem.read_only {
-        let p = normalize_policy_path(ro, home_dir);
-        if path_covers(&p, &target) {
-            let depth = path_depth(&p);
-            if best_ro.is_none_or(|d| depth > d) {
-                best_ro = Some(depth);
-            }
-        }
-    }
-
     let mut best_rw: Option<usize> = None;
-    for rw in &policy.filesystem.read_write {
-        let p = normalize_policy_path(rw, home_dir);
-        if path_covers(&p, &target) {
-            let depth = path_depth(&p);
-            if best_rw.is_none_or(|d| depth > d) {
-                best_rw = Some(depth);
-            }
-        }
-    }
-
-    match (best_ro, best_rw) {
-        (Some(ro_d), Some(rw_d)) => {
-            if rw_d > ro_d {
-                FsAccess::ReadWrite
+    let mut granted_ro = false;
+    for entry in &entries {
+        let real = entry.real.as_deref().unwrap_or(&entry.lexical);
+        let enclosing = entries
+            .iter()
+            .filter(|a| {
+                path_covers(&a.lexical, &entry.lexical, fold)
+                    && path_depth(&a.lexical) < path_depth(&entry.lexical)
+            })
+            .min_by_key(|a| path_depth(&a.lexical));
+        let may_grant = entry.real.is_some()
+            && enclosing.is_none_or(|a| {
+                a.real
+                    .as_deref()
+                    .is_some_and(|outer| path_covers(outer, real, false))
+            });
+        let depth = path_depth(real);
+        if may_grant && path_covers(real, &target, false) {
+            if entry.read_only {
+                granted_ro = true;
             } else {
-                FsAccess::ReadOnly
+                best_rw = best_rw.max(Some(depth));
             }
         }
-        (Some(_), None) => FsAccess::ReadOnly,
-        (None, Some(_)) => FsAccess::ReadWrite,
-        (None, None) => FsAccess::None,
+        if entry.read_only && path_covers(real, &target, fold) {
+            if may_grant {
+                best_ro = best_ro.max(Some(depth));
+            } else {
+                force_read_only = true;
+            }
+        }
+    }
+
+    match best_rw {
+        Some(rw) if force_read_only || best_ro.is_some_and(|ro| ro >= rw) => FsAccess::ReadOnly,
+        Some(_) => FsAccess::ReadWrite,
+        None if granted_ro => FsAccess::ReadOnly,
+        None => FsAccess::None,
     }
 }
 
-fn normalize_policy_path(raw: &str, home_dir: Option<&str>) -> String {
-    let expanded = if let Some(home) = home_dir {
-        if raw == "~" {
-            home.to_string()
-        } else if let Some(rest) = raw.strip_prefix("~/") {
-            format!("{}/{}", home.trim_end_matches('/'), rest)
-        } else {
-            raw.to_string()
-        }
+/// Normalises an absolute or `~`-rooted path: collapses `.` and repeated or
+/// trailing `/`, and refuses `..`, NUL and every other relative form.
+pub(crate) fn normalize_path(raw: &str) -> Result<String, AiSandboxError> {
+    let refuse = |why: &str| AiSandboxError::Policy(format!("path '{raw}' {why}"));
+    if raw.contains('\0') {
+        return Err(refuse("contains a NUL byte"));
+    }
+    let (root, rest) = if let Some(rest) = raw.strip_prefix('/') {
+        ("/", rest)
+    } else if raw == "~" {
+        ("~", "")
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        ("~", rest)
     } else {
-        raw.to_string()
+        return Err(refuse("must be absolute or start with '~/'"));
     };
-    if expanded.len() > 1 {
-        expanded.trim_end_matches('/').to_string()
-    } else {
-        expanded
+    let parts: Vec<&str> = rest
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .collect();
+    if parts.contains(&"..") {
+        return Err(refuse("must not contain '..'"));
     }
+    Ok(match (root, parts.is_empty()) {
+        (_, true) => root.to_string(),
+        ("/", false) => format!("/{}", parts.join("/")),
+        (_, false) => format!("~/{}", parts.join("/")),
+    })
 }
 
-fn path_covers(prefix: &str, target: &str) -> bool {
-    if prefix.starts_with("~/") != target.starts_with("~/") {
-        // Unexpanded `~/` is distinct from `/`.
-        if prefix == "/" && target.starts_with("~/") {
-            return false;
+/// Expands a normalised `~` path; `None` when no home directory is known.
+fn expand_home(path: &str, home: Option<&str>) -> Option<String> {
+    let Some(rest) = path.strip_prefix('~') else {
+        return Some(path.to_string());
+    };
+    let home = home?.trim_end_matches('/');
+    Some(match format!("{home}{rest}") {
+        p if p.is_empty() => "/".to_string(),
+        p => p,
+    })
+}
+
+/// Resolves every symlink in a normalised absolute path. Components that do
+/// not exist yet are kept as written, so new files can be checked. On failure
+/// (dangling or looping link, unreadable or non-directory parent) the error
+/// carries the deepest ancestor that did resolve.
+pub(crate) fn real_path(path: &str) -> Result<String, String> {
+    let mut current = PathBuf::from("/");
+    let mut parts = path.split('/').filter(|c| !c.is_empty());
+    let text = |p: &Path| p.to_str().map(str::to_string);
+    while let Some(part) = parts.next() {
+        let next = current.join(part);
+        match std::fs::canonicalize(&next) {
+            Ok(real) => current = real,
+            Err(_)
+                if std::fs::symlink_metadata(&next)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                current = next;
+                current.extend(parts.by_ref());
+            }
+            Err(_) => return Err(text(&current).unwrap_or_else(|| "/".to_string())),
         }
     }
-    if prefix == "/" {
+    text(&current).ok_or_else(|| "/".to_string())
+}
+
+/// Component-wise prefix test on normalised paths. `fold` compares
+/// case-insensitively.
+fn path_covers(prefix: &str, target: &str, fold: bool) -> bool {
+    let (prefix, target) = if fold {
+        (
+            Cow::Owned(prefix.to_lowercase()),
+            Cow::Owned(target.to_lowercase()),
+        )
+    } else {
+        (Cow::Borrowed(prefix), Cow::Borrowed(target))
+    };
+    if *prefix == *"/" {
         return target.starts_with('/');
     }
-    if target == prefix {
-        return true;
-    }
     target
-        .strip_prefix(prefix)
-        .is_some_and(|rest| rest.starts_with('/'))
+        .strip_prefix(&*prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 fn path_depth(path: &str) -> usize {
@@ -1215,5 +1364,224 @@ mod tests {
                 .read_only
                 .contains(&"/work/vendor".to_string())
         );
+    }
+
+    fn managed(yaml: &str) -> EffectivePolicy {
+        compile_unmanaged_policy(yaml).expect("test policy compiles")
+    }
+
+    #[test]
+    fn overlay_read_only_outside_managed_trees_is_rejected() {
+        let base = managed("filesystem:\n  read_write: [/work]\n  read_only: [/opt/ref]\n");
+        for bad in ["/", "/etc", "/etc/shadow", "/workx"] {
+            let ov = format!("filesystem:\n  read_only: [\"{bad}\"]\n");
+            let res = apply_managed_overlay(&base, &ov);
+            assert!(res.is_err(), "{bad} must be rejected, got {res:?}");
+        }
+        let out = apply_managed_overlay(
+            &base,
+            "filesystem:\n  read_only: [/work/vendor, /opt/ref, /opt/ref/a]\n",
+        )
+        .unwrap();
+        assert_eq!(resolve_fs_access(&out, "/etc/shadow", None), FsAccess::None);
+        assert_eq!(
+            resolve_fs_access(&out, "/work/vendor/a", None),
+            FsAccess::ReadOnly
+        );
+    }
+
+    #[test]
+    fn overlay_deny_adds_to_managed_deny() {
+        let base = managed("filesystem:\n  deny: [/a]\n");
+        let out = apply_managed_overlay(&base, "filesystem:\n  deny: [/b]\n").unwrap();
+        assert_eq!(
+            out.filesystem.deny,
+            vec!["/a".to_string(), "/b".to_string()]
+        );
+    }
+
+    #[test]
+    fn overlay_cannot_add_an_mcp_server() {
+        let base = managed("mcp_servers: [docs]\n");
+        assert!(apply_managed_overlay(&base, "mcp_servers: [docs, evil]\n").is_err());
+        let out = apply_managed_overlay(&base, "mcp_servers: []\n").unwrap();
+        assert!(out.mcp_servers.is_empty());
+    }
+
+    #[test]
+    fn overlay_resources_only_lower_ceilings() {
+        let base = managed("resources:\n  cpus: 4\n  mem_mib: 4096\n");
+        let higher =
+            apply_managed_overlay(&base, "resources:\n  cpus: 64\n  mem_mib: 999999\n").unwrap();
+        assert_eq!(higher.resources.cpus, 4);
+        assert_eq!(higher.resources.mem_mib, 4096);
+        let lower =
+            apply_managed_overlay(&base, "resources:\n  cpus: 2\n  mem_mib: 1024\n").unwrap();
+        assert_eq!(lower.resources.cpus, 2);
+        assert_eq!(lower.resources.mem_mib, 1024);
+    }
+
+    fn rule(host: &str, allow_private: bool) -> String {
+        format!("    - host: \"{host}\"\n      port: 443\n      allow_private: {allow_private}\n")
+    }
+
+    #[test]
+    fn surviving_endpoint_allow_private_is_anded_over_every_matching_managed_rule() {
+        let cases = [
+            // (managed rules, overlay entry)
+            (vec![("a.corp", false), ("*.corp", true)], "*.corp"),
+            (vec![("a.corp", true), ("*.corp", false)], "a.corp"),
+            (vec![("*.corp", true), ("*.x.corp", false)], "*.x.corp"),
+            (vec![("*.x.corp", false), ("*.corp", true)], "*.corp"),
+        ];
+        for (rules, survivor) in cases {
+            let mut yaml = "network:\n  endpoints:\n".to_string();
+            for (h, ap) in &rules {
+                yaml.push_str(&rule(h, *ap));
+            }
+            let ov = format!("network:\n  endpoints:\n{}", rule(survivor, true));
+            let out = apply_managed_overlay(&managed(&yaml), &ov).unwrap();
+            assert_eq!(out.network.endpoints.len(), 1, "{rules:?} {survivor}");
+            assert!(
+                !out.network.endpoints[0].allow_private,
+                "{rules:?} {survivor} must not allow private addresses"
+            );
+        }
+    }
+
+    #[test]
+    fn dot_dot_is_rejected_and_dot_and_double_slash_are_collapsed() {
+        for bad in ["/work/../etc", "~/a/..", "relative/path", "~user/x", ""] {
+            for key in ["read_only", "read_write", "deny"] {
+                let y = format!("filesystem:\n  {key}: [\"{bad}\"]\n");
+                assert!(
+                    compile_unmanaged_policy(&y).is_err(),
+                    "{key} {bad:?} must be rejected"
+                );
+                let base = managed("filesystem:\n  read_only: [/]\n");
+                assert!(
+                    apply_managed_overlay(&base, &y).is_err(),
+                    "overlay {key} {bad:?} must be rejected"
+                );
+            }
+        }
+        let p = managed("filesystem:\n  read_write: [\"//work/./a//\"]\n  deny: [\"~/./s/\"]\n");
+        assert_eq!(p.filesystem.read_write, vec!["/work/a".to_string()]);
+        assert_eq!(p.filesystem.deny, vec!["~/s".to_string()]);
+    }
+
+    #[test]
+    fn requests_are_normalised_and_unresolvable_requests_are_denied() {
+        let p =
+            managed("filesystem:\n  read_write: [/nonexistent-w]\n  deny: [/nonexistent-w/s]\n");
+        for denied in ["/nonexistent-w/../etc/passwd", "nonexistent-w/a", "~/a", ""] {
+            assert_eq!(
+                resolve_fs_access(&p, denied, None),
+                FsAccess::Deny,
+                "{denied:?}"
+            );
+        }
+        assert_eq!(
+            resolve_fs_access(&p, "//nonexistent-w/./s//key", None),
+            FsAccess::Deny
+        );
+        assert_eq!(
+            resolve_fs_access(&p, "//nonexistent-w/./new-file", None),
+            FsAccess::ReadWrite
+        );
+    }
+
+    #[test]
+    fn case_folding_is_applied_only_when_asked() {
+        assert!(path_covers("/Work/Secret", "/work/secret/k", true));
+        assert!(!path_covers("/Work/Secret", "/work/secret/k", false));
+        assert!(!path_covers("/work", "/workx", true));
+    }
+
+    #[cfg(unix)]
+    struct Tree {
+        _dir: tempfile::TempDir,
+        root: String,
+    }
+
+    #[cfg(unix)]
+    impl Tree {
+        fn new(dirs: &[&str]) -> Self {
+            let dir = tempfile::TempDir::new().unwrap();
+            let root = std::fs::canonicalize(dir.path()).unwrap();
+            for d in dirs {
+                std::fs::create_dir_all(root.join(d)).unwrap();
+            }
+            Self {
+                root: root.display().to_string(),
+                _dir: dir,
+            }
+        }
+        fn p(&self, rel: &str) -> String {
+            format!("{}/{rel}", self.root)
+        }
+        fn link(&self, target: &str, rel: &str) {
+            std::os::unix::fs::symlink(target, self.p(rel)).unwrap();
+        }
+        fn policy(&self, rw: &[&str], ro: &[&str], deny: &[&str]) -> EffectivePolicy {
+            let mut p = EffectivePolicy::default();
+            p.filesystem.read_write = rw.iter().map(|r| self.p(r)).collect();
+            p.filesystem.read_only = ro.iter().map(|r| self.p(r)).collect();
+            p.filesystem.deny = deny.iter().map(|r| self.p(r)).collect();
+            p
+        }
+        fn access(&self, p: &EffectivePolicy, rel: &str) -> FsAccess {
+            resolve_fs_access(p, &self.p(rel), None)
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_in_requests_are_resolved_before_matching() {
+        let t = Tree::new(&["work/prod", "secret", "outside"]);
+        t.link(&t.p("secret"), "work/to-secret");
+        t.link(&t.p("outside"), "work/to-outside");
+        t.link(&t.p("work/prod"), "work/alias");
+        t.link(&t.p("nowhere"), "work/dangling");
+        t.link(&t.p("work/loop"), "work/loop");
+        let p = t.policy(&["work"], &["work/prod"], &["secret"]);
+        assert_eq!(t.access(&p, "work/to-secret/key"), FsAccess::Deny);
+        assert_eq!(t.access(&p, "work/to-outside/f"), FsAccess::None);
+        assert_eq!(t.access(&p, "work/alias/f"), FsAccess::ReadOnly);
+        assert_eq!(t.access(&p, "work/dangling"), FsAccess::Deny);
+        assert_eq!(t.access(&p, "work/loop/f"), FsAccess::Deny);
+        assert_eq!(t.access(&p, "work/new"), FsAccess::ReadWrite);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_policy_entries_cannot_widen_access() {
+        let t = Tree::new(&["work/other", "secret", "real-deny", "outside"]);
+        // A deny entry that is itself a link protects the link's destination.
+        t.link(&t.p("real-deny"), "deny-link");
+        // Entries nested in a writable tree and pointed elsewhere.
+        t.link(&t.p("outside"), "work/prod");
+        t.link(&t.p("work/other"), "work/inside");
+        let p = t.policy(&["work"], &["work/prod", "work/inside"], &["deny-link"]);
+        let wide = t.policy(&["work", "real-deny"], &[], &["deny-link"]);
+        assert_eq!(t.access(&wide, "real-deny/k"), FsAccess::Deny);
+        assert_eq!(t.access(&p, "outside/f"), FsAccess::None);
+        assert_eq!(t.access(&p, "work/prod/f"), FsAccess::None);
+        assert_eq!(t.access(&p, "work/other/f"), FsAccess::ReadOnly);
+        // A redirected protection still downgrades a tree granted elsewhere.
+        let q = t.policy(&["work", "outside"], &["work/prod"], &[]);
+        assert_eq!(t.access(&q, "outside/f"), FsAccess::ReadOnly);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overlay_read_only_symlink_cannot_grant_what_managed_policy_does_not() {
+        let t = Tree::new(&["work", "secret"]);
+        t.link(&t.p("secret"), "work/link");
+        let base = t.policy(&[], &["work"], &[]);
+        let ov = format!("filesystem:\n  read_only: [\"{}\"]\n", t.p("work/link"));
+        let out = apply_managed_overlay(&base, &ov).unwrap();
+        assert_eq!(t.access(&out, "secret/shadow"), FsAccess::None);
+        assert_eq!(t.access(&out, "work/link/shadow"), FsAccess::None);
     }
 }

@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::AiSandboxError;
+use crate::policy::{normalize_path, real_path};
 use crate::store::write_atomic_private;
 
 /// Sensitive home subdirectories never exposed to OS-confined MCP servers.
@@ -115,6 +116,20 @@ pub fn validate_mcp_isolation_path(candidate: &str, label: &str) -> Result<(), A
     Ok(())
 }
 
+/// Normalises a requested path and, when absolute, resolves its symlinks, so
+/// the secret-path check sees what the sandbox would actually be granted.
+fn checked_mcp_path(candidate: &str, label: &str) -> Result<PathBuf, AiSandboxError> {
+    validate_mcp_isolation_path(candidate, label)?;
+    let mut path = normalize_path(candidate)?;
+    if path.starts_with('/') {
+        path = real_path(&path).map_err(|_| {
+            AiSandboxError::Policy(format!("{label} '{candidate}' cannot be resolved"))
+        })?;
+        validate_mcp_isolation_path(&path, label)?;
+    }
+    Ok(PathBuf::from(path))
+}
+
 /// Builds an OS-native confinement plan for an MCP server command.
 pub fn build_mcp_isolation_plan(
     mode: McpIsolationMode,
@@ -141,12 +156,12 @@ pub fn build_mcp_isolation_plan(
         rules_map.insert(PathBuf::from(d), false);
     }
     for p in extra_ro {
-        validate_mcp_isolation_path(p, "mcp ro path")?;
-        rules_map.entry(PathBuf::from(p)).or_insert(true);
+        let path = checked_mcp_path(p, "mcp ro path")?;
+        rules_map.entry(path).or_insert(true);
     }
     for p in extra_rw {
-        validate_mcp_isolation_path(p, "mcp rw path")?;
-        rules_map.insert(PathBuf::from(p), false);
+        let path = checked_mcp_path(p, "mcp rw path")?;
+        rules_map.insert(path, false);
     }
 
     let path_rules: Vec<McpPathRule> = rules_map
@@ -450,6 +465,31 @@ mod tests {
         let sbpl = plan.macos_seatbelt_profile.unwrap();
         assert!(sbpl.contains("/opt/docs"));
         assert!(sbpl.contains("*:443"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mcp_isolation_paths_are_normalised_and_resolved_before_checking() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join(".ssh")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join(".ssh"), dir.path().join("innocent")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("gone"), dir.path().join("dangling")).unwrap();
+        let root = dir.path().display().to_string();
+        for bad in [
+            format!("{root}/x/../.ssh"),
+            format!("{root}/innocent"),
+            format!("{root}/dangling"),
+            "relative/dir".to_string(),
+        ] {
+            let plan = build_mcp_isolation_plan(
+                McpIsolationMode::Os,
+                "linux",
+                std::slice::from_ref(&bad),
+                &[],
+                &[],
+            );
+            assert!(plan.is_err(), "{bad} must be refused");
+        }
     }
 
     #[test]
