@@ -82,21 +82,19 @@ async fn join_within(tasks: Vec<JoinHandle<()>>, deadline: Duration) {
 
 /// What `setup` installs on this machine.
 fn install_target(rt: &ModuleRuntime) -> Result<RuntimeTarget, AiSandboxError> {
-    let target = runtime_target_for(std::env::consts::OS, std::env::consts::ARCH)?;
     // A test installs the release its pin names, and never from the network.
     #[cfg(test)]
-    let target = match (rt.runtime.pin(), target) {
-        (Some(pin), RuntimeTarget::Linux { filename, .. }) => RuntimeTarget::Linux {
+    if let Some(pin) = rt.runtime.pin() {
+        return Ok(RuntimeTarget::Linux {
             release: pin.release,
             url: "http://127.0.0.1:1/unused".to_string(),
             sha256: pin.archive_sha256.clone().leak(),
-            filename,
-        },
-        (_, other) => other,
-    };
+            filename: "gvisor.tar.bz2",
+        });
+    }
     #[cfg(not(test))]
     let _ = rt;
-    Ok(target)
+    runtime_target_for(std::env::consts::OS, std::env::consts::ARCH)
 }
 
 /// Installs the runtime and the agent wrappers, one install at a time. Without
@@ -2233,6 +2231,11 @@ mod tests {
         module
     }
 
+    /// Quotes a filesystem path as a YAML double-quoted scalar (escapes Windows `\`).
+    fn yaml_path(path: &std::path::Path) -> String {
+        serde_json::to_string(&path.display().to_string()).expect("valid utf-8 test path")
+    }
+
     fn make_host(dir: &TempDir) -> Arc<TestHost> {
         Arc::new(TestHost {
             dir: dir.path().to_path_buf(),
@@ -2367,7 +2370,7 @@ policy:
         let dir = TempDir::new().unwrap();
         let bad_ov = dir.path().join("bad_overlay.yaml");
         std::fs::write(&bad_ov, "replace: true\n").unwrap();
-        let cfg = format!("local_overlays: [\"{}\"]\n", bad_ov.display());
+        let cfg = format!("local_overlays: [{}]\n", yaml_path(&bad_ov));
         let host2 = Arc::new(TestHost {
             dir: dir.path().to_path_buf(),
             secrets: Arc::new(TestSecrets::default()),
@@ -2627,9 +2630,9 @@ policy:
         let ov_path = dir.path().join("good_ov.yaml");
         std::fs::write(&ov_path, "resources:\n  cpus: 2\n").unwrap();
         let cfg = format!(
-            "local_overlays: [\"{}\"]\nauto_install_runtime: false\nuser_socket_path: \"{}\"\n",
-            ov_path.display(),
-            dir.path().join("s.sock").display()
+            "local_overlays: [{}]\nauto_install_runtime: false\nuser_socket_path: {}\n",
+            yaml_path(&ov_path),
+            yaml_path(&dir.path().join("s.sock"))
         );
 
         let host = Arc::new(TestHost {
@@ -3016,9 +3019,9 @@ policy:
         std::fs::write(&good, "version: 1\n").unwrap();
         std::fs::write(&bad, "not: [valid\n").unwrap();
         let cfg = format!(
-            "{MANAGED_CFG}local_overlays: [\"{}\", \"{}\"]\n",
-            good.display(),
-            bad.display()
+            "{MANAGED_CFG}local_overlays: [{}, {}]\n",
+            yaml_path(&good),
+            yaml_path(&bad)
         );
         let module = test_module(&dir);
         module.init(host_with(&dir, &secrets, &cfg)).await.unwrap();
@@ -3283,8 +3286,8 @@ policy:
                 std::fs::write(dir.path().join("policy_state.json"), b"{not json").unwrap();
             }
             let config = format!(
-                "{config}auto_install_runtime: false\nuser_socket_path: \"{}\"\n",
-                dir.path().join("s.sock").display()
+                "{config}auto_install_runtime: false\nuser_socket_path: {}\n",
+                yaml_path(&dir.path().join("s.sock"))
             );
             let module = module_with(&dir, &Arc::default(), &config).await;
             module.start().await.unwrap();
@@ -3358,7 +3361,7 @@ policy:
             let secrets = Arc::new(TestSecrets::default());
             let overlay = dir.path().join("narrow.yaml");
             std::fs::write(&overlay, "network:\n  endpoints: []\n").unwrap();
-            let config = format!("{MANAGED_CFG}local_overlays: [\"{}\"]\n", overlay.display());
+            let config = format!("{MANAGED_CFG}local_overlays: [{}]\n", yaml_path(&overlay));
             let first = module_with(&dir, &secrets, &config).await;
             assert!(
                 policy_snapshot(&first)
@@ -3629,8 +3632,8 @@ policy:
 
     async fn started(dir: &TempDir, extra: &str) -> AiSandboxModule {
         let config = format!(
-            "auto_install_runtime: false\nuser_socket_path: \"{}\"\n{extra}",
-            dir.path().join("s.sock").display()
+            "auto_install_runtime: false\nuser_socket_path: {}\n{extra}",
+            yaml_path(&dir.path().join("s.sock"))
         );
         let module = module_with(dir, &Arc::default(), &config).await;
         module.start().await.unwrap();
@@ -3677,7 +3680,7 @@ policy:
     async fn stop_ends_the_auto_install_it_started() {
         let dir = TempDir::new().unwrap();
         let sock = dir.path().join("u.sock");
-        let config = format!("user_socket_path: \"{}\"\n", sock.display());
+        let config = format!("user_socket_path: {}\n", yaml_path(&sock));
         let module = test_module(&dir);
         module
             .init(host_with(&dir, &Arc::default(), &config))
@@ -3897,7 +3900,7 @@ policy:
         let path = dir.path().join("policy.yaml");
         let good = "version: 1\nnetwork:\n  endpoints:\n    - host: a.example\n      port: 443\n";
         std::fs::write(&path, good).unwrap();
-        let config = format!("local_policy_path: \"{}\"\n", path.display());
+        let config = format!("local_policy_path: {}\n", yaml_path(&path));
         let module = module_with(&dir, &Arc::default(), &config).await;
         let hosts = |snap: &PolicySnapshot| snap.policy.network.endpoints.len();
         assert_eq!(hosts(&policy_snapshot(&module).await), 1);
@@ -3927,7 +3930,7 @@ policy:
     async fn policy_files_are_read_off_the_async_runtime() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("policy.yaml");
-        let config = format!("local_policy_path: \"{}\"\n", path.display());
+        let config = format!("local_policy_path: {}\n", yaml_path(&path));
         let module = module_with(&dir, &Arc::default(), &config).await;
         nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
         let writer = std::thread::spawn(move || {
@@ -4019,8 +4022,8 @@ policy:
         let dir = TempDir::new().unwrap();
         // The socket path is a directory, so bind fails.
         let config = format!(
-            "auto_install_runtime: false\nuser_socket_path: \"{}\"\n",
-            dir.path().display()
+            "auto_install_runtime: false\nuser_socket_path: {}\n",
+            yaml_path(dir.path())
         );
         let module = module_with(&dir, &Arc::default(), &config).await;
         module.start().await.unwrap();
@@ -4051,7 +4054,7 @@ policy:
         .unwrap();
         let module = started(
             &dir,
-            &format!("local_policy_path: \"{}\"\n", policy.display()),
+            &format!("local_policy_path: {}\n", yaml_path(&policy)),
         )
         .await;
         let (address, token) = proxy_of(ipc(&module, register("s-tight", "claude")).await);
@@ -4295,9 +4298,10 @@ policy:
         std::fs::write(&path, "version: 1\n").unwrap();
         let file = path.display().to_string();
         let config = format!(
-            "auto_install_runtime: false\nlocal_policy_path: \"{file}\"\n\
-             user_socket_path: \"{}\"\n",
-            dir.path().join("s.sock").display()
+            "auto_install_runtime: false\nlocal_policy_path: {}\n\
+             user_socket_path: {}\n",
+            yaml_path(&path),
+            yaml_path(&dir.path().join("s.sock"))
         );
         let module = module_with(&dir, &Arc::default(), &config).await;
         module.start().await.unwrap();
@@ -4317,7 +4321,7 @@ policy:
         let dir = TempDir::new().unwrap();
         let pipe = dir.path().join("overlay.yaml");
         nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
-        let config = format!("local_overlays: [\"{}\"]\n", pipe.display());
+        let config = format!("local_overlays: [{}]\n", yaml_path(&pipe));
         let module = module_with(&dir, &Arc::default(), &config).await;
         // Ends the read after the deadline of the bounded reads.
         let writer = std::thread::spawn(move || {
@@ -4390,8 +4394,8 @@ policy:
         // Old enough for an answer to be kept.
         tokio::time::sleep(Duration::from_millis(1100)).await;
         let config = format!(
-            "user_socket_path: \"{}\"\n",
-            dir.path().join("s.sock").display()
+            "user_socket_path: {}\n",
+            yaml_path(&dir.path().join("s.sock"))
         );
         let host = host_with(&dir, &Arc::default(), &config);
         module.init(host).await.unwrap();
@@ -4421,8 +4425,8 @@ policy:
             archive_sha256: file_sha256(&assets.join("gvisor.tar.bz2")).unwrap(),
         });
         let config = format!(
-            "runtime_asset_dir: \"{}\"\nauto_install_runtime: false\n",
-            assets.display()
+            "runtime_asset_dir: {}\nauto_install_runtime: false\n",
+            yaml_path(&assets)
         );
         let host = host_with(&dir, &Arc::default(), &config);
         module.init(host).await.unwrap();
@@ -4544,9 +4548,9 @@ policy:
         module.test_retry = Some(Duration::from_millis(50));
         std::fs::remove_file(&at).unwrap();
         let config = format!(
-            "runtime_asset_dir: \"{}\"\nuser_socket_path: \"{}\"\n",
-            assets.display(),
-            dir.path().join("s.sock").display()
+            "runtime_asset_dir: {}\nuser_socket_path: {}\n",
+            yaml_path(&assets),
+            yaml_path(&dir.path().join("s.sock"))
         );
         let off = Arc::new(AtomicBool::new(off_at_start));
         let inner = host_with(dir, &Arc::default(), &config);
@@ -4647,7 +4651,7 @@ policy:
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o777)).unwrap();
             // The test host's data directory holds `bin`, the default.
             let config = match configured {
-                true => format!("runtime_bin_dir: \"{}\"\n", bin.display()),
+                true => format!("runtime_bin_dir: {}\n", yaml_path(&bin)),
                 false => String::new(),
             };
             let host = host_with(&dir, &Arc::default(), &config);
@@ -4780,11 +4784,11 @@ policy:
         // Read-write for the whole real home, but its ~/.ssh is denied.
         let policy = root.join("policy.yaml");
         let yaml = format!(
-            "version: 1\nfilesystem:\n  read_write: [\"{}\"]\n  deny: [\"~/.ssh\"]\n",
-            real_home.display()
+            "version: 1\nfilesystem:\n  read_write: [{}]\n  deny: [\"~/.ssh\"]\n",
+            yaml_path(&real_home)
         );
         std::fs::write(&policy, yaml).unwrap();
-        let config = format!("local_policy_path: \"{}\"\n", policy.display());
+        let config = format!("local_policy_path: {}\n", yaml_path(&policy));
         let module = module_with(&dir, &Arc::default(), &config).await;
         let handler = RuntimeIpcHandler {
             rt: Arc::clone(module.rt().unwrap()),
@@ -4827,11 +4831,11 @@ policy:
         std::os::unix::fs::symlink(root.join("work/real"), root.join("work/link")).unwrap();
         let policy = root.join("policy.yaml");
         let yaml = format!(
-            "version: 1\nfilesystem:\n  read_only: [\"{}\"]\n",
-            root.join("work").display()
+            "version: 1\nfilesystem:\n  read_only: [{}]\n",
+            yaml_path(&root.join("work"))
         );
         std::fs::write(&policy, yaml).unwrap();
-        let config = format!("local_policy_path: \"{}\"\n", policy.display());
+        let config = format!("local_policy_path: {}\n", yaml_path(&policy));
         let module = module_with(&dir, &Arc::default(), &config).await;
         for (rel, access, resolved) in [
             ("work/link/f", "read_only", Some(root.join("work/real/f"))),
@@ -4926,8 +4930,8 @@ policy:
         let work = base.join("work");
         std::fs::create_dir(&work).unwrap();
         let config = format!(
-            "policy:\n  version: 1\n  mcp_servers: [docs]\n  filesystem:\n    read_write: [\"{}\"]\n",
-            work.display()
+            "policy:\n  version: 1\n  mcp_servers: [docs]\n  filesystem:\n    read_write: [{}]\n",
+            yaml_path(&work)
         );
         let module = module_with(&dir, &Arc::default(), &config).await;
         let plan = |rw: &std::path::Path, server: Option<&str>| IpcRequest::PlanMcpIsolation {
@@ -5167,8 +5171,8 @@ policy:
     async fn stop_drains_queued_proxy_events() {
         let dir = TempDir::new().unwrap();
         let config = format!(
-            "auto_install_runtime: false\nuser_socket_path: \"{}\"\n",
-            dir.path().join("s.sock").display()
+            "auto_install_runtime: false\nuser_socket_path: {}\n",
+            yaml_path(&dir.path().join("s.sock"))
         );
         let module = module_with(&dir, &Arc::default(), &config).await;
         module.start().await.unwrap();
@@ -5216,8 +5220,8 @@ policy:
         let dir = TempDir::new().unwrap();
         std::fs::write(dir.path().join("audit_meta.json"), b"{oops").unwrap();
         let config = format!(
-            "auto_install_runtime: false\nuser_socket_path: \"{}\"\n",
-            dir.path().join("s.sock").display()
+            "auto_install_runtime: false\nuser_socket_path: {}\n",
+            yaml_path(&dir.path().join("s.sock"))
         );
         // Twice: the loss stays visible after the file has been set aside.
         for _ in 0..2 {

@@ -4,7 +4,10 @@
 //! Implements the exact contract from WaddleAI's `ai-sandbox-machine-api.md`
 //! and `2026-12-24-ai-sandbox-design.md`.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
+#[cfg(unix)]
+use std::collections::VecDeque;
+#[cfg(unix)]
 use std::ffi::OsString;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
@@ -1137,6 +1140,7 @@ fn in_process_view(path: &Path) -> bool {
 /// checked. On failure (dangling or looping link, unreadable or non-directory
 /// parent, refused hop) the error carries the deepest ancestor that did
 /// resolve. Blocks on the filesystem: callers serving requests use `FsPool`.
+#[cfg(unix)]
 pub(crate) fn real_path(path: &str) -> Result<PathBuf, PathBuf> {
     let mut current = PathBuf::from("/");
     if path.len() > MAX_PATH_BYTES {
@@ -1191,6 +1195,42 @@ pub(crate) fn real_path(path: &str) -> Result<PathBuf, PathBuf> {
         }
     }
     Ok(current)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn real_path(path: &str) -> Result<PathBuf, PathBuf> {
+    if path.len() > MAX_PATH_BYTES {
+        return Err(PathBuf::from("/"));
+    }
+    let mut stack: Vec<&str> = Vec::new();
+    for part in path.split(['/', '\\']) {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            stack.pop();
+            continue;
+        }
+        let next = if stack.is_empty() {
+            format!("/{part}")
+        } else {
+            format!("/{}/{part}", stack.join("/"))
+        };
+        if in_process_view(Path::new(&next)) {
+            let parent = if stack.is_empty() {
+                "/".to_string()
+            } else {
+                format!("/{}", stack.join("/"))
+            };
+            return Err(PathBuf::from(parent));
+        }
+        stack.push(part);
+    }
+    if stack.is_empty() {
+        Ok(PathBuf::from("/"))
+    } else {
+        Ok(PathBuf::from(format!("/{}", stack.join("/"))))
+    }
 }
 
 /// Component-wise prefix test on normalised paths, comparing the OS bytes.

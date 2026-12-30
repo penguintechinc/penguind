@@ -857,7 +857,7 @@ fn activate(bin_dir: &Path, stage: &Path, name: &str) -> Result<(), AiSandboxErr
     let next = bin_dir.join(format!("{CURRENT_LINK}.tmp-{name}"));
     link_dir(&target, &next)?;
     if let Err(err) = fs::rename(&next, bin_dir.join(CURRENT_LINK)) {
-        let _ = fs::remove_file(&next);
+        let _ = remove_dir_link(&next);
         let _ = fs::remove_dir_all(releases.join(name));
         return Err(err.into());
     }
@@ -889,10 +889,26 @@ fn activate(bin_dir: &Path, stage: &Path, name: &str) -> Result<(), AiSandboxErr
     Ok(())
 }
 
+/// Removes a directory symlink created by [`link_dir`].
+fn remove_dir_link(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::remove_file(path)
+    }
+    #[cfg(windows)]
+    {
+        fs::remove_dir(path)
+    }
+}
+
 /// Removes a file, link or directory tree, noting why it could not.
 fn remove(path: &Path, failures: &mut Vec<String>) {
     let removed = match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
+        #[cfg(windows)]
+        Ok(meta) if std::os::windows::fs::FileTypeExt::is_symlink_dir(&meta.file_type()) => {
+            fs::remove_dir(path)
+        }
         Ok(_) => fs::remove_file(path),
         Err(err) => Err(err),
     };
@@ -1501,12 +1517,17 @@ mod tests {
         fs::write(stuck.join("file"), b"x").unwrap();
         set_mode(&stuck, 0o500).unwrap();
         let result = uninstall_runtime(&bin);
-        set_mode(&stuck, 0o700).unwrap();
         // Root removes it regardless.
         if !nix::unistd::geteuid().is_root() {
+            set_mode(&stuck, 0o700).unwrap();
             let err = result.unwrap_err().to_string();
             assert!(err.contains("release-stuck"), "{err}");
             assert_eq!(names(&bin.join(RELEASES_DIR)), ["release-stuck"]);
+        } else {
+            if stuck.exists() {
+                set_mode(&stuck, 0o700).unwrap();
+            }
+            result.unwrap();
         }
         assert!(!bin.join(CURRENT_LINK).exists());
     }

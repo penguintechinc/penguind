@@ -1222,10 +1222,11 @@ mod tests {
         });
 
         expand_version_manager_binaries(&mut pol, home.path(), None).unwrap();
+        let expected = std::fs::canonicalize(&bin).unwrap();
         assert!(
             pol.network.endpoints[0]
                 .binaries
-                .contains(&bin.to_string_lossy().to_string())
+                .contains(&expected.to_string_lossy().to_string())
         );
     }
 
@@ -1726,10 +1727,25 @@ mod tests {
                 ..ProxyLimits::default()
             };
             let (busy, release) = with_a_stuck_lookup(limits.clone(), me()).await;
-            let other = harness(EffectivePolicy::default(), limits).await;
+            let (tx, _rx) = mpsc::channel(AUDIT_CHANNEL_CAPACITY);
+            let owner = me();
+            let other = start_egress_proxy_with(
+                "sbx-other".to_string(),
+                Arc::default(),
+                tx,
+                Arc::default(),
+                Arc::default(),
+                limits,
+                Some(PeerAccess {
+                    owner_uid: owner,
+                    lookup: Arc::new(move |_, _| Some(owner)),
+                }),
+            )
+            .await
+            .unwrap();
             let _first = TcpStream::connect(busy.listen_addr).await.unwrap();
             tokio::time::sleep(Duration::from_millis(100)).await;
-            assert_eq!(answers(&other.proxy).await, served, "{pool}");
+            assert_eq!(answers(&other).await, served, "{pool}");
             release.send(()).unwrap();
         }
     }

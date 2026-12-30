@@ -861,13 +861,22 @@ mod tests {
         let _ = task.await;
     }
 
+    /// Temp directory whose path other UIDs can traverse (macOS `$TMPDIR` is 0700).
+    fn traversable_tempdir() -> TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new_in("/tmp").unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        dir
+    }
+
     #[tokio::test]
     async fn ipc_refuses_peer_outside_allowlist() {
-        let dir = TempDir::new().unwrap();
+        let dir = traversable_tempdir();
         let sock = dir.path().join("ai-sandbox.sock");
         let cancel = CancellationToken::new();
         let other = nix::unistd::geteuid().as_raw().wrapping_add(1);
         let task = start_server(&sock, BTreeSet::from([other]), cancel.clone()).await;
+        assert!(sock.exists(), "ipc server failed to bind");
 
         let result = send_ipc_request(&sock, &IpcRequest::GetPolicy).await;
         assert!(result.is_err(), "peer not in allowlist must be refused");
@@ -894,7 +903,7 @@ mod tests {
     #[tokio::test]
     async fn the_socket_is_open_to_its_owner_and_group_only() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = TempDir::new().unwrap();
+        let dir = traversable_tempdir();
         let sock = dir.path().join("ai-sandbox.sock");
         let _server = bind_ipc(&sock, BTreeSet::from([1]), None).unwrap();
         let mode = std::fs::metadata(&sock).unwrap().permissions().mode();
