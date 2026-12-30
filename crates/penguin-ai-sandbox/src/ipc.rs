@@ -46,7 +46,7 @@ pub enum IpcRequest {
         /// New state.
         state: String,
     },
-    /// Enqueue egress audit events for upload to WaddleAI.
+    /// Enqueue egress audit events into the bounded local audit queue.
     RecordAudit {
         /// Audit events to persist in the bounded queue.
         events: Vec<AuditEvent>,
@@ -83,7 +83,7 @@ pub struct PolicySnapshot {
     pub policy: EffectivePolicy,
     /// Policy-only SHA-256 hex digest (if managed).
     pub etag: Option<String>,
-    /// `true` when enrolled in managed mode, `false` in unmanaged mode.
+    /// `true` when the machine is in managed mode, `false` in unmanaged mode.
     pub managed: bool,
     /// `false` when stale beyond `max_stale_s` or revoked.
     pub allow_new_sandboxes: bool,

@@ -38,7 +38,7 @@ pub struct ModuleConfig {
     pub local_policy_path: Option<String>,
     /// Optional list of local overlay YAML/JSON file paths.
     pub local_overlays: Vec<String>,
-    /// Fallback staleness ceiling in seconds before WaddleAI supplies `max_stale_s`.
+    /// Staleness ceiling in seconds for the managed policy.
     pub max_stale_s: u64,
     /// Maximum number of queued audit events persisted on disk.
     pub audit_queue_capacity: usize,

@@ -17,7 +17,7 @@ pub enum AiSandboxError {
     #[error("policy error: {0}")]
     Policy(String),
 
-    /// Enrollment or machine API communication failure.
+    /// Installer or machine API communication failure.
     #[error("client error: {0}")]
     Client(String),
 

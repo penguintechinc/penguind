@@ -374,7 +374,7 @@ impl Module for AiSandboxModule {
             CommandSpec {
                 name: "status".to_string(),
                 use_line: "status".to_string(),
-                short: "Show enrollment, policy, and sandbox status".to_string(),
+                short: "Show policy and sandbox status".to_string(),
                 ..Default::default()
             },
             CommandSpec {
