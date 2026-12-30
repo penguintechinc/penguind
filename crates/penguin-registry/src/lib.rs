@@ -36,6 +36,8 @@ pub fn builtin_modules() -> BTreeMap<String, Factory> {
     );
     registry.insert("waddleai".to_string(), penguin_module_waddleai::factory);
     registry.insert("aa".to_string(), penguin_module_aa::factory);
+    registry.insert("gazer".to_string(), penguin_module_gazer::factory);
+    registry.insert("elder".to_string(), penguin_module_elder::factory);
     registry
 }
 
@@ -154,6 +156,44 @@ mod tests {
         assert_eq!(
             info.license_feature, "penguind.aa",
             "aa is an opt-in module gated behind the PostHog flag penguind.aa (default OFF)"
+        );
+    }
+
+    #[test]
+    fn gazer_is_registered_as_a_builtin() {
+        let registry = builtin_modules();
+        assert!(registry.contains_key("gazer"));
+    }
+
+    #[test]
+    fn gazer_factory_reports_its_own_identity_before_init() {
+        let registry = builtin_modules();
+        let factory = registry.get("gazer").expect("gazer registered");
+        let info = factory().info();
+        assert_eq!(info.name, "gazer");
+        assert_eq!(info.version, "1.0.0");
+        assert!(
+            info.license_feature.is_empty(),
+            "gazer is gated by the penguind.gazer PostHog flag inside init, not via license_feature; plan-gated endpoints surface HTTP 402 from hub-api"
+        );
+    }
+
+    #[test]
+    fn elder_is_registered_as_a_builtin() {
+        let registry = builtin_modules();
+        assert!(registry.contains_key("elder"));
+    }
+
+    #[test]
+    fn elder_factory_reports_its_own_identity_before_init() {
+        let registry = builtin_modules();
+        let factory = registry.get("elder").expect("elder registered");
+        let info = factory().info();
+        assert_eq!(info.name, "elder");
+        assert_eq!(info.version, "1.0.0");
+        assert!(
+            info.license_feature.is_empty(),
+            "elder is gated by the penguind.elder PostHog flag inside init (default OFF), not via license_feature"
         );
     }
 }

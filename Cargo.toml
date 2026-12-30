@@ -57,6 +57,14 @@ penguin-module-waddleai = { path = "crates/penguin-module-waddleai" }
 # WSS+TLS+JWT local edge, Code-Mode MCP, LSP, 5-harness hooks, and Tonic gRPC
 # client targeting WaddleAI's waddleai.assistant.v1.AssistantService.
 penguin-module-aa = { path = "crates/penguin-module-aa" }
+# gazer: Waddles streaming control plane client + module.
+gazer-client = { path = "crates/gazer-client" }
+penguin-module-gazer = { path = "crates/penguin-module-gazer" }
+# elder: Elder platform OIDC + issue client + module.
+elder-client = { path = "crates/elder-client" }
+penguin-module-elder = { path = "crates/penguin-module-elder" }
+# Shared HTTP/TLS client options across module clients.
+penguin-client-opts = { path = "crates/penguin-client-opts" }
 # ai-sandbox: local gVisor sandbox policy sync, audit queue, and egress proxy
 # companion to WaddleAI's /api/v1/ai-sandbox/* control plane. Completely
 # independent of penguin-module-waddleai (no crate dependency either way).

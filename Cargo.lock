@@ -1275,6 +1275,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "91622ff5e7162018101f2fea40d6ebf4a78bbe5a49736a2020649edf9693679e"
 
 [[package]]
+name = "elder-client"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "penguin-client-opts",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "webpki-roots",
+ "wiremock",
+]
+
+[[package]]
 name = "email_address"
 version = "0.2.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1636,6 +1654,20 @@ dependencies = [
  "memchr",
  "pin-project-lite",
  "slab",
+]
+
+[[package]]
+name = "gazer-client"
+version = "0.2.0"
+dependencies = [
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+ "webpki-roots",
+ "wiremock",
 ]
 
 [[package]]
@@ -3427,6 +3459,7 @@ dependencies = [
  "penguin-cli-core",
  "penguin-ipc",
  "penguin-proto",
+ "serde_json",
  "tokio",
  "tonic",
 ]
@@ -3476,6 +3509,14 @@ dependencies = [
  "serde",
  "serde_json",
  "tonic",
+]
+
+[[package]]
+name = "penguin-client-opts"
+version = "0.2.0"
+dependencies = [
+ "reqwest",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -3605,6 +3646,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -3648,6 +3690,62 @@ dependencies = [
  "uuid",
  "webpki-roots",
  "zeroize",
+]
+
+[[package]]
+name = "penguin-module-elder"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "elder-client",
+ "jsonschema",
+ "nix 0.30.1",
+ "penguin-client-opts",
+ "penguin-daemon",
+ "penguin-ipc",
+ "penguin-proto",
+ "penguin-sdk",
+ "penguin-secrets",
+ "penguin-telemetry",
+ "prometheus",
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tracing",
+ "url",
+ "wiremock",
+]
+
+[[package]]
+name = "penguin-module-gazer"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "gazer-client",
+ "jsonschema",
+ "nix 0.30.1",
+ "penguin-daemon",
+ "penguin-ipc",
+ "penguin-proto",
+ "penguin-sdk",
+ "penguin-secrets",
+ "penguin-telemetry",
+ "prometheus",
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tracing",
+ "wiremock",
 ]
 
 [[package]]
@@ -3789,6 +3887,8 @@ name = "penguin-registry"
 version = "0.2.0"
 dependencies = [
  "penguin-module-aa",
+ "penguin-module-elder",
+ "penguin-module-gazer",
  "penguin-module-squawk",
  "penguin-module-tobogganing",
  "penguin-module-waddleai",

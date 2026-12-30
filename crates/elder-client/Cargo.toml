@@ -1,0 +1,34 @@
+[package]
+name = "elder-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+# Elder API HTTP client. Default features stay off (see the root Cargo.toml
+# comment on the reqwest entry): TLS is wired manually with rustls +
+# webpki-roots on the workspace's aws-lc-rs provider, like gazer-client.
+reqwest = { workspace = true, features = ["query"] }
+rustls.workspace = true
+penguin-client-opts.workspace = true
+webpki-roots.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+async-trait.workspace = true
+# Reads the (unverified) `exp`/`type` claims of an Elder JWT to schedule a
+# refresh; never used to make an authorization decision.
+base64.workspace = true
+# Serialises concurrent token refreshes (Elder rotates the refresh token).
+tokio = { workspace = true, features = ["sync", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util", "macros", "rt"] }
+wiremock.workspace = true

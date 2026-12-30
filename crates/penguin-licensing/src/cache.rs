@@ -31,6 +31,23 @@ pub(crate) struct CacheFile {
     /// date-time crate just to store one number.
     #[serde(default)]
     pub(crate) fetched_at: i64,
+    /// Hex SHA-256 of the license key this cache was fetched for; a cache for
+    /// a different (rotated/removed) key is ignored. Never the raw key.
+    #[serde(default)]
+    pub(crate) key_hash: String,
+}
+
+/// Longest age at which a cached entitlement is still honoured (matches the
+/// 30-day no-contact staleness rule in the licensing standard).
+pub(crate) const MAX_CACHE_AGE_SECS: i64 = 30 * 24 * 60 * 60;
+
+/// Hex SHA-256 of `key`, used to bind a cache file to its license key.
+pub(crate) fn key_hash(key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(key.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Returns the on-disk cache file path inside `cache_dir`.
@@ -121,14 +138,48 @@ fn unique_tmp_path(cache_dir: &Path) -> PathBuf {
 /// error, corrupt or truncated JSON — is reported as `None` ("no cache"),
 /// never as an error: a bad cache on disk must not stop the daemon from
 /// starting, only make it start cold.
-pub(crate) fn load(cache_dir: &Path) -> Option<CacheFile> {
+///
+/// A cache bound to a different key, or older than [`MAX_CACHE_AGE_SECS`], is
+/// also "no cache".
+pub(crate) fn load(cache_dir: &Path, key: &str) -> Option<CacheFile> {
     let raw = fs::read(cache_path(cache_dir)).ok()?;
-    serde_json::from_slice(&raw).ok()
+    let file: CacheFile = serde_json::from_slice(&raw).ok()?;
+    if file.key_hash != key_hash(key) {
+        return None;
+    }
+    let now = unix_seconds(SystemTime::now());
+    if now.saturating_sub(file.fetched_at) > MAX_CACHE_AGE_SECS {
+        return None;
+    }
+    Some(file)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn now() -> i64 {
+        unix_seconds(SystemTime::now())
+    }
+
+    /// A cache for another key (rotation) or older than the max age is ignored.
+    #[test]
+    fn load_ignores_rotated_key_and_expired_cache() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mk = |age: i64| CacheFile {
+            tier: "pro".into(),
+            features: HashMap::new(),
+            fetched_at: now() - age,
+            key_hash: key_hash("old-key"),
+        };
+        persist(dir.path(), &mk(0)).expect("persist");
+        assert!(load(dir.path(), "old-key").is_some());
+        assert!(load(dir.path(), "new-key").is_none(), "rotated key");
+        persist(dir.path(), &mk(MAX_CACHE_AGE_SECS + 60)).expect("persist");
+        assert!(load(dir.path(), "old-key").is_none(), "expired");
+        let raw = fs::read_to_string(cache_path(dir.path())).expect("read");
+        assert!(!raw.contains("old-key"), "raw key never on disk");
+    }
 
     #[test]
     fn persist_then_load_round_trips() {
@@ -139,16 +190,17 @@ mod tests {
         let data = CacheFile {
             tier: "enterprise".to_string(),
             features,
-            fetched_at: 1_700_000_000,
+            fetched_at: now(),
+            key_hash: key_hash("k"),
         };
 
         persist(dir.path(), &data).expect("persist");
-        let loaded = load(dir.path()).expect("load");
+        let loaded = load(dir.path(), "k").expect("load");
 
         assert_eq!(loaded.tier, "enterprise");
         assert_eq!(loaded.features.get("penguin.squawk"), Some(&true));
         assert_eq!(loaded.features.get("penguin.off"), Some(&false));
-        assert_eq!(loaded.fetched_at, 1_700_000_000);
+        assert_eq!(loaded.fetched_at, data.fetched_at);
     }
 
     #[test]
@@ -167,14 +219,14 @@ mod tests {
     #[test]
     fn load_missing_file_returns_none_not_a_panic() {
         let dir = tempfile::tempdir().expect("tempdir");
-        assert!(load(dir.path()).is_none());
+        assert!(load(dir.path(), "k").is_none());
     }
 
     #[test]
     fn load_corrupt_file_returns_none_not_a_panic() {
         let dir = tempfile::tempdir().expect("tempdir");
         fs::write(cache_path(dir.path()), b"{not valid json").expect("write corrupt cache");
-        assert!(load(dir.path()).is_none());
+        assert!(load(dir.path(), "k").is_none());
     }
 
     #[test]
@@ -183,7 +235,7 @@ mod tests {
         // A syntactically valid JSON prefix cut off mid-object.
         fs::write(cache_path(dir.path()), b"{\"tier\": \"enterprise\", \"fea")
             .expect("write truncated cache");
-        assert!(load(dir.path()).is_none());
+        assert!(load(dir.path(), "k").is_none());
     }
 
     #[test]
@@ -211,7 +263,8 @@ mod tests {
                     let data = CacheFile {
                         tier: format!("tier-{i}"),
                         features: HashMap::new(),
-                        fetched_at: i,
+                        fetched_at: now() + i,
+                        key_hash: key_hash("k"),
                     };
                     persist(&path, &data).expect("persist");
                 })
@@ -223,7 +276,7 @@ mod tests {
 
         // Whichever write landed last, the cache file must be valid and
         // free of any leftover temp files.
-        assert!(load(&path).is_some());
+        assert!(load(&path, "k").is_some());
         let leftover_tmp = fs::read_dir(&path)
             .expect("read_dir")
             .filter_map(Result::ok)
