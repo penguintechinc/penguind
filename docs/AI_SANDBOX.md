@@ -172,12 +172,23 @@ from it. Nothing else written beside the runtime is trusted. The check refuses:
 - an extra entry in the release directory or `gvisor-bin`;
 - a link in place of any of them (`current` is the only link allowed);
 - `runtime_bin_dir`, or anything checked inside it, owned by someone other than
-  the module's user or root, or writable by group or others. Directories above
-  `runtime_bin_dir` are not checked.
+  the module's user or root, or writable by group or others. If
+  `runtime_bin_dir` is a link, the directory it leads to is judged the same way.
+  Directories above it are not checked.
+
+The default `runtime_bin_dir`, when it belongs to the module's user and is
+writable by group or others, is repaired at start and before an install. A
+configured one is left as it is: the refusal gives the `chmod go-w` command to
+run.
 
 It runs when the module starts, on every registration, after `setup` and every
-30 seconds. Files are hashed again only when their inode, size, mtime, ctime,
-mode or owner changed. `status` and `health` show the last result.
+30 seconds. A pass or a mismatch is remembered while the inode, size, mtime,
+ctime, mode and owner of the files stay the same, except for files changed in
+the last second; an install always hashes again. A check that could not be
+carried out (an I/O error, no `tar`, a full temporary directory) refuses
+registrations but says nothing about the runtime: it is not remembered as a
+mismatch and does not cause a reinstall, and it is made again on the next
+request, at most every 5 seconds. `status` and `health` show the last result.
 
 **Sandboxes already registered when a check fails are left running.** Their
 proxies keep enforcing the current policy; only new registrations are refused,
