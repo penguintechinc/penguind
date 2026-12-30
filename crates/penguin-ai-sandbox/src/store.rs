@@ -100,7 +100,8 @@ struct AuditMetaDisk {
 /// Bounded on-disk audit event queue that survives daemon restarts.
 ///
 /// Uses an append-only JSONL log (`audit_queue.jsonl`) for O(1) `push`
-/// operations and compacts only on `ack_batch` or capacity eviction.
+/// operations. Compacts only when capacity is reached, evicting a block of
+/// the oldest events at once, and when load trims or skips lines.
 #[derive(Debug)]
 pub struct AuditQueue {
     log_path: PathBuf,
@@ -117,14 +118,17 @@ impl AuditQueue {
         let log_path = dir.join("audit_queue.jsonl");
         let meta_path = dir.join("audit_meta.json");
 
+        // A corrupt meta file is refused: its dropped count cannot be recovered,
+        // so silently resetting it would under-report loss.
         let mut meta: AuditMetaDisk = if meta_path.exists() {
             let bytes = fs::read(&meta_path)?;
-            serde_json::from_slice(&bytes).unwrap_or_default()
+            serde_json::from_slice(&bytes)?
         } else {
             AuditMetaDisk::default()
         };
 
         let mut events = VecDeque::new();
+        let mut skipped_any = false;
         if log_path.exists() {
             let raw = fs::read_to_string(&log_path)?;
             for line in raw.lines() {
@@ -132,13 +136,18 @@ impl AuditQueue {
                 if trimmed.is_empty() {
                     continue;
                 }
-                if let Ok(ev) = serde_json::from_str::<AuditEvent>(trimmed) {
-                    events.push_back(ev);
+                match serde_json::from_str::<AuditEvent>(trimmed) {
+                    Ok(ev) => events.push_back(ev),
+                    // Unreadable lines are lost events and count as dropped.
+                    Err(_) => {
+                        meta.dropped = meta.dropped.saturating_add(1).min(i32::MAX as u32);
+                        skipped_any = true;
+                    }
                 }
             }
         }
 
-        let mut trimmed_any = false;
+        let mut trimmed_any = skipped_any;
         while events.len() > cap {
             events.pop_front();
             meta.dropped = meta.dropped.saturating_add(1).min(i32::MAX as u32);
@@ -162,8 +171,14 @@ impl AuditQueue {
     /// only when at capacity. Returns `true` if an old event was dropped.
     pub fn push(&mut self, event: AuditEvent) -> Result<bool, AiSandboxError> {
         if self.events.len() >= self.capacity {
-            self.events.pop_front();
-            self.dropped = self.dropped.saturating_add(1).min(i32::MAX as u32);
+            // Evict a block of the oldest events so the full-log rewrite below
+            // happens once per block rather than once per event.
+            let block = (self.capacity / 10).max(1);
+            for _ in 0..block {
+                if self.events.pop_front().is_some() {
+                    self.dropped = self.dropped.saturating_add(1).min(i32::MAX as u32);
+                }
+            }
             self.events.push_back(event);
             self.compact()?;
             return Ok(true);
@@ -181,7 +196,7 @@ impl AuditQueue {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+            f.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
         f.write_all(&line)?;
         self.events.push_back(event);
@@ -215,29 +230,6 @@ impl AuditQueue {
             batch.push(ev.clone());
         }
         (batch, self.dropped)
-    }
-
-    /// Removes `count` acknowledged events from the front, resets `dropped` to
-    /// `0` (unless `preserve_dropped` is true, e.g. when discarding a `400`-rejected
-    /// malformed batch), and compacts the on-disk log.
-    pub fn ack_batch(&mut self, count: usize) -> Result<(), AiSandboxError> {
-        let remove_n = count.min(self.events.len());
-        for _ in 0..remove_n {
-            self.events.pop_front();
-        }
-        self.dropped = 0;
-        self.compact()
-    }
-
-    /// Discards `count` permanently-rejected events (`400 Invalid request field`)
-    /// so one bad event cannot block the rest of the queue, counting them as dropped.
-    pub fn drop_rejected_batch(&mut self, count: usize) -> Result<(), AiSandboxError> {
-        let remove_n = count.min(self.events.len());
-        for _ in 0..remove_n {
-            self.events.pop_front();
-            self.dropped = self.dropped.saturating_add(1).min(i32::MAX as u32);
-        }
-        self.compact()
     }
 
     /// Current number of queued events.
@@ -389,7 +381,7 @@ pub(crate) fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), AiSa
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+            f.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
         f.write_all(bytes)?;
         f.sync_all()?;
@@ -441,5 +433,36 @@ mod tests {
         assert_eq!(dropped, 1);
         assert_eq!(batch.len(), 2);
         assert_eq!(batch[0].event_id, "00000000-0000-4000-8000-000000000002");
+    }
+
+    #[test]
+    fn audit_queue_evicts_in_blocks_at_capacity() {
+        let dir = TempDir::new().unwrap();
+        let mut q = AuditQueue::load(dir.path(), 20).unwrap();
+        for i in 1..=20u32 {
+            q.push(sample_event(&format!("00000000-0000-4000-8000-{i:012}")))
+                .unwrap();
+        }
+        // One push past capacity evicts a block (capacity / 10 = 2), so the
+        // full-log rewrite is amortised over many pushes.
+        q.push(sample_event("00000000-0000-4000-8000-000000000021"))
+            .unwrap();
+        assert_eq!(q.len(), 19);
+        assert_eq!(q.dropped(), 2);
+    }
+
+    #[test]
+    fn audit_queue_counts_corrupt_lines_as_dropped() {
+        let dir = TempDir::new().unwrap();
+        let good =
+            serde_json::to_string(&sample_event("00000000-0000-4000-8000-000000000001")).unwrap();
+        fs::write(
+            dir.path().join("audit_queue.jsonl"),
+            format!("{good}\n{{not json\n"),
+        )
+        .unwrap();
+        let q = AuditQueue::load(dir.path(), 10).unwrap();
+        assert_eq!(q.len(), 1);
+        assert_eq!(q.dropped(), 1);
     }
 }
