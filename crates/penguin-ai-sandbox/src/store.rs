@@ -74,10 +74,11 @@ impl CachedPolicyState {
     /// if the file does not exist yet.
     pub fn load(dir: &Path) -> Result<Self, AiSandboxError> {
         let path = dir.join("policy_state.json");
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        let bytes = fs::read(&path)?;
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e.into()),
+        };
         let state: Self = serde_json::from_slice(&bytes)?;
         Ok(state)
     }

@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use penguin_sdk::{
     CommandResult, CommandSpec, FlagSpec, FlagType, HealthLevel, HealthReport, HostServices,
-    Module, ModuleError, ModuleInfo, ModuleState, Status, SystemBroker,
+    Module, ModuleError, ModuleInfo, ModuleState, SecretError, Status, SystemBroker,
 };
 
 use crate::broker::CoreSystemBroker;
@@ -27,14 +27,17 @@ use crate::ipc::{IpcHandler, IpcRequest, IpcResponse, PolicySnapshot};
 use crate::metrics::AiSandboxMetrics;
 use crate::plugins::{PluginManifest, PluginRegistry, build_mcp_isolation_plan};
 use crate::policy::{
-    EffectivePolicy, apply_managed_overlay, check_overlay_for_managed, compile_unmanaged_policy,
-    resolve_fs_access,
+    EffectivePolicy, apply_managed_overlay, check_overlay_for_managed, compile_policy_input,
+    compile_unmanaged_policy, resolve_fs_access,
 };
 use crate::store::{AuditEvent, AuditQueue, CachedPolicyState, SandboxInventory, SandboxRecord};
 use crate::user_proxy::{SandboxEgressProxy, start_egress_proxy};
 
 const MODULE_NAME: &str = "penguin-ai-sandbox";
 const MODULE_VERSION: &str = "0.1.0";
+/// Secret written once a managed policy is accepted. Its presence keeps the
+/// machine managed even if the policy state file is later removed.
+const MANAGED_MARKER_KEY: &str = "managed_marker";
 
 /// Constructs an uninitialized [`AiSandboxModule`] for `penguin-sdk` registries.
 pub fn factory() -> Box<dyn Module> {
@@ -53,6 +56,12 @@ struct ModuleRuntime {
     audit_tx: Mutex<Option<mpsc::UnboundedSender<AuditEvent>>>,
     metrics: AiSandboxMetrics,
     host: Arc<dyn HostServices>,
+    /// True when a managed marker or persisted managed state exists.
+    managed_on_disk: bool,
+    /// True when this machine is governed by a managed policy.
+    managed: bool,
+    /// Set when policy state could not be read; new sandboxes are refused.
+    state_error: Option<String>,
 }
 
 /// The `penguin-ai-sandbox` system module.
@@ -103,8 +112,42 @@ impl Module for AiSandboxModule {
         let data_dir = host.data_dir();
         std::fs::create_dir_all(&data_dir).map_err(|e| ModuleError::new(e.to_string()))?;
 
-        let state =
-            CachedPolicyState::load(&data_dir).map_err(|e| ModuleError::new(e.to_string()))?;
+        let (mut state, mut state_error) = match CachedPolicyState::load(&data_dir) {
+            Ok(state) => (state, None),
+            Err(e) => (
+                CachedPolicyState::default(),
+                Some(format!("policy state unreadable: {e}")),
+            ),
+        };
+        let marker_present = match host.secrets().get(MANAGED_MARKER_KEY).await {
+            Ok(_) => true,
+            Err(SecretError::NotFound) => false,
+            Err(e) => {
+                state_error.get_or_insert(format!("managed marker unreadable: {e}"));
+                false
+            }
+        };
+        let managed_on_disk = marker_present || state.is_managed();
+        let managed =
+            managed_on_disk || config.policy.is_some() || config.mode == SandboxMode::Managed;
+        if managed && state_error.is_none() {
+            // Persist the managed fact before serving; a config policy that is
+            // invalid is not stored, so the last good one stays in effect.
+            if let Some(input) = config.policy.clone()
+                && let Ok(policy) = compile_policy_input(input)
+            {
+                state.policy = Some(policy);
+                state.policy_etag = config.policy_etag.clone();
+            }
+            state.managed = true;
+            state
+                .save(&data_dir)
+                .map_err(|e| ModuleError::new(e.to_string()))?;
+            host.secrets()
+                .set(MANAGED_MARKER_KEY, b"1")
+                .await
+                .map_err(|e| ModuleError::new(format!("failed to store managed marker: {e}")))?;
+        }
         let audit_queue = AuditQueue::load(&data_dir, config.audit_queue_capacity)
             .map_err(|e| ModuleError::new(e.to_string()))?;
         let inventory =
@@ -130,6 +173,9 @@ impl Module for AiSandboxModule {
             audit_tx: Mutex::new(None),
             metrics,
             host,
+            managed_on_disk,
+            managed,
+            state_error,
         });
         let snap = build_policy_snapshot(&rt).await;
         *rt.shared_policy.write().await = snap.policy;
@@ -248,7 +294,7 @@ impl Module for AiSandboxModule {
         let mut detail = HashMap::new();
         let rt_status = inspect_runtime(&runtime_bin_dir(rt));
         let flags = current_flags(rt);
-        detail.insert("managed".to_string(), st.is_managed().to_string());
+        detail.insert("managed".to_string(), rt.managed.to_string());
         detail.insert(
             "plugins_enabled".to_string(),
             (rt.config.plugins_enabled && flags.plugins).to_string(),
@@ -299,7 +345,7 @@ impl Module for AiSandboxModule {
                 checked_at: SystemTime::now(),
             };
         }
-        let managed = rt.state.lock().await.is_managed();
+        let managed = rt.managed;
         let rt_status = inspect_runtime(&runtime_bin_dir(rt));
         if !rt_status.installed {
             return HealthReport {
@@ -986,12 +1032,32 @@ async fn build_policy_snapshot(rt: &ModuleRuntime) -> PolicySnapshot {
         }
     }
 
-    if !st_snap.is_managed() && rt.config.mode != SandboxMode::Managed {
+    if let Some(err) = &rt.state_error {
+        return PolicySnapshot {
+            policy: EffectivePolicy::default(),
+            etag: None,
+            managed: true,
+            allow_new_sandboxes: false,
+            deny_reason: Some(format!("{err}; refusing new sandboxes")),
+            stop_sandbox_ids: stop_ids.into_iter().collect(),
+        };
+    }
+    if rt.managed_on_disk && rt.config.mode == SandboxMode::Unmanaged {
+        return PolicySnapshot {
+            policy: st_snap.policy.clone().unwrap_or_default(),
+            etag: None,
+            managed: true,
+            allow_new_sandboxes: false,
+            deny_reason: Some(
+                "mode is unmanaged but this machine is under a managed policy; refusing new sandboxes"
+                    .to_string(),
+            ),
+            stop_sandbox_ids: stop_ids.into_iter().collect(),
+        };
+    }
+    if !rt.managed {
         let flags = current_flags(rt);
-        let mut policy = if let Some(hub_policy) = &rt.config.policy {
-            let raw = serde_json::to_string(hub_policy).unwrap_or_default();
-            compile_unmanaged_policy(&raw).unwrap_or_default()
-        } else if let Some(path) = &rt.config.local_policy_path {
+        let mut policy = if let Some(path) = &rt.config.local_policy_path {
             match std::fs::read_to_string(path)
                 .map_err(|e| AiSandboxError::Policy(e.to_string()))
                 .and_then(|raw| compile_unmanaged_policy(&raw))
@@ -1024,7 +1090,7 @@ async fn build_policy_snapshot(rt: &ModuleRuntime) -> PolicySnapshot {
                     return PolicySnapshot {
                         policy: EffectivePolicy::default(),
                         etag: None,
-                        managed: rt.config.policy.is_some(),
+                        managed: false,
                         allow_new_sandboxes: false,
                         deny_reason: Some(format!("overlay '{ov}' rejected: {err}")),
                         stop_sandbox_ids: stop_ids.into_iter().collect(),
@@ -1035,23 +1101,32 @@ async fn build_policy_snapshot(rt: &ModuleRuntime) -> PolicySnapshot {
         return PolicySnapshot {
             policy,
             etag: None,
-            managed: rt.config.policy.is_some(),
+            managed: false,
             allow_new_sandboxes: true,
             deny_reason: None,
             stop_sandbox_ids: stop_ids.into_iter().collect(),
         };
     }
 
-    // Managed mode: refuse until a managed policy has been applied.
-    let (mut allow_new, mut deny_reason) = match &st_snap.policy {
-        Some(_) => (true, None),
+    // Managed: the config policy is authoritative. The last good persisted
+    // policy keeps running sandboxes covered while the config is unusable.
+    let last_good = st_snap.policy.clone().unwrap_or_default();
+    let (mut allow_new, mut deny_reason, mut policy) = match &rt.config.policy {
+        Some(input) => match compile_policy_input(input.clone()) {
+            Ok(p) => (true, None, p),
+            Err(e) => (
+                false,
+                Some(format!("managed policy invalid: {e}")),
+                last_good,
+            ),
+        },
         None => (
             false,
-            Some("managed policy has not been applied yet".to_string()),
+            Some("managed policy missing from module config; refusing new sandboxes".to_string()),
+            last_good,
         ),
     };
 
-    let mut policy = st_snap.policy.clone().unwrap_or_default();
     for ov in &rt.config.local_overlays {
         match std::fs::read_to_string(ov)
             .map_err(|e| AiSandboxError::Policy(e.to_string()))
@@ -1068,7 +1143,11 @@ async fn build_policy_snapshot(rt: &ModuleRuntime) -> PolicySnapshot {
 
     PolicySnapshot {
         policy,
-        etag: st_snap.policy_etag.clone(),
+        etag: rt
+            .config
+            .policy_etag
+            .clone()
+            .or(st_snap.policy_etag.clone()),
         managed: true,
         allow_new_sandboxes: allow_new,
         deny_reason,
@@ -1647,5 +1726,101 @@ policy:
             .await
             .unwrap_err();
         assert!(err.to_string().contains("managed policy"), "{err}");
+    }
+
+    fn host_with(dir: &TempDir, secrets: &Arc<TestSecrets>, config: &str) -> Arc<TestHost> {
+        Arc::new(TestHost {
+            dir: dir.path().to_path_buf(),
+            secrets: Arc::clone(secrets),
+            metrics: Arc::new(TestMetrics {
+                registry: prometheus::Registry::new(),
+            }),
+            config: config.as_bytes().to_vec(),
+        })
+    }
+
+    async fn policy_snapshot(module: &AiSandboxModule) -> PolicySnapshot {
+        let res = module
+            .dispatch(
+                &["policy".to_string(), "show".to_string()],
+                &HashMap::new(),
+                &[],
+            )
+            .await
+            .unwrap();
+        serde_json::from_slice(&res.json).unwrap()
+    }
+
+    const MANAGED_CFG: &str = "policy:\n  version: 1\n  network:\n    endpoints:\n      - host: api.github.com\n        port: 443\n        binaries: [\"/usr/bin/git\"]\n";
+
+    #[tokio::test]
+    async fn managed_marker_survives_a_missing_state_file() {
+        let dir = TempDir::new().unwrap();
+        let secrets = Arc::new(TestSecrets::default());
+        let first = AiSandboxModule::new();
+        first
+            .init(host_with(&dir, &secrets, MANAGED_CFG))
+            .await
+            .unwrap();
+        assert!(policy_snapshot(&first).await.allow_new_sandboxes);
+
+        // Deleting the state file must not turn the machine back into an
+        // unmanaged one, and the managed policy is no longer in config.
+        std::fs::remove_file(dir.path().join("policy_state.json")).unwrap();
+        let second = AiSandboxModule::new();
+        second.init(host_with(&dir, &secrets, "")).await.unwrap();
+        let snap = policy_snapshot(&second).await;
+        assert!(!snap.allow_new_sandboxes);
+        assert!(snap.managed);
+        assert!(snap.deny_reason.unwrap().contains("managed policy"));
+    }
+
+    #[tokio::test]
+    async fn corrupt_state_file_refuses_new_sandboxes_with_a_reason() {
+        let dir = TempDir::new().unwrap();
+        let secrets = Arc::new(TestSecrets::default());
+        std::fs::write(dir.path().join("policy_state.json"), b"{not json").unwrap();
+        let module = AiSandboxModule::new();
+        module.init(host_with(&dir, &secrets, "")).await.unwrap();
+        let snap = policy_snapshot(&module).await;
+        assert!(!snap.allow_new_sandboxes);
+        assert!(snap.deny_reason.unwrap().contains("unreadable"));
+    }
+
+    #[tokio::test]
+    async fn unmanaged_mode_on_a_managed_machine_refuses_new_sandboxes() {
+        let dir = TempDir::new().unwrap();
+        let secrets = Arc::new(TestSecrets::default());
+        let first = AiSandboxModule::new();
+        first
+            .init(host_with(&dir, &secrets, MANAGED_CFG))
+            .await
+            .unwrap();
+        let second = AiSandboxModule::new();
+        second
+            .init(host_with(
+                &dir,
+                &secrets,
+                &format!("mode: unmanaged\n{MANAGED_CFG}"),
+            ))
+            .await
+            .unwrap();
+        let snap = policy_snapshot(&second).await;
+        assert!(!snap.allow_new_sandboxes);
+        assert!(snap.deny_reason.unwrap().contains("unmanaged"));
+    }
+
+    #[tokio::test]
+    async fn invalid_config_policy_refuses_instead_of_defaulting() {
+        let dir = TempDir::new().unwrap();
+        let secrets = Arc::new(TestSecrets::default());
+        let module = AiSandboxModule::new();
+        module
+            .init(host_with(&dir, &secrets, "policy:\n  version: 2\n"))
+            .await
+            .unwrap();
+        let snap = policy_snapshot(&module).await;
+        assert!(!snap.allow_new_sandboxes);
+        assert!(snap.deny_reason.unwrap().contains("version"));
     }
 }
