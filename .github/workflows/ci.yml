@@ -203,4 +203,6 @@ jobs:
         run: cargo build -p penguin-ai-sandbox --locked
       - name: test penguin-ai-sandbox
         shell: bash
-        run: cargo test -p penguin-ai-sandbox --locked -- --test-threads=2
+        # The wrapper repeats each failed test as a check-run annotation and
+        # keeps cargo's exit status.
+        run: bash scripts/ci/annotate-test-failures.sh cargo test -p penguin-ai-sandbox --locked -- --test-threads=2
