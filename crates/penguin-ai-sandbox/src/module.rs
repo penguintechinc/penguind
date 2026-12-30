@@ -27,7 +27,7 @@ use crate::installer::{
 };
 use crate::ipc::{IpcHandler, IpcRequest, IpcResponse, PolicySnapshot};
 use crate::metrics::AiSandboxMetrics;
-use crate::plugins::{PluginManifest, PluginRegistry, build_mcp_isolation_plan};
+use crate::plugins::{ManagedMcp, PluginManifest, PluginRegistry, build_mcp_isolation_plan};
 use crate::policy::{
     EffectivePolicy, FsAccess, apply_managed_overlay, check_overlay_for_managed,
     compile_policy_input, compile_unmanaged_policy, resolve_fs,
@@ -1337,9 +1337,18 @@ impl IpcHandler for RuntimeIpcHandler {
                 extra_ro,
                 extra_rw,
                 ports,
+                server,
             } => {
                 let flags = current_flags(&self.rt);
-                let managed = build_policy_snapshot(&self.rt).await.managed;
+                let snap = build_policy_snapshot(&self.rt).await;
+                let managed = snap.managed;
+                if managed && !snap.allow_new_sandboxes {
+                    return IpcResponse::Error {
+                        message: snap
+                            .deny_reason
+                            .unwrap_or_else(|| "new sandboxes refused".to_string()),
+                    };
+                }
                 // The kill switch never weakens a managed machine.
                 let effective_mode = if !flags.mcp_isolation && !managed {
                     crate::plugins::McpIsolationMode::Host
@@ -1359,6 +1368,10 @@ impl IpcHandler for RuntimeIpcHandler {
                             &extra_rw,
                             &ports,
                             home.as_deref(),
+                            managed.then_some(ManagedMcp {
+                                policy: &snap.policy,
+                                server: server.as_deref(),
+                            }),
                         )
                     })
                     .await
@@ -2306,6 +2319,7 @@ policy:
                     extra_ro: vec!["/opt/docs".to_string()],
                     extra_rw: vec![],
                     ports: vec![443],
+                    server: None,
                 },
             )
             .await;
@@ -2629,8 +2643,7 @@ policy:
     #[tokio::test]
     async fn disable_mcp_isolation_is_honoured_only_on_an_unmanaged_machine() {
         for (config, enforced) in [
-            ("policy:\n  version: 1\n", true),
-            ("mode: managed\n", true),
+            ("policy:\n  version: 1\n  mcp_servers: [docs]\n", true),
             ("", false),
         ] {
             let dir = TempDir::new().unwrap();
@@ -2649,6 +2662,7 @@ policy:
                     extra_ro: Vec::new(),
                     extra_rw: Vec::new(),
                     ports: Vec::new(),
+                    server: Some("docs".to_string()),
                 },
             )
             .await;
@@ -2665,6 +2679,24 @@ policy:
             assert_eq!(plan.mode, mode, "{config:?}");
             assert!(!plan.effective_enforced, "{config:?}");
         }
+        // Managed with no usable policy: no plan at all.
+        let dir = TempDir::new().unwrap();
+        let module = module_with(&dir, &Arc::default(), "mode: managed\n").await;
+        let resp = ipc(
+            &module,
+            IpcRequest::PlanMcpIsolation {
+                mode: crate::plugins::McpIsolationMode::Os,
+                extra_ro: Vec::new(),
+                extra_rw: Vec::new(),
+                ports: Vec::new(),
+                server: Some("docs".to_string()),
+            },
+        )
+        .await;
+        assert!(
+            matches!(&resp, IpcResponse::Error { message } if message.contains("missing")),
+            "{resp:?}"
+        );
     }
 
     #[tokio::test]
@@ -3358,6 +3390,7 @@ policy:
             extra_ro: vec!["~/penguin-test-data".to_string()],
             extra_rw: Vec::new(),
             ports: Vec::new(),
+            server: None,
         };
         let uid = nix::unistd::geteuid();
         let home = nix::unistd::User::from_uid(uid).unwrap().unwrap().dir;
@@ -3370,6 +3403,38 @@ policy:
         // Nobody has this UID, so there is no home to expand with.
         let reply = ipc_as(&module, 4_000_000_000, plan()).await;
         assert!(matches!(reply, IpcResponse::Error { .. }), "{reply:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_plans_on_a_managed_machine_are_held_to_the_policy() {
+        let dir = TempDir::new().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let work = base.join("work");
+        std::fs::create_dir(&work).unwrap();
+        let config = format!(
+            "policy:\n  version: 1\n  mcp_servers: [docs]\n  filesystem:\n    read_write: [\"{}\"]\n",
+            work.display()
+        );
+        let module = module_with(&dir, &Arc::default(), &config).await;
+        let plan = |rw: &std::path::Path, server: Option<&str>| IpcRequest::PlanMcpIsolation {
+            mode: crate::plugins::McpIsolationMode::Os,
+            extra_ro: Vec::new(),
+            extra_rw: vec![rw.display().to_string()],
+            ports: Vec::new(),
+            server: server.map(str::to_string),
+        };
+        let uid = test_owner_uid();
+        let reply = ipc_as(&module, uid, plan(&work, Some("docs"))).await;
+        assert!(matches!(reply, IpcResponse::McpPlan { .. }), "{reply:?}");
+        for request in [
+            plan(&base, Some("docs")),
+            plan(&work, Some("other")),
+            plan(&work, None),
+        ] {
+            let reply = ipc_as(&module, uid, request).await;
+            assert!(matches!(reply, IpcResponse::Error { .. }), "{reply:?}");
+        }
     }
 
     #[tokio::test]

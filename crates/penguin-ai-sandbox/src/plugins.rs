@@ -13,7 +13,9 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::AiSandboxError;
-use crate::policy::{normalize_path, real_path};
+use crate::policy::{
+    EffectivePolicy, check_tree_grant, holds_restricted_path, normalize_path, real_path,
+};
 use crate::store::write_atomic_private;
 
 /// Sensitive home subdirectories never exposed to OS-confined MCP servers.
@@ -175,19 +177,61 @@ fn refuse_secret_overlap(
     let real = real_path(home).unwrap_or_else(|ancestor| ancestor);
     for base in [lexical, real] {
         for secret in FORBIDDEN_MCP_HOME_PREFIXES {
-            let secret = fold(&base.join(secret));
-            if resolved.starts_with(&secret) || secret.starts_with(&resolved) {
-                return Err(AiSandboxError::Policy(format!(
-                    "{label} '{candidate}' reaches the secret path '{}'",
-                    secret.display()
-                )));
+            let named = base.join(secret);
+            // A secret directory may itself be a link to somewhere else.
+            let target = named
+                .to_str()
+                .and_then(|path| real_path(path).ok())
+                .unwrap_or_else(|| named.clone());
+            for secret in [fold(&named), fold(&target)] {
+                if resolved.starts_with(&secret) || secret.starts_with(&resolved) {
+                    return Err(AiSandboxError::Policy(format!(
+                        "{label} '{candidate}' reaches the secret path '{}'",
+                        secret.display()
+                    )));
+                }
             }
         }
     }
     Ok(())
 }
 
+/// What a managed machine's policy adds to a plan.
+#[derive(Debug, Clone, Copy)]
+pub struct ManagedMcp<'a> {
+    /// The effective policy.
+    pub policy: &'a EffectivePolicy,
+    /// The MCP server the plan is for.
+    pub server: Option<&'a str>,
+}
+
+impl ManagedMcp<'_> {
+    /// The server must be one the policy names, and each port one that some
+    /// endpoint of the policy uses.
+    fn check(&self, ports: &[u16]) -> Result<(), AiSandboxError> {
+        let refuse = |why: String| Err(AiSandboxError::Policy(why));
+        let Some(server) = self.server else {
+            return refuse("a managed machine needs the MCP server's name".to_string());
+        };
+        if !self.policy.mcp_servers.iter().any(|s| s == server) {
+            return refuse(format!("MCP server '{server}' is not allowed by policy"));
+        }
+        let endpoints = &self.policy.network.endpoints;
+        match ports
+            .iter()
+            .find(|port| !endpoints.iter().any(|e| e.port == **port))
+        {
+            Some(port) => refuse(format!("port {port} is not in any policy endpoint")),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Builds an OS-native confinement plan for an MCP server command.
+///
+/// With `managed`, the server, ports and every requested path are held to that
+/// policy, and a system directory with a denied path beneath it is left out.
+/// Without it only the secret directories are protected.
 pub fn build_mcp_isolation_plan(
     mode: McpIsolationMode,
     os: &str,
@@ -195,7 +239,11 @@ pub fn build_mcp_isolation_plan(
     extra_rw: &[String],
     allowed_tcp_ports: &[u16],
     home: Option<&str>,
+    managed: Option<ManagedMcp<'_>>,
 ) -> Result<McpOsIsolationPlan, AiSandboxError> {
+    if let Some(managed) = &managed {
+        managed.check(allowed_tcp_ports)?;
+    }
     if mode == McpIsolationMode::Host {
         return Ok(McpOsIsolationPlan {
             mode,
@@ -207,19 +255,35 @@ pub fn build_mcp_isolation_plan(
     }
 
     let mut rules_map: BTreeMap<PathBuf, bool> = BTreeMap::new();
-    for d in SYSTEM_RO_DIRS {
-        rules_map.insert(PathBuf::from(d), true);
+    let baseline = SYSTEM_RO_DIRS
+        .iter()
+        .map(|d| (d, true))
+        .chain(SYSTEM_RW_PATHS.iter().map(|d| (d, false)));
+    for (dir, read_only) in baseline {
+        let path = PathBuf::from(dir);
+        // A mount rule cannot carve a denied path out, so leave the whole out.
+        let denied = managed.is_some_and(|m| holds_restricted_path(m.policy, &path, false, home));
+        if !denied {
+            rules_map.insert(path, read_only);
+        }
     }
-    for d in SYSTEM_RW_PATHS {
-        rules_map.insert(PathBuf::from(d), false);
-    }
-    for p in extra_ro {
-        let path = checked_mcp_path(p, home, "mcp ro path")?;
-        rules_map.entry(path).or_insert(true);
-    }
-    for p in extra_rw {
-        let path = checked_mcp_path(p, home, "mcp rw path")?;
-        rules_map.insert(path, false);
+    let requested = extra_ro
+        .iter()
+        .map(|p| (p, true, "mcp ro path"))
+        .chain(extra_rw.iter().map(|p| (p, false, "mcp rw path")));
+    for (candidate, read_only, label) in requested {
+        let path = checked_mcp_path(candidate, home, label)?;
+        if let Some(managed) = &managed {
+            let name = path.to_str().ok_or_else(|| {
+                AiSandboxError::Policy(format!("{label} '{candidate}' is not UTF-8"))
+            })?;
+            check_tree_grant(managed.policy, name, !read_only, home)?;
+        }
+        if read_only {
+            rules_map.entry(path).or_insert(true);
+        } else {
+            rules_map.insert(path, false);
+        }
     }
 
     let path_rules: Vec<McpPathRule> = rules_map
@@ -604,6 +668,7 @@ mod tests {
                 &["~/.ssh".to_string()],
                 &[],
                 &[443],
+                None,
                 None
             )
             .is_err()
@@ -616,6 +681,7 @@ mod tests {
             &[],
             &[443],
             Some("/home/penguin-test-nohome"),
+            None,
         )
         .unwrap();
         // Nothing applies the profile yet, so the plan must not claim it does.
@@ -645,6 +711,7 @@ mod tests {
                 std::slice::from_ref(&bad),
                 &[],
                 &[],
+                None,
                 None,
             );
             assert!(plan.is_err(), "{bad} must be refused");
@@ -693,7 +760,15 @@ mod tests {
         std::os::unix::fs::symlink(home.join(".ssh"), home.join("innocent")).unwrap();
         let home_str = home.display().to_string();
         let plan = |ro: &[String], rw: &[String]| {
-            build_mcp_isolation_plan(McpIsolationMode::Os, "linux", ro, rw, &[], Some(&home_str))
+            build_mcp_isolation_plan(
+                McpIsolationMode::Os,
+                "linux",
+                ro,
+                rw,
+                &[],
+                Some(&home_str),
+                None,
+            )
         };
         let bad = [
             "~".to_string(),
@@ -709,6 +784,126 @@ mod tests {
         }
         // The same checks must still let an ordinary directory through.
         assert!(plan(&["~/work".to_string()], &["/opt/docs".to_string()]).is_ok());
+    }
+
+    /// A managed policy over `root`: `work` and `tree` writable, `docs`
+    /// read-only, one secret denied inside `tree`, one read-only directory
+    /// inside `mixed`.
+    #[cfg(unix)]
+    fn managed_policy(root: &Path) -> EffectivePolicy {
+        for dir in ["work", "docs", "tree/secret", "mixed/kept", "outside"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let at = |dir: &str| root.join(dir).display().to_string();
+        let mut policy = EffectivePolicy::default();
+        policy.filesystem.read_write = vec![at("work"), at("tree"), at("mixed")];
+        policy.filesystem.read_only = vec![at("docs"), at("mixed/kept")];
+        policy.filesystem.deny = vec![at("tree/secret")];
+        policy.mcp_servers = vec!["docs".to_string()];
+        policy.network.endpoints =
+            vec![serde_norway::from_str("{host: a.example, port: 443}").unwrap()];
+        policy
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_managed_plan_grants_no_path_the_policy_does_not() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let policy = managed_policy(&root);
+        let home = root.join("home").display().to_string();
+        let at = |dir: &str| root.join(dir).display().to_string();
+        let plan = |ro: Vec<String>, rw: Vec<String>, policy: &EffectivePolicy| {
+            let managed = ManagedMcp {
+                policy,
+                server: Some("docs"),
+            };
+            let mode = McpIsolationMode::Os;
+            build_mcp_isolation_plan(mode, "linux", &ro, &rw, &[443], Some(&home), Some(managed))
+        };
+        for bad in ["/", "~"] {
+            assert!(plan(vec![bad.into()], vec![], &policy).is_err(), "{bad}");
+            assert!(plan(vec![], vec![bad.into()], &policy).is_err(), "{bad}");
+        }
+        for (ro, rw) in [
+            (at("outside"), None),
+            (at(""), None),
+            (at("tree"), None),
+            (String::new(), Some(at("docs"))),
+            (String::new(), Some(at("tree"))),
+            (String::new(), Some(at("mixed"))),
+        ] {
+            let ro: Vec<String> = [ro].into_iter().filter(|p| !p.is_empty()).collect();
+            let rw: Vec<String> = rw.into_iter().collect();
+            let result = plan(ro.clone(), rw.clone(), &policy);
+            assert!(result.is_err(), "{ro:?} {rw:?}");
+        }
+        // Reading `mixed` is fine: nothing beneath it is denied.
+        assert!(plan(vec![at("mixed")], vec![], &policy).is_ok());
+        let ok = plan(vec![at("docs")], vec![at("work")], &policy).unwrap();
+        assert!(!ok.effective_enforced);
+        assert!(ok.path_rules.iter().any(|r| r.path == Path::new("/etc")));
+
+        // A system directory holding a denied path is left out, not granted.
+        let mut denying = policy.clone();
+        denying.filesystem.deny.push("/etc/shadow".to_string());
+        let trimmed = plan(vec![], vec![at("work")], &denying).unwrap();
+        assert!(
+            !trimmed
+                .path_rules
+                .iter()
+                .any(|r| r.path == Path::new("/etc"))
+        );
+        assert!(
+            trimmed
+                .path_rules
+                .iter()
+                .any(|r| r.path == Path::new("/usr"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_managed_plan_is_limited_to_the_policy_ports_and_servers() {
+        let dir = TempDir::new().unwrap();
+        let policy = managed_policy(&dir.path().canonicalize().unwrap());
+        for mode in [McpIsolationMode::Os, McpIsolationMode::Host] {
+            let plan = |server: Option<&str>, ports: &[u16]| {
+                let managed = ManagedMcp {
+                    policy: &policy,
+                    server,
+                };
+                build_mcp_isolation_plan(mode, "linux", &[], &[], ports, None, Some(managed))
+            };
+            assert!(plan(Some("docs"), &[443]).is_ok());
+            assert!(plan(Some("docs"), &[443, 22]).is_err());
+            assert!(plan(Some("evil"), &[443]).is_err());
+            assert!(plan(None, &[]).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_directory_that_is_a_link_is_protected_where_it_points() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        std::fs::create_dir_all(root.join("vault/keys")).unwrap();
+        std::os::unix::fs::symlink(root.join("vault/keys"), root.join("home/.ssh")).unwrap();
+        let home = root.join("home").display().to_string();
+        for path in ["vault", "vault/keys"] {
+            let path = [root.join(path).display().to_string()];
+            let result = build_mcp_isolation_plan(
+                McpIsolationMode::Os,
+                "linux",
+                &path,
+                &[],
+                &[],
+                Some(&home),
+                None,
+            );
+            assert!(result.is_err(), "{path:?}");
+        }
     }
 
     #[test]

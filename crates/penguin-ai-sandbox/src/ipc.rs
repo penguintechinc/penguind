@@ -104,6 +104,9 @@ pub enum IpcRequest {
         extra_rw: Vec<String>,
         /// Allowed outbound TCP ports.
         ports: Vec<u16>,
+        /// The MCP server the plan is for; required on a managed machine.
+        #[serde(default)]
+        server: Option<String>,
     },
 }
 

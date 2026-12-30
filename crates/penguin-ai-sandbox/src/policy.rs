@@ -857,6 +857,60 @@ pub fn resolve_fs(
     }
 }
 
+/// Whether all of the tree at `tree`, a resolved path, may be mounted: a
+/// mount carries everything beneath it, so the tree must have the access
+/// itself and hold nothing the policy denies or, when `writable`, keeps
+/// read-only. Blocks on the filesystem.
+pub(crate) fn check_tree_grant(
+    policy: &EffectivePolicy,
+    tree: &str,
+    writable: bool,
+    home_dir: Option<&str>,
+) -> Result<(), AiSandboxError> {
+    let refuse = |why: &str| {
+        Err(AiSandboxError::Policy(format!(
+            "the policy does not allow mounting '{tree}': {why}"
+        )))
+    };
+    match resolve_fs_access(policy, tree, home_dir) {
+        FsAccess::ReadWrite => {}
+        FsAccess::ReadOnly if !writable => {}
+        _ => return refuse("it does not have that access"),
+    }
+    if holds_restricted_path(policy, Path::new(tree), writable, home_dir) {
+        return refuse("a path beneath it is denied or read-only");
+    }
+    Ok(())
+}
+
+/// Whether a `deny` entry (or, with `read_only`, a `read_only` one) of the
+/// policy or a ceiling lies at or beneath `tree`, as written or as resolved.
+/// An entry that cannot be placed counts.
+pub(crate) fn holds_restricted_path(
+    policy: &EffectivePolicy,
+    tree: &Path,
+    read_only: bool,
+    home_dir: Option<&str>,
+) -> bool {
+    let fold = cfg!(target_os = "macos");
+    let layers = std::iter::once(&policy.filesystem).chain(&policy.filesystem.ceilings);
+    layers
+        .flat_map(|fs| {
+            let kept = read_only.then_some(&fs.read_only);
+            fs.deny.iter().chain(kept.into_iter().flatten())
+        })
+        .any(|raw| {
+            let Some(lexical) = normalize_path(raw)
+                .ok()
+                .and_then(|p| expand_home(&p, home_dir))
+            else {
+                return true;
+            };
+            let real = real_path(&lexical).unwrap_or_else(|ancestor| ancestor);
+            path_covers(tree, Path::new(&lexical), fold) || path_covers(tree, &real, fold)
+        })
+}
+
 /// Access under one set of rules:
 /// - `deny` always wins.
 /// - Between `read_only` and `read_write`, the deepest matching path wins.
