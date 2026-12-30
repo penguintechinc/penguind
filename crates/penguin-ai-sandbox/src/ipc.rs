@@ -17,6 +17,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 #[cfg(unix)]
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::AiSandboxError;
@@ -49,6 +50,8 @@ impl Default for IpcLimits {
     }
 }
 
+/// How long requests being answered have to finish when the server stops.
+const CONNECTION_DRAIN: Duration = Duration::from_secs(2);
 /// First and longest pause after a failed `accept`.
 const ACCEPT_BACKOFF: (Duration, Duration) = (Duration::from_millis(50), Duration::from_secs(1));
 /// An `accept` that only waits this long after a failure is working again.
@@ -386,7 +389,12 @@ async fn accept_loop(
     // One entry per allowed UID that has connected.
     let mut per_uid: HashMap<u32, Arc<Semaphore>> = HashMap::new();
     let mut backoff: Option<Duration> = None;
+    // Dropped with the loop, which ends every connection still open.
+    let mut connections = JoinSet::new();
     loop {
+        while let Some(ended) = connections.try_join_next() {
+            report_connection(ended);
+        }
         let accepted = tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
@@ -438,12 +446,28 @@ async fn accept_loop(
         };
         let handler = Arc::clone(&handler);
         let cancel = cancel.clone();
-        tokio::spawn(async move {
+        connections.spawn(async move {
             let _permits = (own, all);
             if let Err(err) = handle_connection(stream, uid, handler, cancel, limits.idle).await {
                 tracing::debug!(uid, error = %err, "ai-sandbox IPC connection ended");
             }
         });
+    }
+    // Requests being answered get a moment to finish; the rest are dropped.
+    let finished = tokio::time::timeout(CONNECTION_DRAIN, async {
+        while let Some(ended) = connections.join_next().await {
+            report_connection(ended);
+        }
+    });
+    if finished.await.is_err() {
+        tracing::warn!("dropping ai-sandbox IPC requests still running at stop");
+        connections.shutdown().await;
+    }
+}
+
+fn report_connection(ended: Result<(), tokio::task::JoinError>) {
+    if let Err(err) = ended {
+        tracing::error!(error = %err, "ai-sandbox IPC connection task failed");
     }
 }
 
@@ -871,6 +895,69 @@ mod tests {
             }
             assert!(freed, "{total}/{per_uid}");
             cancel.cancel();
+        }
+    }
+
+    /// Answers after `delay`, recording whether it finished or was dropped.
+    struct SlowHandler {
+        delay: Duration,
+        finished: Arc<std::sync::atomic::AtomicBool>,
+        running: Arc<()>,
+    }
+
+    #[async_trait::async_trait]
+    impl IpcHandler for SlowHandler {
+        async fn handle(&self, _peer_uid: u32, _req: IpcRequest) -> IpcResponse {
+            let _running = Arc::clone(&self.running);
+            tokio::time::sleep(self.delay).await;
+            self.finished
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            IpcResponse::Ok
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_the_server_waits_for_requests_and_then_drops_them() {
+        for (delay, finishes) in [
+            (Duration::from_millis(200), true),
+            (Duration::from_secs(600), false),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let sock = dir.path().join("s");
+            let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let running = Arc::new(());
+            let handler = Arc::new(SlowHandler {
+                delay,
+                finished: Arc::clone(&finished),
+                running: Arc::clone(&running),
+            });
+            let listener = UnixListener::bind(&sock).unwrap();
+            let cancel = CancellationToken::new();
+            let stop = cancel.clone();
+            let allowed = BTreeSet::from([nix::unistd::geteuid().as_raw()]);
+            let server = tokio::spawn(async move {
+                accept_loop(&listener, &allowed, IpcLimits::default(), handler, stop).await;
+            });
+            let mut client = UnixStream::connect(&sock).await.unwrap();
+            client
+                .write_all(b"{\"op\":\"get_policy\"}\n")
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while Arc::strong_count(&running) < 3 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the request never started");
+            cancel.cancel();
+            tokio::time::timeout(Duration::from_secs(10), server)
+                .await
+                .expect("the server does not stop")
+                .unwrap();
+            assert_eq!(finished.load(std::sync::atomic::Ordering::SeqCst), finishes);
+            // Only the test and the handler hold it: the request is gone.
+            assert!(Arc::strong_count(&running) <= 2, "{delay:?}");
         }
     }
 

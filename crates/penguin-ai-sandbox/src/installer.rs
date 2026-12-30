@@ -12,6 +12,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -310,6 +311,34 @@ pub async fn install_gvisor_runtime(
     asset_dir: Option<&Path>,
     force: bool,
 ) -> Result<RuntimeInstallStatus, AiSandboxError> {
+    install_gvisor_runtime_held(bin_dir, target, asset_dir, force, Arc::new(())).await
+}
+
+/// Something kept alive while an install may still write files: the threads
+/// doing so hold it, and outlive a caller that stops waiting.
+pub(crate) type Held = Arc<dyn Send + Sync>;
+
+/// An install's private directory, removed once nothing uses it, and what
+/// must live as long.
+struct Work {
+    dir: PathBuf,
+    _held: Held,
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// [`install_gvisor_runtime`], keeping `held` until the last write has ended.
+pub(crate) async fn install_gvisor_runtime_held(
+    bin_dir: &Path,
+    target: &RuntimeTarget,
+    asset_dir: Option<&Path>,
+    force: bool,
+    held: Held,
+) -> Result<RuntimeInstallStatus, AiSandboxError> {
     match target {
         RuntimeTarget::WindowsUnsupported { recommendation } => {
             Err(AiSandboxError::Config((*recommendation).to_string()))
@@ -330,18 +359,20 @@ pub async fn install_gvisor_runtime(
             }
             fs::create_dir_all(bin_dir)?;
             let work_dir = create_temp_subdir(bin_dir, "gvisor-install")?;
-            let res = install_linux_inner(
+            let work = Arc::new(Work {
+                dir: work_dir,
+                _held: held,
+            });
+            install_linux_inner(
                 bin_dir,
-                &work_dir,
+                work,
                 url,
                 sha256,
                 filename,
                 asset_dir,
                 |from, to| fs::copy(from, to),
             )
-            .await;
-            let _ = fs::remove_dir_all(&work_dir);
-            res?;
+            .await?;
             Ok(inspect_runtime_for(bin_dir, "linux"))
         }
         // No pinned hash for sentrydarwin: refuse before touching the disk.
@@ -351,13 +382,14 @@ pub async fn install_gvisor_runtime(
 
 async fn install_linux_inner(
     bin_dir: &Path,
-    work_dir: &Path,
+    work: Arc<Work>,
     url: &str,
     sha256: &str,
     filename: &str,
     asset_dir: Option<&Path>,
     copy: fn(&Path, &Path) -> std::io::Result<u64>,
 ) -> Result<(), AiSandboxError> {
+    let work_dir = work.dir.as_path();
     let archive_path = if let Some(dir) = asset_dir {
         let local = dir.join(filename);
         if !local.is_file() {
@@ -371,9 +403,13 @@ async fn install_linux_inner(
         // be a time-of-check/time-of-use gap. Everything below uses the copy.
         let staged = work_dir.join(filename);
         let (source, destination) = (local.clone(), staged.clone());
-        tokio::task::spawn_blocking(move || copy(&source, &destination))
-            .await
-            .map_err(|e| AiSandboxError::Config(format!("copy task failed: {e}")))??;
+        let copying = Arc::clone(&work);
+        tokio::task::spawn_blocking(move || {
+            let _held = copying;
+            copy(&source, &destination)
+        })
+        .await
+        .map_err(|e| AiSandboxError::Config(format!("copy task failed: {e}")))??;
         staged
     } else {
         let dl_path = work_dir.join(filename);
@@ -386,6 +422,7 @@ async fn install_linux_inner(
     let bin_dir_owned = bin_dir.to_path_buf();
     let work_dir_owned = work_dir.to_path_buf();
     tokio::task::spawn_blocking(move || -> Result<(), AiSandboxError> {
+        let _work = work;
         verify_sha256(&archive_path_for_sha, &expected_sha)?;
         // Drop the old manifest first: an interrupted install must read as
         // "not installed", never as a mix of old and new files.
@@ -603,6 +640,8 @@ fn write_exec_script(dst: &Path, bytes: &[u8]) -> Result<(), AiSandboxError> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use tempfile::TempDir;
     use wiremock::matchers::{method, path};
@@ -752,7 +791,10 @@ mod tests {
         }
         install_linux_inner(
             &bin,
-            &work,
+            Arc::new(Work {
+                dir: work.clone(),
+                _held: Arc::new(()),
+            }),
             "http://127.0.0.1:1/unused",
             &sha,
             "gvisor.tar.bz2",
@@ -765,6 +807,48 @@ mod tests {
             fs::read(bin.join("runsc")).unwrap(),
             b"#!/bin/sh\necho staged\n"
         );
+    }
+
+    /// An install abandoned by its caller still holds what it was given until
+    /// the thread writing files has ended.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_abandoned_install_is_held_until_its_thread_ends() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static RELEASE: AtomicBool = AtomicBool::new(false);
+        fn blocks(_: &Path, _: &Path) -> std::io::Result<u64> {
+            while !RELEASE.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(std::io::Error::other("released"))
+        }
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("gvisor.tar.bz2"), b"x").unwrap();
+        let held: Held = Arc::new(());
+        let abandoned = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            install_linux_inner(
+                tmp.path(),
+                Arc::new(Work {
+                    dir: tmp.path().join("work"),
+                    _held: Arc::clone(&held),
+                }),
+                "http://127.0.0.1:1/unused",
+                "00",
+                "gvisor.tar.bz2",
+                Some(tmp.path()),
+                blocks,
+            ),
+        )
+        .await;
+        let holders = Arc::strong_count(&held);
+        // Release before asserting: a parked thread would hang a failure.
+        RELEASE.store(true, Ordering::SeqCst);
+        assert!(abandoned.is_err());
+        assert_eq!(holders, 2);
+        while Arc::strong_count(&held) > 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
     }
 
     #[tokio::test]

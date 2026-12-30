@@ -22,8 +22,8 @@ use crate::error::AiSandboxError;
 use crate::flags::ResolvedFlags;
 use crate::fs_pool::FsPool;
 use crate::installer::{
-    file_sha256, inspect_runtime, install_agent_wrappers, install_gvisor_runtime,
-    runtime_target_for, uninstall_runtime,
+    RuntimeInstallStatus, file_sha256, inspect_runtime, install_agent_wrappers,
+    install_gvisor_runtime_held, runtime_target_for, uninstall_runtime,
 };
 use crate::ipc::{IpcHandler, IpcRequest, IpcResponse, PolicySnapshot};
 use crate::metrics::AiSandboxMetrics;
@@ -40,6 +40,46 @@ use crate::user_proxy::{
     AUDIT_CHANNEL_CAPACITY, AuthFailures, SandboxEgressProxy, UNAUTHENTICATED_SANDBOX_ID,
     start_egress_proxy_counting,
 };
+
+/// How long `stop` waits for the background tasks before dropping them.
+const TASK_STOP_DEADLINE: Duration = Duration::from_secs(10);
+/// How long `uninstall` waits for an install that is still writing.
+const INSTALL_WAIT: Duration = Duration::from_secs(60);
+
+/// Waits for `tasks`, aborting those still running after `deadline`.
+async fn join_within(tasks: Vec<JoinHandle<()>>, deadline: Duration) {
+    let end = tokio::time::Instant::now() + deadline;
+    for mut task in tasks {
+        match tokio::time::timeout_at(end, &mut task).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::error!(error = %err, "ai-sandbox background task failed");
+            }
+            Err(_) => {
+                tracing::warn!("ai-sandbox background task did not stop in time");
+                task.abort();
+            }
+        }
+    }
+}
+
+/// Installs the runtime and the agent wrappers, one install at a time.
+async fn install_runtime(
+    rt: &ModuleRuntime,
+    force: bool,
+) -> Result<RuntimeInstallStatus, AiSandboxError> {
+    let bin_dir = runtime_bin_dir(rt);
+    let target = runtime_target_for(std::env::consts::OS, std::env::consts::ARCH)?;
+    let asset_dir = rt.config.runtime_asset_dir.as_deref().map(PathBuf::from);
+    let held = Arc::new(Arc::clone(&rt.install_lock).lock_owned().await);
+    let writing = Arc::clone(&held);
+    let status =
+        install_gvisor_runtime_held(&bin_dir, &target, asset_dir.as_deref(), force, writing)
+            .await?;
+    install_agent_wrappers(&bin_dir)?;
+    drop(held);
+    Ok(status)
+}
 
 /// How long `stop` spends storing events the proxies had already queued.
 const AUDIT_DRAIN_DEADLINE: Duration = Duration::from_secs(5);
@@ -71,6 +111,8 @@ struct ModuleRuntime {
     plugins: Mutex<PluginRegistry>,
     /// Filesystem work done for IPC peers.
     fs: Arc<FsPool>,
+    /// Held while anything writes the runtime.
+    install_lock: Arc<Mutex<()>>,
     proxies: Mutex<HashMap<String, SandboxEgressProxy>>,
     auth_failures: Arc<AuthFailures>,
     /// Set by `stop`; written and read only while `proxies` is locked, so no
@@ -119,11 +161,7 @@ impl AiSandboxModule {
     /// Waits for the background tasks of a cancelled run.
     async fn join_tasks(&self) {
         let tasks = std::mem::take(&mut *self.tasks.lock().await);
-        for task in tasks {
-            if let Err(err) = task.await {
-                tracing::error!(error = %err, "ai-sandbox background task failed");
-            }
-        }
+        join_within(tasks, TASK_STOP_DEADLINE).await;
     }
 
     fn rt(&self) -> Result<&Arc<ModuleRuntime>, ModuleError> {
@@ -240,6 +278,7 @@ impl Module for AiSandboxModule {
             plugins: Mutex::new(plugins),
             proxies: Mutex::new(HashMap::new()),
             fs: Arc::new(FsPool::standard()),
+            install_lock: Arc::default(),
             auth_failures: Arc::default(),
             stopped: AtomicBool::new(false),
             ipc_error: std::sync::Mutex::new(None),
@@ -292,24 +331,19 @@ impl Module for AiSandboxModule {
 
         if rt.config.auto_install_runtime && current_flags(&rt).auto_install {
             let install_rt = Arc::clone(&rt);
-            tokio::spawn(async move {
-                let bin_dir = runtime_bin_dir(&install_rt);
-                if let Ok(target) = runtime_target_for(std::env::consts::OS, std::env::consts::ARCH)
-                {
-                    let asset_dir = install_rt
-                        .config
-                        .runtime_asset_dir
-                        .as_deref()
-                        .map(PathBuf::from);
-                    if let Err(err) =
-                        install_gvisor_runtime(&bin_dir, &target, asset_dir.as_deref(), false).await
-                    {
-                        tracing::warn!(error = %err, "auto-install of gVisor runtime failed");
-                    } else if let Err(err) = install_agent_wrappers(&bin_dir) {
-                        tracing::warn!(error = %err, "installing agent wrappers failed");
+            let install_cancel = cancel.clone();
+            let task = tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = install_cancel.cancelled() => {}
+                    installed = install_runtime(&install_rt, false) => {
+                        if let Err(err) = installed {
+                            tracing::warn!(error = %err, "auto-install of gVisor runtime failed");
+                        }
                     }
                 }
             });
+            self.tasks.lock().await.push(task);
         }
 
         rt.stopped.store(false, Ordering::SeqCst);
@@ -781,14 +815,9 @@ impl Module for AiSandboxModule {
             }
             "setup" => {
                 let force = flags.get("force").is_some_and(|v| v == "true" || v == "1");
-                let bin_dir = runtime_bin_dir(rt);
-                let target = runtime_target_for(std::env::consts::OS, std::env::consts::ARCH)
-                    .map_err(|e| ModuleError::new(e.to_string()))?;
-                let asset_dir = rt.config.runtime_asset_dir.as_deref().map(PathBuf::from);
-                let status = install_gvisor_runtime(&bin_dir, &target, asset_dir.as_deref(), force)
+                let status = install_runtime(rt, force)
                     .await
                     .map_err(|e| ModuleError::new(e.to_string()))?;
-                install_agent_wrappers(&bin_dir).map_err(|e| ModuleError::new(e.to_string()))?;
                 let json = serde_json::to_vec_pretty(&status).unwrap_or_default();
                 Ok(CommandResult {
                     output: format!(
@@ -812,6 +841,15 @@ impl Module for AiSandboxModule {
                     ));
                 }
                 let _ = self.stop().await;
+                // Stopping dropped the automatic install, but a thread of it
+                // may still be writing.
+                let Ok(_installing) =
+                    tokio::time::timeout(INSTALL_WAIT, rt.install_lock.lock()).await
+                else {
+                    return Err(ModuleError::new(
+                        "an install is still writing the runtime; try uninstall again",
+                    ));
+                };
                 uninstall_runtime(&runtime_bin_dir(rt))
                     .map_err(|e| ModuleError::new(e.to_string()))?;
                 Ok(CommandResult {
@@ -3093,6 +3131,80 @@ policy:
         assert_eq!(health.level, HealthLevel::Degraded);
         assert!(health.message.contains("stuck"), "{}", health.message);
         release.send(()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_ends_the_auto_install_it_started() {
+        let dir = TempDir::new().unwrap();
+        let sock = dir.path().join("u.sock");
+        let config = format!("user_socket_path: \"{}\"\n", sock.display());
+        let module = AiSandboxModule::new();
+        module
+            .init(host_with(&dir, &Arc::default(), &config))
+            .await
+            .unwrap();
+        let lock = Arc::clone(&module.rt().unwrap().install_lock);
+        // Another install is running, so the automatic one has to wait.
+        let running = Arc::clone(&lock).lock_owned().await;
+        module.start().await.unwrap();
+        for _ in 0..100 {
+            if Arc::strong_count(&lock) > 3 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let waiting = Arc::strong_count(&lock);
+        // Well inside the deadline that would abort it.
+        tokio::time::timeout(Duration::from_secs(5), module.stop())
+            .await
+            .expect("the install was not cancelled")
+            .unwrap();
+        // The runtime, this test and `running` are left.
+        assert_eq!(Arc::strong_count(&lock), 3, "was {waiting}");
+        assert_eq!(waiting, 4);
+        drop(running);
+    }
+
+    #[tokio::test]
+    async fn uninstall_waits_for_a_running_install() {
+        let dir = TempDir::new().unwrap();
+        let module = started(&dir, "").await;
+        let lock = Arc::clone(&module.rt().unwrap().install_lock);
+        let running = lock.lock_owned().await;
+        let path = ["uninstall".to_string()];
+        let flags = HashMap::new();
+        let uninstall = module.dispatch(&path, &flags, &[]);
+        tokio::pin!(uninstall);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut uninstall)
+                .await
+                .is_err(),
+            "uninstall did not wait"
+        );
+        drop(running);
+        uninstall.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_task_that_will_not_end_is_dropped_at_the_deadline() {
+        let held = Arc::new(());
+        let task_holds = Arc::clone(&held);
+        let task = tokio::spawn(async move {
+            let _held = task_holds;
+            std::future::pending::<()>().await;
+        });
+        let joined = tokio::time::timeout(
+            Duration::from_secs(5),
+            join_within(vec![task], Duration::from_millis(100)),
+        );
+        joined.await.expect("join has no deadline");
+        for _ in 0..100 {
+            if Arc::strong_count(&held) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(Arc::strong_count(&held), 1);
     }
 
     async fn ipc_as(module: &AiSandboxModule, uid: u32, req: IpcRequest) -> IpcResponse {
