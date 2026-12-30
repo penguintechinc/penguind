@@ -183,7 +183,8 @@ async fn run_init_sequence(
     ready_tx: watch::Sender<bool>,
     host_error: Arc<OnceLock<String>>,
 ) {
-    match build_host_services(broker_state, &identity, host_cert).await {
+    let flags = module.feature_flags();
+    match build_host_services(broker_state, &identity, host_cert, flags).await {
         Ok(host_services) => {
             if let Err(e) = module.init(host_services).await {
                 // A module whose init fails must still become "usable" — it is
@@ -210,20 +211,22 @@ async fn build_host_services(
     broker_state: Arc<BrokerState>,
     identity: &PluginIdentity,
     host_cert: CertificateDer<'static>,
+    flags: &'static [&'static str],
 ) -> Result<Arc<dyn HostServices>, PluginError> {
     let deadline = Instant::now() + HOST_SERVICES_TIMEOUT;
     let attempt = connect_host(broker_state, identity, host_cert);
-    host_services_over(attempt, deadline).await
+    host_services_over(attempt, deadline, flags).await
 }
 
 async fn host_services_over(
     attempt: impl Future<Output = Result<Channel, PluginError>>,
     deadline: Instant,
+    flags: &'static [&'static str],
 ) -> Result<Arc<dyn HostServices>, PluginError> {
     let channel = tokio::time::timeout_at(deadline, attempt)
         .await
         .map_err(|_| PluginError::HostConnect("timed out".to_string()))??;
-    remote_host_services(channel, deadline).await
+    remote_host_services(channel, deadline, flags).await
 }
 
 async fn connect_host(
@@ -239,14 +242,17 @@ async fn connect_host(
 }
 
 /// Prefetches over a connected `channel`; failing or running past `deadline`
-/// is an error.
+/// is an error. `flags` get whatever time is left; one that does not answer
+/// is only unknown.
 async fn remote_host_services(
     channel: Channel,
     deadline: Instant,
+    flags: &'static [&'static str],
 ) -> Result<Arc<dyn HostServices>, PluginError> {
     let remote = tokio::time::timeout_at(deadline, RemoteHostServices::connect(channel))
         .await
         .map_err(|_| PluginError::HostConfig("timed out".to_string()))??;
+    remote.prefetch_flags(flags, deadline).await;
     Ok(Arc::new(remote))
 }
 
@@ -342,11 +348,11 @@ mod tests {
     async fn an_unreachable_host_service_is_an_error_not_a_no_op_host() {
         let refused = async { Err(PluginError::HostConnect("refused".to_string())) };
         let deadline = Instant::now() + Duration::from_secs(5);
-        let res = host_services_over(refused, deadline).await;
+        let res = host_services_over(refused, deadline, &[]).await;
         assert!(matches!(res, Err(PluginError::HostConnect(_))));
 
         let deadline = Instant::now() + Duration::from_millis(50);
-        let res = host_services_over(std::future::pending(), deadline).await;
+        let res = host_services_over(std::future::pending(), deadline, &[]).await;
         assert!(matches!(res, Err(PluginError::HostConnect(_))));
     }
 
@@ -354,8 +360,21 @@ mod tests {
     async fn a_failed_config_fetch_is_an_error_not_an_empty_config() {
         let channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
         let deadline = Instant::now() + Duration::from_secs(5);
-        let res = remote_host_services(channel, deadline).await;
+        let res = remote_host_services(channel, deadline, &[]).await;
         assert!(matches!(res, Err(PluginError::HostConfig(_))));
+    }
+
+    #[tokio::test]
+    async fn the_modules_flags_are_known_when_init_runs() {
+        use crate::plugin::hostservices::fake_host::{Flags, serve};
+        let flags = Flags::default();
+        flags.on.store(true, std::sync::atomic::Ordering::SeqCst);
+        let channel = serve(flags).await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let host = remote_host_services(channel, deadline, &["x.disable-a"])
+            .await
+            .unwrap();
+        assert_eq!(host.license().cached_feature("x.disable-a"), Some(true));
     }
 
     #[tokio::test]
@@ -366,7 +385,7 @@ mod tests {
             .unwrap()
             .connect_lazy();
         let deadline = Instant::now() + Duration::from_millis(100);
-        let res = remote_host_services(channel, deadline).await;
+        let res = remote_host_services(channel, deadline, &[]).await;
         assert!(matches!(res, Err(PluginError::HostConfig(_))));
     }
 }

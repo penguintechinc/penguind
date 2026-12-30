@@ -78,15 +78,21 @@ impl ResolvedFlags {
     /// a disable flag always wins. `ModuleConfig` fields in `penguind`'s
     /// `hub-api` provide the authoritative per-group/per-agent overrides on
     /// top of this.
+    ///
+    /// A plugin may not have a flag's value yet. Each then takes its safe
+    /// side: a protection stays on, and something that adds code or changes
+    /// the machine (plugins, hot reload, auto-install) stays off.
     pub fn from_license(checker: &dyn LicenseChecker) -> Self {
+        let protection = |key| !checker.cached_feature(key).unwrap_or(false);
+        let addition = |key| !checker.cached_feature(key).unwrap_or(true);
         Self {
-            sni_check: !checker.feature_enabled(FLAG_DISABLE_SNI_CHECK),
-            binary_check: !checker.feature_enabled(FLAG_DISABLE_BINARY_CHECK),
-            guest_landlock: !checker.feature_enabled(FLAG_DISABLE_GUEST_LANDLOCK),
-            plugins: !checker.feature_enabled(FLAG_DISABLE_PLUGINS),
-            mcp_isolation: !checker.feature_enabled(FLAG_DISABLE_MCP_ISOLATION),
-            hot_reload: !checker.feature_enabled(FLAG_DISABLE_HOT_RELOAD),
-            auto_install: !checker.feature_enabled(FLAG_DISABLE_AUTO_INSTALL),
+            sni_check: protection(FLAG_DISABLE_SNI_CHECK),
+            binary_check: protection(FLAG_DISABLE_BINARY_CHECK),
+            guest_landlock: protection(FLAG_DISABLE_GUEST_LANDLOCK),
+            plugins: addition(FLAG_DISABLE_PLUGINS),
+            mcp_isolation: protection(FLAG_DISABLE_MCP_ISOLATION),
+            hot_reload: addition(FLAG_DISABLE_HOT_RELOAD),
+            auto_install: addition(FLAG_DISABLE_AUTO_INSTALL),
         }
     }
 
@@ -119,6 +125,32 @@ mod tests {
         fn tier(&self) -> String {
             "enterprise".to_string()
         }
+    }
+
+    #[test]
+    fn a_flag_not_yet_fetched_takes_its_safe_side() {
+        struct Unfetched;
+        impl LicenseChecker for Unfetched {
+            fn feature_enabled(&self, _key: &str) -> bool {
+                false
+            }
+            fn cached_feature(&self, _key: &str) -> Option<bool> {
+                None
+            }
+            fn tier(&self) -> String {
+                String::new()
+            }
+        }
+        let flags = ResolvedFlags::from_license(&Unfetched);
+        let protections = [
+            flags.sni_check,
+            flags.binary_check,
+            flags.guest_landlock,
+            flags.mcp_isolation,
+        ];
+        assert_eq!(protections, [true; 4], "{flags:?}");
+        let additions = [flags.plugins, flags.hot_reload, flags.auto_install];
+        assert_eq!(additions, [false; 3], "{flags:?}");
     }
 
     #[test]

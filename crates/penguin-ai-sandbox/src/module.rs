@@ -238,6 +238,10 @@ impl AiSandboxModule {
 
 #[async_trait]
 impl Module for AiSandboxModule {
+    fn feature_flags(&self) -> &'static [&'static str] {
+        crate::flags::ALL_FLAG_KEYS
+    }
+
     fn info(&self) -> ModuleInfo {
         ModuleInfo {
             name: MODULE_NAME.to_string(),
@@ -4107,6 +4111,16 @@ policy:
         let mut byte = [0u8; 1];
         let read = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut byte)).await;
         assert!(matches!(read, Ok(Ok(0) | Err(_))), "{read:?}");
+    }
+
+    /// A plugin host fetches these before `init`; a flag missing here would
+    /// be unknown when `start` reads it.
+    #[test]
+    fn the_module_names_every_flag_it_reads() {
+        let named = AiSandboxModule::new().feature_flags();
+        for key in ResolvedFlags::default().as_map().keys() {
+            assert!(named.contains(&key.as_str()), "{key}");
+        }
     }
 
     #[tokio::test]

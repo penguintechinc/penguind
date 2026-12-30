@@ -66,6 +66,12 @@ pub trait SecretStore: Send + Sync {
 pub trait LicenseChecker: Send + Sync {
     /// Reports whether a flag key (e.g. `"penguin.squawk"`) is enabled.
     fn feature_enabled(&self, key: &str) -> bool;
+    /// [`Self::feature_enabled`], or `None` while the answer for `key` has not
+    /// arrived yet. A caller for whom "off" is the unsafe side of a flag, as
+    /// it is for a kill switch, asks this and chooses for itself.
+    fn cached_feature(&self, key: &str) -> Option<bool> {
+        Some(self.feature_enabled(key))
+    }
     /// Returns the current license tier (`"free"`, `"professional"`,
     /// `"enterprise"`, or empty when unknown). Tiers are cumulative.
     fn tier(&self) -> String;

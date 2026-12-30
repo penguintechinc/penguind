@@ -14,19 +14,25 @@
 //! and the license tier exactly once, asynchronously, before the module ever
 //! sees this type (the same one-shot-fetch-and-cache pattern
 //! `penguin-goplugin-host::adapter::ModuleAdapter` already uses for
-//! `commands`/`config_schema`). [`LicenseChecker::feature_enabled`] cannot be
-//! prefetched (the flag key isn't known until called), so an unseen key
-//! returns the house-standard safe default — `false` — and kicks off a
-//! background refresh via `tokio::spawn` for next time, matching
-//! `general.md`'s "new/never-seen flags default OFF" policy exactly.
+//! `commands`/`config_schema`).
+//!
+//! Flags the module names in [`Module::feature_flags`] are fetched before
+//! `init` too, then every [`FLAG_REFRESH`]. Any other key is unknown until a
+//! first call has fetched it: [`LicenseChecker::cached_feature`] says so with
+//! `None`, and [`LicenseChecker::feature_enabled`] answers `false`, matching
+//! `general.md`'s "new/never-seen flags default OFF" policy.
 //!
 //! [`Logger::log`] and [`EventSink::publish`] are sync-and-fire-and-forget
 //! for the same reason: logging and eventing are best-effort, so each call
 //! spawns its RPC rather than blocking the caller on it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 use async_trait::async_trait;
 use tonic::transport::Channel;
@@ -38,6 +44,11 @@ use crate::convert::API_VERSION;
 use crate::error::{MetricsError, SecretError};
 use crate::host::{Event, EventSink, HostServices, LicenseChecker, LogLevel, Logger, Metrics};
 use crate::plugin::error::PluginError;
+
+/// How often the cached feature flags are fetched again.
+const FLAG_REFRESH: Duration = Duration::from_secs(60);
+/// Longest one flag request may take.
+const FLAG_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maps a `SecretsGet` wire error message back to a typed [`SecretError`].
 /// The host sends the exact string `"not found"` for a missing key — see
@@ -111,6 +122,15 @@ impl RemoteHostServices {
             config,
             data_dir,
         })
+    }
+}
+
+impl RemoteHostServices {
+    /// Fetches `keys`, waiting until `deadline` at the latest, then keeps every
+    /// cached flag fresh for as long as these services live. A key that did
+    /// not answer in time stays unknown until it does.
+    pub(crate) async fn prefetch_flags(&self, keys: &'static [&'static str], deadline: Instant) {
+        self.license.prefetch(keys, deadline, FLAG_REFRESH).await;
     }
 }
 
@@ -282,26 +302,60 @@ struct RemoteLicenseChecker {
     flags: Arc<Mutex<HashMap<String, bool>>>,
 }
 
+impl RemoteLicenseChecker {
+    async fn prefetch(&self, keys: &'static [&'static str], deadline: Instant, every: Duration) {
+        if keys.is_empty() {
+            return;
+        }
+        let mut first = JoinSet::new();
+        for key in keys {
+            let (client, flags) = (self.client.clone(), Arc::clone(&self.flags));
+            first.spawn(refresh_feature_flag(client, key.to_string(), flags));
+        }
+        let all = async { while first.join_next().await.is_some() {} };
+        if tokio::time::timeout_at(deadline, all).await.is_err() {
+            tracing::warn!("feature flags did not all answer in time; they are unknown for now");
+        }
+        // Late answers still count.
+        first.detach_all();
+
+        let (client, flags) = (self.client.clone(), Arc::downgrade(&self.flags));
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                let Some(flags) = flags.upgrade() else {
+                    return;
+                };
+                let mut stale: BTreeSet<String> = keys.iter().map(|k| k.to_string()).collect();
+                stale.extend(lock(&flags).keys().cloned());
+                for key in stale {
+                    refresh_feature_flag(client.clone(), key, Arc::clone(&flags)).await;
+                }
+            }
+        });
+    }
+}
+
+/// The cache holds plain values, so a panic elsewhere cannot leave it broken.
+fn lock(flags: &Mutex<HashMap<String, bool>>) -> std::sync::MutexGuard<'_, HashMap<String, bool>> {
+    flags.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl LicenseChecker for RemoteLicenseChecker {
     fn feature_enabled(&self, key: &str) -> bool {
-        let cached = {
-            let flags = self.flags.lock().unwrap_or_else(|e| e.into_inner());
-            flags.get(key).copied()
-        };
-        if let Some(value) = cached {
-            return value;
-        }
-
-        let client = self.client.clone();
-        let key_owned = key.to_string();
-        let flags = Arc::clone(&self.flags);
-        tokio::spawn(async move {
-            refresh_feature_flag(client, key_owned, flags).await;
-        });
         // House policy (general.md, Feature Toggling & License Enforcement):
-        // a never-seen flag defaults OFF while the background refresh above
-        // populates the cache for the next call.
-        false
+        // a never-seen flag defaults OFF.
+        self.cached_feature(key).unwrap_or(false)
+    }
+
+    fn cached_feature(&self, key: &str) -> Option<bool> {
+        let cached = lock(&self.flags).get(key).copied();
+        if cached.is_none() {
+            let client = self.client.clone();
+            let flags = Arc::clone(&self.flags);
+            tokio::spawn(refresh_feature_flag(client, key.to_string(), flags));
+        }
+        cached
     }
 
     fn tier(&self) -> String {
@@ -310,8 +364,7 @@ impl LicenseChecker for RemoteLicenseChecker {
 }
 
 /// Fetches `key`'s current value from the host and writes it into the shared
-/// cache, so the *next* [`RemoteLicenseChecker::feature_enabled`] call for
-/// the same key returns a real answer instead of the safe-default `false`.
+/// cache. A failed request leaves the last known value.
 async fn refresh_feature_flag(
     mut client: HostServiceClient<Channel>,
     key: String,
@@ -321,15 +374,16 @@ async fn refresh_feature_flag(
         api_version: API_VERSION.to_string(),
         key: key.clone(),
     };
-    match client.license_feature_enabled(request).await {
-        Ok(response) => {
+    let reply = client.license_feature_enabled(request);
+    match tokio::time::timeout(FLAG_TIMEOUT, reply).await {
+        Ok(Ok(response)) => {
             let enabled = response.into_inner().enabled;
-            let mut flags = flags.lock().unwrap_or_else(|e| e.into_inner());
-            flags.insert(key, enabled);
+            lock(&flags).insert(key, enabled);
         }
-        Err(status) => {
+        Ok(Err(status)) => {
             tracing::debug!(error = %status, "HostService.LicenseFeatureEnabled failed");
         }
+        Err(_) => tracing::debug!("HostService.LicenseFeatureEnabled timed out"),
     }
 }
 
@@ -369,5 +423,151 @@ mod data_dir_tests {
             data_dir_from("/d".to_string()).unwrap(),
             PathBuf::from("/d")
         );
+    }
+}
+
+/// A `HostService` that answers flags, for tests.
+#[cfg(test)]
+pub(crate) mod fake_host {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use tonic::transport::{Channel, Endpoint, Server};
+    use tonic::{Request, Response, Status};
+
+    use penguin_proto::sdk::v1 as pb;
+    use penguin_proto::sdk::v1::host_service_server::{HostService, HostServiceServer};
+
+    /// Every flag has the value of `on`, told after `delay`.
+    #[derive(Clone, Default)]
+    pub(crate) struct Flags {
+        pub(crate) on: Arc<AtomicBool>,
+        pub(crate) delay: Duration,
+    }
+
+    /// Serves `flags` on a loopback port and connects to it.
+    pub(crate) async fn serve(flags: Flags) -> Channel {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let server = Server::builder().add_service(HostServiceServer::new(flags));
+        tokio::spawn(server.serve_with_incoming(incoming));
+        Endpoint::from_shared(url).unwrap().connect().await.unwrap()
+    }
+
+    type Reply<T> = Result<Response<T>, Status>;
+
+    #[tonic::async_trait]
+    impl HostService for Flags {
+        async fn license_feature_enabled(
+            &self,
+            _: Request<pb::LicenseFeatureEnabledRequest>,
+        ) -> Reply<pb::LicenseFeatureEnabledResponse> {
+            tokio::time::sleep(self.delay).await;
+            let enabled = self.on.load(Ordering::SeqCst);
+            Ok(Response::new(pb::LicenseFeatureEnabledResponse { enabled }))
+        }
+        async fn license_tier(
+            &self,
+            _: Request<pb::LicenseTierRequest>,
+        ) -> Reply<pb::LicenseTierResponse> {
+            Ok(Response::new(pb::LicenseTierResponse::default()))
+        }
+        async fn data_dir(&self, _: Request<pb::DataDirRequest>) -> Reply<pb::DataDirResponse> {
+            let path = "/data".to_string();
+            Ok(Response::new(pb::DataDirResponse { path }))
+        }
+        async fn config(&self, _: Request<pb::ConfigRequest>) -> Reply<pb::ConfigResponse> {
+            Ok(Response::new(pb::ConfigResponse::default()))
+        }
+        async fn log(&self, _: Request<pb::LogRequest>) -> Reply<pb::LogResponse> {
+            Ok(Response::new(pb::LogResponse {}))
+        }
+        async fn secrets_get(
+            &self,
+            _: Request<pb::SecretsGetRequest>,
+        ) -> Reply<pb::SecretsGetResponse> {
+            Err(Status::unimplemented("secrets"))
+        }
+        async fn secrets_set(
+            &self,
+            _: Request<pb::SecretsSetRequest>,
+        ) -> Reply<pb::SecretsSetResponse> {
+            Err(Status::unimplemented("secrets"))
+        }
+        async fn secrets_delete(
+            &self,
+            _: Request<pb::SecretsDeleteRequest>,
+        ) -> Reply<pb::SecretsDeleteResponse> {
+            Err(Status::unimplemented("secrets"))
+        }
+        async fn publish_event(
+            &self,
+            _: Request<pb::PublishEventRequest>,
+        ) -> Reply<pb::PublishEventResponse> {
+            Ok(Response::new(pb::PublishEventResponse {}))
+        }
+    }
+}
+
+#[cfg(test)]
+mod flag_tests {
+    use std::sync::atomic::Ordering;
+
+    use super::fake_host::{Flags, serve};
+    use super::*;
+
+    const KEYS: &[&str] = &["x.disable-a"];
+
+    async fn checker(flags: &Flags) -> Arc<dyn LicenseChecker> {
+        let remote = RemoteHostServices::connect(serve(flags.clone()).await)
+            .await
+            .unwrap();
+        remote.license()
+    }
+
+    #[tokio::test]
+    async fn a_named_flag_is_known_before_it_is_first_read_and_stays_fresh() {
+        let flags = Flags::default();
+        flags.on.store(true, Ordering::SeqCst);
+        let channel = serve(flags.clone()).await;
+        let remote = RemoteHostServices::connect(channel).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let every = Duration::from_millis(20);
+        remote.license.prefetch(KEYS, deadline, every).await;
+        assert_eq!(remote.license.cached_feature(KEYS[0]), Some(true));
+
+        flags.on.store(false, Ordering::SeqCst);
+        for _ in 0..200 {
+            if remote.license.cached_feature(KEYS[0]) == Some(false) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the flag was never fetched again");
+    }
+
+    #[tokio::test]
+    async fn a_slow_flag_is_unknown_and_does_not_hold_the_start() {
+        let flags = Flags {
+            delay: Duration::from_secs(30),
+            ..Flags::default()
+        };
+        let remote = RemoteHostServices::connect(serve(flags).await)
+            .await
+            .unwrap();
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(100);
+        remote.prefetch_flags(KEYS, deadline).await;
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(remote.license().cached_feature(KEYS[0]), None);
+        assert!(!remote.license().feature_enabled(KEYS[0]));
+    }
+
+    #[tokio::test]
+    async fn an_unnamed_flag_is_unknown_on_first_read() {
+        let flags = Flags::default();
+        assert_eq!(checker(&flags).await.cached_feature("other"), None);
     }
 }

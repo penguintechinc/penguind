@@ -46,6 +46,14 @@ An unknown key is refused.
 | `disabled_harnesses` | empty | Harness names refused. |
 | `mcp_isolation_mode` | `host` | `host` or `os`. |
 
+## Kill switches
+
+The `ai-sandbox.disable-*` flags come from the host's licence checker. A plugin
+process fetches them before `init`, within the start deadline, and again every
+60 seconds. One that has not answered takes its safe side until it does: the SNI
+check, binary check, guest Landlock and MCP isolation stay on; plugins, hot
+reload and auto-install stay off.
+
 ## The socket
 
 For a user other than the module's own user to connect, the socket path must be
