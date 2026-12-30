@@ -140,3 +140,29 @@ jobs:
         # dial_windows.rs rather than just type-checking them.
         shell: bash
         run: cargo test -p penguin-ipc --locked
+
+  ai-sandbox-platforms:
+    # Builds and tests penguin-ai-sandbox on the three platforms it targets:
+    # Linux, macOS (Apple silicon) and Windows. The Linux/macOS/Windows
+    # runtime code paths are cfg-gated, so each leg exercises its own branch.
+    # Toolchain pin matches rust-toolchain.toml; no secrets are used.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust (matches rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
+        with:
+          toolchain: '1.97.0'
+      - name: Install protoc (Linux, pinned)
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/setup-protoc
+      - name: build penguin-ai-sandbox
+        shell: bash
+        run: cargo build -p penguin-ai-sandbox --locked
+      - name: test penguin-ai-sandbox
+        shell: bash
+        run: cargo test -p penguin-ai-sandbox --locked -- --test-threads=2
