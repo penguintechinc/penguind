@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::installer::{
-    ARCHIVE_NAME, FileHashes, GVISOR_LINUX_RELEASE, RuntimeInstallStatus, current_linux_pin,
-    inspect_runtime, linux_status, verify_linux_runtime,
+    CURRENT_LINK, FileHashes, GVISOR_LINUX_RELEASE, RELEASES_DIR, RuntimeInstallStatus,
+    current_linux_pin, current_release, inspect_runtime, linux_status, verify_linux_runtime,
 };
 
 /// How long a check may take before it counts as failed.
@@ -99,17 +99,23 @@ fn file_id(path: &Path) -> FileId {
 
 /// The identity of everything a check reads.
 fn identity(bin_dir: &Path) -> Vec<FileId> {
-    let helpers = bin_dir.join("gvisor-bin");
     let mut ids = vec![
         file_id(bin_dir),
-        file_id(&bin_dir.join(ARCHIVE_NAME)),
-        file_id(&bin_dir.join("runsc")),
-        file_id(&helpers),
+        file_id(&bin_dir.join(RELEASES_DIR)),
+        file_id(&bin_dir.join(CURRENT_LINK)),
     ];
-    if let Ok(entries) = std::fs::read_dir(&helpers) {
-        let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
-        paths.sort();
-        ids.extend(paths.iter().map(|p| file_id(p)));
+    let Some(current) = current_release(bin_dir) else {
+        return ids;
+    };
+    let release = bin_dir.join(current);
+    let helpers = release.join("gvisor-bin");
+    for dir in [&release, &helpers] {
+        ids.push(file_id(dir));
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+            paths.sort();
+            ids.extend(paths.iter().map(|p| file_id(p)));
+        }
     }
     ids
 }
@@ -162,7 +168,7 @@ impl RuntimeCheck {
             RuntimeInstallStatus {
                 installed: false,
                 binary_name: "runsc".to_string(),
-                binary_path: bin_dir.join("runsc").display().to_string(),
+                binary_path: bin_dir.join("current/runsc").display().to_string(),
                 version_ref: pin
                     .as_ref()
                     .map_or("unsupported", |p| p.release)
@@ -206,23 +212,34 @@ impl RuntimeCheck {
             let bin_dir = self.bin_dir.clone();
             let full_checks = Arc::clone(&self.full_checks);
             tokio::task::spawn_blocking(move || {
-                let before = identity(&bin_dir);
+                let mut before = identity(&bin_dir);
                 if let Some((seen, status)) = cache.answer.as_ref()
                     && *seen == before
                 {
                     return status.clone();
                 }
-                full_checks.fetch_add(1, Ordering::SeqCst);
-                let verified =
-                    verify_linux_runtime(&bin_dir, &pin.archive_sha256, &mut cache.pinned);
-                let mut status = linux_status(&bin_dir, pin.release, verified);
-                if identity(&bin_dir) != before {
-                    status = refused(status, "runtime files changed while being checked");
-                    cache.answer = None;
-                } else {
-                    cache.answer = settled(&before).then(|| (before, status.clone()));
+                // Twice: an install may switch releases during the first.
+                for _ in 0..2 {
+                    full_checks.fetch_add(1, Ordering::SeqCst);
+                    let verified = verify_linux_runtime(
+                        &bin_dir,
+                        pin.release,
+                        &pin.archive_sha256,
+                        &mut cache.pinned,
+                    );
+                    let status = linux_status(&bin_dir, pin.release, verified);
+                    let after = identity(&bin_dir);
+                    if after == before {
+                        cache.answer = settled(&before).then(|| (before, status.clone()));
+                        return status;
+                    }
+                    before = after;
                 }
-                status
+                cache.answer = None;
+                refused(
+                    linux_status(&bin_dir, pin.release, Ok(String::new())),
+                    "runtime files changed while being checked",
+                )
             })
             .await
         };

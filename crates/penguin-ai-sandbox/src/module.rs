@@ -897,9 +897,24 @@ impl Module for AiSandboxModule {
                         "an install is still writing the runtime; try uninstall again",
                     ));
                 };
-                uninstall_runtime(&runtime_bin_dir(rt))
-                    .map_err(|e| ModuleError::new(e.to_string()))?;
+                let removed = uninstall_runtime(&runtime_bin_dir(rt));
                 rt.runtime.check().await;
+                removed.map_err(|e| ModuleError::new(e.to_string()))?;
+                // Ours to remove only if we chose it, and only if empty.
+                if rt.config.runtime_bin_dir.is_none() {
+                    let dir = runtime_bin_dir(rt);
+                    if let Err(e) = std::fs::remove_dir(&dir)
+                        && !matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                        )
+                    {
+                        return Err(ModuleError::new(format!(
+                            "could not remove {}: {e}",
+                            dir.display()
+                        )));
+                    }
+                }
                 Ok(CommandResult {
                     output: "uninstalled gVisor runtime and wrappers\n".to_string(),
                     json: Vec::new(),
@@ -3218,7 +3233,7 @@ policy:
 
     #[tokio::test]
     async fn registration_is_refused_without_a_verified_runtime() {
-        use crate::installer::test_runtime::seed;
+        use crate::installer::test_runtime::{release_dir, seed};
         let dir = TempDir::new().unwrap();
         let bin = dir.path().join("bin");
         let module = module_with(&dir, &Arc::default(), "").await;
@@ -3227,16 +3242,16 @@ policy:
         type Damage = fn(&std::path::Path);
         let damages: [(&str, Damage); 5] = [
             ("altered", |b| {
-                std::fs::write(b.join("runsc"), b"evil").unwrap()
+                std::fs::write(release_dir(b).join("runsc"), b"evil").unwrap()
             }),
             ("missing", |b| {
-                std::fs::remove_file(b.join("runsc")).unwrap()
+                std::fs::remove_file(release_dir(b).join("runsc")).unwrap()
             }),
             ("helper-gone", |b| {
-                std::fs::remove_file(b.join("gvisor-bin/helper")).unwrap();
+                std::fs::remove_file(release_dir(b).join("gvisor-bin/helper")).unwrap();
             }),
             ("extra", |b| {
-                std::fs::write(b.join("gvisor-bin/extra"), b"x").unwrap()
+                std::fs::write(release_dir(b).join("gvisor-bin/extra"), b"x").unwrap()
             }),
             ("all-gone", |b| std::fs::remove_dir_all(b).unwrap()),
         ];
@@ -3297,7 +3312,8 @@ policy:
         assert_eq!(rt.runtime.full_checks.load(Ordering::SeqCst), 3);
 
         // Same size, same modification time: only the change time differs.
-        let runsc = dir.path().join("bin/runsc");
+        let runsc =
+            crate::installer::test_runtime::release_dir(&dir.path().join("bin")).join("runsc");
         let modified = std::fs::metadata(&runsc).unwrap().modified().unwrap();
         std::fs::write(&runsc, b"runsc-BYTES").unwrap();
         let file = std::fs::File::options().write(true).open(&runsc).unwrap();
@@ -3320,7 +3336,11 @@ policy:
         );
         rt.runtime.check().await;
         let checks = rt.runtime.full_checks.load(Ordering::SeqCst);
-        std::fs::write(dir.path().join("bin/runsc"), b"evil").unwrap();
+        std::fs::write(
+            crate::installer::test_runtime::release_dir(&dir.path().join("bin")).join("runsc"),
+            b"evil",
+        )
+        .unwrap();
 
         // Another check is running: neither waits for it.
         let checking = Arc::clone(&rt.runtime.cache).lock_owned().await;
@@ -3471,6 +3491,31 @@ policy:
         );
         drop(running);
         uninstall.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn setup_waits_for_a_running_install_and_uninstall_leaves_nothing() {
+        let dir = TempDir::new().unwrap();
+        let module = started(&dir, "").await;
+        let rt = module.rt().unwrap();
+        let running = Arc::clone(&rt.install_lock).lock_owned().await;
+        let (setup, flags) = (["setup".to_string()], HashMap::new());
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(300),
+                module.dispatch(&setup, &flags, &[])
+            )
+            .await
+            .is_err(),
+            "setup did not wait"
+        );
+        drop(running);
+        module
+            .dispatch(&["uninstall".to_string()], &flags, &[])
+            .await
+            .unwrap();
+        assert!(!dir.path().join("bin").exists());
+        assert!(!rt.runtime.last().installed);
     }
 
     #[tokio::test]
