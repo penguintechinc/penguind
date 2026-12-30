@@ -244,9 +244,11 @@ under `plugin_warnings` in `status`; the others work. Only the hash of the
 manifest is recorded. No plugin binary is hashed. Harnesses from plugins are
 ignored on managed machines.
 
-penguind serves each external penguind plugin its own `HostService` connection.
-A plugin still runs as the daemon's user: the connection limits what it is
-handed, not what that user can read.
+**Plugins are not isolated from each other.** penguind serves each external
+penguind plugin its own `HostService` connection, which limits what the plugin
+is handed. Every plugin still runs as the daemon's OS user and can read what
+that user can, including the stored secrets of every module. Treat every
+installed plugin as trusted with all of them.
 
 ## Host broker
 
@@ -294,6 +296,15 @@ This module:
 
 ## Limits
 
+- The proxy's owner check exists on Linux only; elsewhere the token is the only
+  control. On Linux it depends on whoever connects to the proxy for a sandbox
+  running as the UID that registered it, or as root. A launcher that relays
+  sandbox traffic as another user is refused.
+- The shipped systemd unit sets `ProtectHome=true` and `PrivateTmp=true`, so the
+  daemon cannot see users' homes or their `/tmp`. Checks of paths under a home
+  refuse. `/tmp` is the daemon's own: a check of a path there judges the name as
+  written, not the user's files, so a launcher must open the returned path
+  without following links.
 - Events the egress proxies dropped are counted in memory and saved with the
   audit queue; a crash loses the counts not yet saved.
 - Verification unpacks the archive under the system temporary directory, which
