@@ -105,6 +105,13 @@ pub struct FilesystemPolicy {
     /// Always `true` in effective policy; protects `.git/hooks` read-only.
     #[serde(default = "default_true")]
     pub protect_git_hooks: bool,
+    /// The rules in force before each overlay. Access is the least that these
+    /// lists and every ceiling allow, so an overlay can never widen access,
+    /// however removing or adding an entry changes how links are judged.
+    /// Anything that mounts paths must therefore ask [`resolve_fs_access`] and
+    /// not read the lists above directly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ceilings: Vec<FilesystemPolicy>,
 }
 
 impl Default for FilesystemPolicy {
@@ -114,6 +121,7 @@ impl Default for FilesystemPolicy {
             read_write: Vec::new(),
             deny: Vec::new(),
             protect_git_hooks: true,
+            ceilings: Vec::new(),
         }
     }
 }
@@ -377,6 +385,12 @@ pub fn apply_managed_overlay(
                 set.insert(d.clone());
             }
             out.filesystem.deny = set.into_iter().collect();
+        }
+        if out.filesystem != managed.filesystem {
+            let mut before = managed.filesystem.clone();
+            let mut ceilings = std::mem::take(&mut before.ceilings);
+            ceilings.push(before);
+            out.filesystem.ceilings = ceilings;
         }
     }
 
@@ -777,7 +791,27 @@ pub enum FsAccess {
     None,
 }
 
-/// Resolves filesystem access for `target_path`:
+/// Resolves filesystem access for `target_path`: the least that the policy and
+/// each of its ceilings allow. The invariant: for every path, access after
+/// [`apply_managed_overlay`] is never more than access before it.
+pub fn resolve_fs_access(
+    policy: &EffectivePolicy,
+    target_path: &str,
+    home_dir: Option<&str>,
+) -> FsAccess {
+    let layers = std::iter::once(&policy.filesystem).chain(&policy.filesystem.ceilings);
+    layers
+        .map(|fs| layer_access(fs, target_path, home_dir))
+        .min_by_key(|access| match access {
+            FsAccess::Deny => 0,
+            FsAccess::None => 1,
+            FsAccess::ReadOnly => 2,
+            FsAccess::ReadWrite => 3,
+        })
+        .unwrap_or(FsAccess::Deny)
+}
+
+/// Access under one set of rules:
 /// - `deny` always wins.
 /// - Between `read_only` and `read_write`, the deepest matching path wins.
 /// - On equal depth, `read_only` wins.
@@ -789,11 +823,7 @@ pub enum FsAccess {
 ///   `read_only` entry still downgrades whatever it points at.
 /// - On macOS, `deny` and `read_only` match case-insensitively; grants match
 ///   exactly, so a case mismatch refuses rather than allows.
-pub fn resolve_fs_access(
-    policy: &EffectivePolicy,
-    target_path: &str,
-    home_dir: Option<&str>,
-) -> FsAccess {
+fn layer_access(fs: &FilesystemPolicy, target_path: &str, home_dir: Option<&str>) -> FsAccess {
     let fold = cfg!(target_os = "macos");
     let home = match home_dir.map(normalize_path) {
         Some(Ok(h)) if h.starts_with('/') => Some(h),
@@ -805,7 +835,7 @@ pub fn resolve_fs_access(
         return FsAccess::Deny;
     };
 
-    for raw in &policy.filesystem.deny {
+    for raw in &fs.deny {
         // A deny entry that cannot be applied refuses the request.
         let Some(lexical) = expand(raw) else {
             return FsAccess::Deny;
@@ -824,7 +854,6 @@ pub fn resolve_fs_access(
     }
     let mut entries = Vec::new();
     let mut force_read_only = false;
-    let fs = &policy.filesystem;
     let allow = fs.read_only.iter().map(|p| (p, true));
     for (raw, read_only) in allow.chain(fs.read_write.iter().map(|p| (p, false))) {
         match expand(raw) {
@@ -1587,5 +1616,126 @@ mod tests {
         let out = apply_managed_overlay(&base, &ov).unwrap();
         assert_eq!(t.access(&out, "secret/shadow"), FsAccess::None);
         assert_eq!(t.access(&out, "work/link/shadow"), FsAccess::None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nested_protections_and_denies_survive_removing_their_tree() {
+        let t = Tree::new(&["work/sub", "secret"]);
+        t.link(&t.p("secret"), "work/sub/tosecret");
+        let base = t.policy(&["work"], &["work/sub"], &["secret"]);
+        let out = apply_managed_overlay(&base, "filesystem:\n  read_write: []\n").unwrap();
+        assert_eq!(t.access(&out, "work/f"), FsAccess::None);
+        assert_eq!(t.access(&out, "work/sub/f"), FsAccess::ReadOnly);
+        assert_eq!(t.access(&out, "work/sub/tosecret/f"), FsAccess::Deny);
+        assert_eq!(t.access(&out, "secret/f"), FsAccess::Deny);
+    }
+
+    /// How much an access lets the sandbox do.
+    #[cfg(unix)]
+    fn rank(access: FsAccess) -> u8 {
+        match access {
+            FsAccess::Deny => 0,
+            FsAccess::None => 1,
+            FsAccess::ReadOnly => 2,
+            FsAccess::ReadWrite => 3,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overlay_cannot_redirect_access_by_removing_the_enclosing_entry() {
+        let t = Tree::new(&["work", "outside"]);
+        t.link(&t.p("outside"), "work/link");
+        let base = t.policy(&["work"], &[], &[]);
+        let ov = format!(
+            "filesystem:\n  read_write: []\n  read_only: [\"{}\"]\n",
+            t.p("work/link")
+        );
+        let out = apply_managed_overlay(&base, &ov).unwrap();
+        assert_eq!(t.access(&out, "outside/secret"), FsAccess::None);
+        assert_eq!(t.access(&out, "work/link/secret"), FsAccess::None);
+    }
+
+    /// For every generated managed policy and overlay, and every path of a
+    /// small tree with links, the overlay never allows more than before.
+    #[cfg(unix)]
+    #[test]
+    fn no_overlay_ever_allows_more_than_the_policy_it_tightens() {
+        let t = Tree::new(&["work/sub", "outside", "secret"]);
+        t.link(&t.p("outside"), "work/link");
+        t.link(&t.p("work/sub"), "work/sublink");
+        t.link(&t.p("secret"), "work/sub/tosecret");
+        let entries = [
+            "work",
+            "work/sub",
+            "work/link",
+            "work/sublink",
+            "work/sub/tosecret",
+            "outside",
+        ];
+        let probes: Vec<String> = entries
+            .iter()
+            .chain(&["secret", "work/file", "work/sub/file"])
+            .flat_map(|e| [(*e).to_string(), format!("{e}/f")])
+            .collect();
+        let managed = [
+            t.policy(&["work"], &[], &[]),
+            t.policy(&["work"], &["work/sub"], &["secret"]),
+            t.policy(&["work", "work/link"], &["work/sublink"], &[]),
+            t.policy(&["outside"], &["work"], &["work/sub"]),
+        ];
+        let list = |names: &[&str]| {
+            let quoted: Vec<String> = names.iter().map(|n| format!("\"{}\"", t.p(n))).collect();
+            format!("[{}]", quoted.join(", "))
+        };
+        let writable = [
+            None,
+            Some(vec![]),
+            Some(vec!["work"]),
+            Some(vec!["work/sub"]),
+        ];
+        let denied = [None, Some(vec!["work/link"]), Some(vec!["work/sub"])];
+        let mut overlays = Vec::new();
+        for mask in 0u32..1 << entries.len() {
+            let read_only: Vec<&str> = (0..entries.len())
+                .filter(|i| mask & (1 << i) != 0)
+                .map(|i| entries[i])
+                .collect();
+            for rw in &writable {
+                for deny in &denied {
+                    let mut ov = format!("filesystem:\n  read_only: {}\n", list(&read_only));
+                    if let Some(rw) = rw {
+                        ov.push_str(&format!("  read_write: {}\n", list(rw)));
+                    }
+                    if let Some(deny) = deny {
+                        ov.push_str(&format!("  deny: {}\n", list(deny)));
+                    }
+                    overlays.push(ov);
+                }
+            }
+        }
+        let check = |before: &EffectivePolicy, after: &EffectivePolicy, what: &str| {
+            for probe in &probes {
+                let (was, is) = (t.access(before, probe), t.access(after, probe));
+                assert!(rank(is) <= rank(was), "{probe}: {was:?} -> {is:?}\n{what}");
+            }
+        };
+        let mut applied = 0;
+        for base in &managed {
+            for (n, ov) in overlays.iter().enumerate() {
+                let Ok(once) = apply_managed_overlay(base, ov) else {
+                    continue;
+                };
+                applied += 1;
+                check(base, &once, ov);
+                // Overlays stack: a second one may not undo the first.
+                let second = &overlays[(n * 7 + 3) % overlays.len()];
+                if let Ok(twice) = apply_managed_overlay(&once, second) {
+                    check(&once, &twice, &format!("{ov}---\n{second}"));
+                }
+            }
+        }
+        assert!(applied > 500, "only {applied} overlays were accepted");
     }
 }
