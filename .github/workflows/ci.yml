@@ -142,7 +142,7 @@ jobs:
         run: cargo test -p penguin-ipc --locked
 
   ai-sandbox-platforms:
-    # Builds and tests penguin-ai-sandbox on the three platforms it targets:
+    # Lints, builds and tests penguin-ai-sandbox on the three platforms it targets:
     # Linux, macOS (Apple silicon) and Windows. The Linux/macOS/Windows
     # runtime code paths are cfg-gated, so each leg exercises its own branch.
     # Toolchain pin matches rust-toolchain.toml; no secrets are used.
@@ -150,13 +150,17 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    # Linux uses the same runner choice and container as the `rust` job; an
+    # empty `container` runs the macOS and Windows legs on the hosted runner.
+    runs-on: ${{ matrix.os != 'ubuntu-latest' && matrix.os || (((github.event_name == 'pull_request' && (github.base_ref == 'main' || github.event.pull_request.head.repo.full_name != github.repository)) || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))) || github.event_name == 'release') && 'ubuntu-latest' || fromJSON('{"group":"dal2alpha","labels":["dal2-alpha-ci"]}')) }}
+    container: ${{ matrix.os == 'ubuntu-latest' && 'rust:1.97-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust (matches rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
         with:
           toolchain: '1.97.0'
+          components: clippy
       - name: Install protoc (Linux, pinned)
         if: runner.os == 'Linux'
         uses: ./.github/actions/setup-protoc
@@ -191,6 +195,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/protoc"
           powershell.exe -NoProfile -Command 'Expand-Archive -LiteralPath protoc.zip -DestinationPath "$env:RUNNER_TEMP\protoc" -Force'
           echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+      - name: clippy penguin-ai-sandbox (warnings = errors)
+        shell: bash
+        run: cargo clippy -p penguin-ai-sandbox --all-targets --locked -- -D warnings
       - name: build penguin-ai-sandbox
         shell: bash
         run: cargo build -p penguin-ai-sandbox --locked

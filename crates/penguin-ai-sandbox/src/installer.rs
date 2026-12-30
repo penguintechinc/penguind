@@ -321,13 +321,15 @@ fn check_bin_dir(bin_dir: &Path) -> Result<(), AiSandboxError> {
 
 /// A new directory only this user can enter.
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        fs::DirBuilder::new().mode(0o700).create(dir)
     }
-    builder.create(dir)
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(dir)
+    }
 }
 
 fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
@@ -1138,6 +1140,7 @@ mod tests {
         assert!(!inspect_runtime_for(&bin_dir, "macos").installed);
     }
 
+    #[cfg(unix)]
     fn local<'a>(sha256: &'a str, assets: &'a Path) -> Source<'a> {
         Source {
             release: "release-test",
@@ -1157,6 +1160,7 @@ mod tests {
         names
     }
 
+    #[cfg(unix)]
     /// A release archive staged for install, and its pin.
     fn staged(dir: &Path, runsc: &[u8]) -> String {
         fs::create_dir_all(dir).unwrap();
@@ -1165,6 +1169,7 @@ mod tests {
         hex(&Sha256::digest(&archive))
     }
 
+    #[cfg(unix)]
     async fn install(bin: &Path, assets: &Path, sha: &str) -> Result<(), AiSandboxError> {
         install_linux(bin, &local(sha, assets), Arc::new(()), |from, to| {
             fs::copy(from, to)

@@ -79,6 +79,7 @@ impl CoreSystemBroker {
     }
 
     /// Runs filesystem checks in `fs`, within the share of `peer_uid`.
+    #[cfg(any(unix, test))]
     pub(crate) fn for_peer(mut self, fs: Arc<FsPool>, peer_uid: u32) -> Self {
         self.fs = fs;
         self.peer_uid = peer_uid;

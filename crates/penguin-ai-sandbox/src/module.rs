@@ -25,23 +25,29 @@ use crate::installer::{
     RuntimeInstallStatus, file_sha256, install_agent_wrappers, install_gvisor_runtime_held,
     runtime_target_for, uninstall_runtime,
 };
-use crate::ipc::{IpcHandler, IpcRequest, IpcResponse, PolicySnapshot};
+use crate::ipc::PolicySnapshot;
+#[cfg(any(unix, test))]
+use crate::ipc::{IpcHandler, IpcRequest, IpcResponse};
 use crate::local_files::LocalFiles;
 use crate::metrics::AiSandboxMetrics;
-use crate::plugins::{ManagedMcp, PluginManifest, PluginRegistry, build_mcp_isolation_plan};
+#[cfg(any(unix, test))]
+use crate::plugins::{ManagedMcp, build_mcp_isolation_plan};
+use crate::plugins::{PluginManifest, PluginRegistry};
 use crate::policy::{
-    EffectivePolicy, FsAccess, apply_managed_overlay, check_overlay_for_managed,
-    compile_policy_input, compile_unmanaged_policy, resolve_fs,
+    EffectivePolicy, apply_managed_overlay, check_overlay_for_managed, compile_policy_input,
+    compile_unmanaged_policy,
 };
+#[cfg(any(unix, test))]
+use crate::policy::{FsAccess, resolve_fs};
 use crate::runtime_check::{RuntimeCheck, compiled_pin};
 use crate::store::{
-    AuditEvent, AuditQueue, CachedPolicyState, SandboxInventory, SandboxRecord, current_boot_id,
-    process_exists, validate_audit_event,
+    AuditEvent, AuditQueue, CachedPolicyState, SandboxInventory, current_boot_id, process_exists,
 };
-use crate::user_proxy::{
-    AUDIT_CHANNEL_CAPACITY, AuthFailures, SandboxEgressProxy, UNAUTHENTICATED_SANDBOX_ID,
-    start_egress_proxy_counting,
-};
+#[cfg(any(unix, test))]
+use crate::store::{SandboxRecord, validate_audit_event};
+use crate::user_proxy::{AUDIT_CHANNEL_CAPACITY, AuthFailures, SandboxEgressProxy};
+#[cfg(any(unix, test))]
+use crate::user_proxy::{UNAUTHENTICATED_SANDBOX_ID, start_egress_proxy_counting};
 
 /// How long `stop` waits for the background tasks before dropping them.
 const TASK_STOP_DEADLINE: Duration = Duration::from_secs(10);
@@ -1133,6 +1139,7 @@ impl Module for AiSandboxModule {
 }
 
 /// Sandboxes one user may have that are not yet stopped.
+#[cfg(any(unix, test))]
 const MAX_SANDBOXES_PER_UID: usize = 64;
 /// How often the policy of live proxies is rebuilt, so that tightening it does
 /// not depend on a sandbox polling.
@@ -1146,11 +1153,12 @@ fn home_of(uid: u32) -> Option<String> {
     user.dir.to_str().map(str::to_string)
 }
 
-#[cfg(not(unix))]
+#[cfg(all(test, not(unix)))]
 fn home_of(_uid: u32) -> Option<String> {
     None
 }
 
+#[cfg(any(unix, test))]
 /// Whether `uid` may register `sandbox_id` now.
 fn may_register(inv: &SandboxInventory, sandbox_id: &str, uid: u32) -> Result<(), String> {
     if inv.get(sandbox_id).is_some_and(|r| r.state != "stopped") {
@@ -1226,10 +1234,12 @@ fn bind_ipc_socket(config: &ModuleConfig) -> Result<crate::ipc::IpcServer, AiSan
     crate::ipc::bind_ipc(&path, allowed, config.socket_gid)
 }
 
+#[cfg(any(unix, test))]
 struct RuntimeIpcHandler {
     rt: Arc<ModuleRuntime>,
 }
 
+#[cfg(any(unix, test))]
 #[async_trait]
 impl IpcHandler for RuntimeIpcHandler {
     fn accept_state(&self, error: Option<String>) {

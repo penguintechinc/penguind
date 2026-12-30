@@ -12,10 +12,9 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
 use crate::error::AiSandboxError;
-use crate::policy::{
-    EffectivePolicy, is_unsafe_char, parse_iso8601_utc_secs, sanitize_unsafe_chars,
-    validate_sandbox_id,
-};
+use crate::policy::{EffectivePolicy, sanitize_unsafe_chars};
+#[cfg(any(unix, test))]
+use crate::policy::{is_unsafe_char, parse_iso8601_utc_secs, validate_sandbox_id};
 
 /// Maximum number of audit events in a single `POST /agent/audit` upload.
 pub const MAX_AUDIT_BATCH_EVENTS: usize = 500;
@@ -99,9 +98,11 @@ const MAX_EVENT_HOST: usize = 255;
 const MAX_EVENT_REASON: usize = 255;
 const MAX_EVENT_RULE: usize = 300;
 const MAX_EVENT_BINARY: usize = 4096;
+#[cfg(any(unix, test))]
 /// How far ahead of this machine's clock a timestamp may be.
 const MAX_CLOCK_SKEW_SECS: i64 = 24 * 60 * 60;
 
+#[cfg(any(unix, test))]
 /// Parses a timestamp with offset that is at most 24 hours in the future.
 pub(crate) fn valid_timestamp(text: &str) -> bool {
     let now = std::time::SystemTime::now()
@@ -110,6 +111,7 @@ pub(crate) fn valid_timestamp(text: &str) -> bool {
     parse_iso8601_utc_secs(text).is_some_and(|t| t <= now + MAX_CLOCK_SKEW_SECS)
 }
 
+#[cfg(any(unix, test))]
 fn is_canonical_uuid(text: &str) -> bool {
     text.len() == 36
         && text.bytes().enumerate().all(|(i, b)| match i {
@@ -118,6 +120,7 @@ fn is_canonical_uuid(text: &str) -> bool {
         })
 }
 
+#[cfg(any(unix, test))]
 /// Checks an event supplied over IPC. Events the proxy creates are bounded
 /// with [`bound_audit_strings`] so they pass the same rules.
 pub(crate) fn validate_audit_event(event: &AuditEvent) -> Result<(), &'static str> {

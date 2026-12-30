@@ -8,14 +8,19 @@
 
 #[cfg(unix)]
 use nix::fcntl::{Flock, FlockArg};
+#[cfg(unix)]
 use std::collections::{BTreeSet, HashMap};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
@@ -23,8 +28,10 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Semaphore;
 #[cfg(unix)]
 use tokio::task::JoinSet;
+#[cfg(unix)]
 use tokio_util::sync::CancellationToken;
 
+#[cfg(unix)]
 use crate::error::AiSandboxError;
 use crate::plugins::{McpIsolationMode, McpOsIsolationPlan};
 use crate::policy::{EffectivePolicy, FsAccess};
@@ -34,6 +41,7 @@ use penguin_sdk::{BrokerRequest, BrokerResponse};
 /// Maximum single-line IPC message size (1 MiB) to prevent unbounded memory growth.
 pub const MAX_IPC_LINE_BYTES: u64 = 1_048_576;
 
+#[cfg(unix)]
 /// Bounds on what IPC peers can hold open.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct IpcLimits {
@@ -45,6 +53,7 @@ pub(crate) struct IpcLimits {
     pub(crate) idle: Duration,
 }
 
+#[cfg(unix)]
 impl Default for IpcLimits {
     fn default() -> Self {
         Self {
@@ -58,8 +67,10 @@ impl Default for IpcLimits {
 /// How long requests being answered have to finish when the server stops.
 #[cfg(unix)]
 const CONNECTION_DRAIN: Duration = Duration::from_secs(2);
+#[cfg(unix)]
 /// First and longest pause after a failed `accept`.
 const ACCEPT_BACKOFF: (Duration, Duration) = (Duration::from_millis(50), Duration::from_secs(1));
+#[cfg(unix)]
 /// An `accept` that only waits this long after a failure is working again.
 const ACCEPT_RECOVERED_AFTER: Duration = Duration::from_millis(200);
 
