@@ -69,6 +69,8 @@ struct ModuleRuntime {
     audit_loss_unknown: bool,
     inventory: Mutex<SandboxInventory>,
     plugins: Mutex<PluginRegistry>,
+    /// Filesystem work done for IPC peers.
+    fs: Arc<FsPool>,
     proxies: Mutex<HashMap<String, SandboxEgressProxy>>,
     auth_failures: Arc<AuthFailures>,
     /// Set by `stop`; written and read only while `proxies` is locked, so no
@@ -237,6 +239,7 @@ impl Module for AiSandboxModule {
             inventory: Mutex::new(inventory),
             plugins: Mutex::new(plugins),
             proxies: Mutex::new(HashMap::new()),
+            fs: Arc::new(FsPool::standard()),
             auth_failures: Arc::default(),
             stopped: AtomicBool::new(false),
             ipc_error: std::sync::Mutex::new(None),
@@ -473,6 +476,17 @@ impl Module for AiSandboxModule {
             return HealthReport {
                 level: HealthLevel::Degraded,
                 message: format!("IPC server not accepting: {err}"),
+                checked_at: SystemTime::now(),
+            };
+        }
+        let stuck = rt.fs.stuck();
+        if stuck > 0 {
+            return HealthReport {
+                level: HealthLevel::Degraded,
+                message: format!(
+                    "{stuck} filesystem checks are stuck, likely on a hung mount; \
+                     their requests are refused"
+                ),
                 checked_at: SystemTime::now(),
             };
         }
@@ -1359,7 +1373,8 @@ impl IpcHandler for RuntimeIpcHandler {
             }
             IpcRequest::BrokerCall { request } => {
                 let snap = build_policy_snapshot(&self.rt).await;
-                let broker = CoreSystemBroker::with_default_grants(snap.policy);
+                let broker = CoreSystemBroker::with_default_grants(snap.policy)
+                    .for_peer(Arc::clone(&self.rt.fs), peer_uid);
                 // Never trust a caller-supplied module name over the user UDS.
                 match broker.execute(MODULE_NAME, request).await {
                     Ok(response) => IpcResponse::Broker { response },
@@ -1372,8 +1387,10 @@ impl IpcHandler for RuntimeIpcHandler {
                 let snap = build_policy_snapshot(&self.rt).await;
                 // The home is the peer's own, from the system, never the client's.
                 // Without one, `~` entries cannot be applied, so the check is denied.
-                let decision = FsPool::shared()
-                    .run(move || {
+                let decision = self
+                    .rt
+                    .fs
+                    .run(peer_uid, move || {
                         home_of(peer_uid).map(|home| resolve_fs(&snap.policy, &path, Some(&home)))
                     })
                     .await
@@ -1412,8 +1429,10 @@ impl IpcHandler for RuntimeIpcHandler {
                 } else {
                     mode
                 };
-                let planned = FsPool::shared()
-                    .run(move || {
+                let planned = self
+                    .rt
+                    .fs
+                    .run(peer_uid, move || {
                         let home = home_of(peer_uid);
                         build_mcp_isolation_plan(
                             effective_mode,
@@ -3060,6 +3079,20 @@ policy:
                 .message
                 .contains("too many open files")
         );
+    }
+
+    #[tokio::test]
+    async fn health_says_when_filesystem_work_is_stuck() {
+        let dir = TempDir::new().unwrap();
+        let module = started(&dir, "").await;
+        let fs = Arc::clone(&module.rt().unwrap().fs);
+        let (release, hung) = std::sync::mpsc::channel::<()>();
+        // The pool's own deadline is seconds; do not wait it out twice.
+        assert!(fs.run(1, move || hung.recv().is_ok()).await.is_none());
+        let health = module.health().await;
+        assert_eq!(health.level, HealthLevel::Degraded);
+        assert!(health.message.contains("stuck"), "{}", health.message);
+        release.send(()).unwrap();
     }
 
     async fn ipc_as(module: &AiSandboxModule, uid: u32, req: IpcRequest) -> IpcResponse {

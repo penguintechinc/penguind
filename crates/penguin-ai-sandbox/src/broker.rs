@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 
@@ -31,6 +32,9 @@ const ALLOWED_HOOK_CONFIG_SUFFIXES: &[&str] = &[
 pub struct CoreSystemBroker {
     grants: BTreeMap<String, BTreeSet<SystemCapability>>,
     effective_policy: EffectivePolicy,
+    /// Where and for whom filesystem checks run.
+    fs: Arc<FsPool>,
+    peer_uid: u32,
 }
 
 impl Default for CoreSystemBroker {
@@ -69,7 +73,16 @@ impl CoreSystemBroker {
         Self {
             grants,
             effective_policy,
+            fs: Arc::clone(FsPool::shared()),
+            peer_uid: 0,
         }
+    }
+
+    /// Runs filesystem checks in `fs`, within the share of `peer_uid`.
+    pub(crate) fn for_peer(mut self, fs: Arc<FsPool>, peer_uid: u32) -> Self {
+        self.fs = fs;
+        self.peer_uid = peer_uid;
+        self
     }
 
     /// Returns `true` if `module` is authorized to invoke `cap`.
@@ -191,8 +204,10 @@ impl SystemBroker for CoreSystemBroker {
                 ..
             } => {
                 let target = target_path.clone();
-                FsPool::shared()
-                    .run(move || Self::validate_hook_config_path(&target))
+                self.fs
+                    .run(self.peer_uid, move || {
+                        Self::validate_hook_config_path(&target)
+                    })
                     .await
                     .ok_or_else(|| ModuleError::new("host config path check timed out"))?
                     .map_err(|e| ModuleError::new(e.to_string()))?;
