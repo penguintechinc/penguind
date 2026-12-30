@@ -147,6 +147,18 @@ pub struct PolicySnapshot {
     pub stop_sandbox_ids: Vec<String>,
 }
 
+/// The outcome of a `RecordAudit` of which at least one event was stored.
+/// The stored ones must not be sent again.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AuditReceipt {
+    /// Events stored.
+    pub accepted: usize,
+    /// Events not stored; each is counted as dropped.
+    pub refused: usize,
+    /// Zero-based positions in the request of the events not stored.
+    pub refused_positions: Vec<usize>,
+}
+
 /// Response returned by the system module over the local UDS.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -183,9 +195,13 @@ pub enum IpcResponse {
         /// Isolation plan.
         plan: Box<McpOsIsolationPlan>,
     },
-    /// Simple acknowledgement.
-    Ok,
-    /// Request refused or failed.
+    /// The request was carried out.
+    Ok {
+        /// What became of each event of a `RecordAudit`; absent otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audit: Option<AuditReceipt>,
+    },
+    /// Request refused or failed. For `RecordAudit`: no event was stored.
     Error {
         /// Error description.
         message: String,
@@ -221,13 +237,17 @@ impl std::fmt::Debug for IpcResponse {
                 .field("resolved_path", resolved_path)
                 .finish(),
             Self::McpPlan { plan } => f.debug_struct("McpPlan").field("plan", plan).finish(),
-            Self::Ok => f.write_str("Ok"),
+            Self::Ok { audit: None } => f.write_str("Ok"),
+            Self::Ok { audit } => f.debug_struct("Ok").field("audit", audit).finish(),
             Self::Error { message } => f.debug_struct("Error").field("message", message).finish(),
         }
     }
 }
 
 impl IpcResponse {
+    /// The plain acknowledgement.
+    pub const OK: Self = Self::Ok { audit: None };
+
     /// Formats a [`FsAccess`] value for [`IpcResponse::FsDecision`].
     pub fn fs_access_label(access: FsAccess) -> &'static str {
         match access {
@@ -732,7 +752,7 @@ mod tests {
                         stop_sandbox_ids: Vec::new(),
                     }),
                 },
-                _ => IpcResponse::Ok,
+                _ => IpcResponse::OK,
             }
         }
     }
@@ -894,7 +914,7 @@ mod tests {
     #[async_trait::async_trait]
     impl IpcHandler for States {
         async fn handle(&self, _peer_uid: u32, _req: IpcRequest) -> IpcResponse {
-            IpcResponse::Ok
+            IpcResponse::OK
         }
         fn accept_state(&self, error: Option<String>) {
             self.0.lock().unwrap().push(error);
@@ -950,7 +970,7 @@ mod tests {
             .store(false, std::sync::atomic::Ordering::SeqCst);
         until(|| states.0.lock().unwrap().last() == Some(&None)).await;
         let reply = send_ipc_request(&sock, &IpcRequest::GetPolicy).await;
-        assert!(matches!(reply, Ok(IpcResponse::Ok)), "{reply:?}");
+        assert!(matches!(reply, Ok(IpcResponse::Ok { .. })), "{reply:?}");
         cancel.cancel();
     }
 
@@ -1019,7 +1039,7 @@ mod tests {
             tokio::time::sleep(self.delay).await;
             self.finished
                 .store(true, std::sync::atomic::Ordering::SeqCst);
-            IpcResponse::Ok
+            IpcResponse::OK
         }
     }
 

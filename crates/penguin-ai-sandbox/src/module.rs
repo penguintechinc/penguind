@@ -27,7 +27,7 @@ use crate::installer::{
 };
 use crate::ipc::PolicySnapshot;
 #[cfg(any(unix, test))]
-use crate::ipc::{IpcHandler, IpcRequest, IpcResponse};
+use crate::ipc::{AuditReceipt, IpcHandler, IpcRequest, IpcResponse};
 use crate::local_files::LocalFiles;
 use crate::metrics::AiSandboxMetrics;
 #[cfg(any(unix, test))]
@@ -1431,7 +1431,7 @@ impl IpcHandler for RuntimeIpcHandler {
                 match state.as_str() {
                     "running" => {
                         if inv.get(&sandbox_id).is_some_and(|r| r.state == "running") {
-                            IpcResponse::Ok
+                            IpcResponse::OK
                         } else {
                             IpcResponse::Error {
                                 message: "a stopping or stopped sandbox cannot resume".to_string(),
@@ -1452,22 +1452,31 @@ impl IpcHandler for RuntimeIpcHandler {
                             .metrics
                             .running_sandboxes
                             .set(inv.running_count() as i64);
-                        IpcResponse::Ok
+                        IpcResponse::OK
                     }
                     _ => IpcResponse::Error {
                         message: "unsupported sandbox state".to_string(),
                     },
                 }
             }
-            IpcRequest::RecordAudit { mut events } => {
+            IpcRequest::RecordAudit { events: offered } => {
                 // Only events of this peer's own sandboxes are taken; each
                 // other one is refused and counted.
-                let offered = events.len();
+                let mut events = Vec::new();
+                // Positions in the request of the events taken, and refused.
+                let (mut taken, mut refused) = (Vec::new(), Vec::new());
                 {
                     let inv = self.rt.inventory.lock().await;
-                    events.retain(|ev| inv.is_owned_by(&ev.sandbox_id, peer_uid));
+                    for (position, event) in offered.into_iter().enumerate() {
+                        if inv.is_owned_by(&event.sandbox_id, peer_uid) {
+                            taken.push(position);
+                            events.push(event);
+                        } else {
+                            refused.push(position);
+                        }
+                    }
                 }
-                let unowned = offered - events.len();
+                let unowned = refused.len();
                 count_lost(&self.rt, unowned as u64);
                 if let Some(field) = events.iter().find_map(|ev| validate_audit_event(ev).err()) {
                     // The whole batch is refused, so all of it is lost.
@@ -1481,15 +1490,33 @@ impl IpcHandler for RuntimeIpcHandler {
                 for ev in &events {
                     count_decision(&self.rt, ev);
                 }
-                match enqueue_audit(&self.rt, events).await {
-                    Ok(()) if unowned > 0 => IpcResponse::Error {
-                        message: format!(
-                            "refused {unowned} audit events for sandboxes this peer does not own; \
-                             the others were stored"
-                        ),
-                    },
-                    Ok(()) => IpcResponse::Ok,
-                    Err(message) => IpcResponse::Error { message },
+                let written = match enqueue_audit(&self.rt, events).await {
+                    Ok(written) => written,
+                    Err(message) => return IpcResponse::Error { message },
+                };
+                let accepted = taken.len() - written.unstored.len();
+                refused.extend(written.unstored.iter().filter_map(|&n| taken.get(n)));
+                refused.sort_unstable();
+                // An error only if nothing was stored: the client may then
+                // send it all again without duplicating anything.
+                if accepted == 0 && !refused.is_empty() {
+                    let message = if unowned == refused.len() {
+                        format!(
+                            "refused {unowned} audit events for sandboxes this peer does not own"
+                        )
+                    } else {
+                        written
+                            .failure
+                            .unwrap_or_else(|| "no audit event could be stored".to_string())
+                    };
+                    return IpcResponse::Error { message };
+                }
+                IpcResponse::Ok {
+                    audit: Some(AuditReceipt {
+                        accepted,
+                        refused: refused.len(),
+                        refused_positions: refused,
+                    }),
                 }
             }
             IpcRequest::BrokerCall { request } => {
@@ -1661,9 +1688,18 @@ impl Drop for Unstored<'_> {
     }
 }
 
+/// Which of the events handed to the queue it did not store.
+#[derive(Debug, Default)]
+struct Written {
+    /// Their positions among those handed over.
+    unstored: Vec<usize>,
+    /// Why the last write failed, if one did.
+    failure: Option<String>,
+}
+
 /// Appends `events` to the audit queue on a blocking thread: a full queue
 /// rewrites and syncs its log, which must not stall the async runtime.
-async fn enqueue_audit(rt: &ModuleRuntime, events: Vec<AuditEvent>) -> Result<(), String> {
+async fn enqueue_audit(rt: &ModuleRuntime, events: Vec<AuditEvent>) -> Result<Written, String> {
     let count = events.len() as u64;
     let mut unstored = Unstored { rt, events: count };
     let mut queue = Arc::clone(&rt.audit_queue).lock_owned().await;
@@ -1671,11 +1707,17 @@ async fn enqueue_audit(rt: &ModuleRuntime, events: Vec<AuditEvent>) -> Result<()
     unstored.events = 0;
     let written = tokio::task::spawn_blocking(move || {
         let before = queue.dropped();
+        let mut unstored = Vec::new();
         let mut failure = None;
-        for event in events {
+        for (position, event) in events.into_iter().enumerate() {
+            // One too large for the queue is counted as dropped by `push`.
+            if !queue.takes(&event) {
+                unstored.push(position);
+            }
             if let Err(err) = queue.push(event) {
                 tracing::warn!(error = %err, "failed to store audit event");
                 queue.record_lost();
+                unstored.push(position);
                 failure = Some(format!("failed to store audit event: {err}"));
             }
         }
@@ -1685,14 +1727,15 @@ async fn enqueue_audit(rt: &ModuleRuntime, events: Vec<AuditEvent>) -> Result<()
             tracing::warn!(error = %err, "failed to persist the audit drop count");
         }
         let dropped = queue.dropped().saturating_sub(before);
-        (dropped, queue.len(), failure)
+        unstored.dedup();
+        (dropped, queue.len(), Written { unstored, failure })
     })
     .await;
     match written {
-        Ok((dropped, depth, failure)) => {
+        Ok((dropped, depth, written)) => {
             rt.metrics.audit_dropped_total.inc_by(u64::from(dropped));
             rt.metrics.audit_queue_depth.set(depth as i64);
-            failure.map_or(Ok(()), Err)
+            Ok(written)
         }
         Err(err) => {
             tracing::error!(error = %err, "audit writer task failed");
@@ -2220,7 +2263,7 @@ policy:
                 },
             )
             .await;
-        assert!(matches!(stop_resp, IpcResponse::Ok));
+        assert!(matches!(stop_resp, IpcResponse::Ok { .. }));
     }
 
     #[tokio::test]
@@ -2301,7 +2344,7 @@ policy:
                 },
             )
             .await;
-        assert!(matches!(mixed, IpcResponse::Error { .. }));
+        assert_eq!(receipt(mixed), (1, 1, vec![1]));
         // The owner's event is stored; the other is refused and counted.
         assert_eq!(detail(&module, "audit_queue_depth").await.unwrap(), "1");
         assert_eq!(detail(&module, "audit_dropped").await.unwrap(), "2");
@@ -2316,7 +2359,7 @@ policy:
                 },
             )
             .await;
-        assert!(matches!(resume, IpcResponse::Ok));
+        assert!(matches!(resume, IpcResponse::Ok { .. }));
         let unknown_state = handler
             .handle(
                 owner,
@@ -2404,7 +2447,7 @@ policy:
                 },
             )
             .await;
-        assert!(matches!(done, IpcResponse::Ok));
+        assert!(matches!(done, IpcResponse::Ok { .. }));
         let snap2 = build_policy_snapshot(rt).await;
         assert!(!snap2.stop_sandbox_ids.contains(&"sbx-stop-1".to_string()));
     }
@@ -2632,7 +2675,7 @@ policy:
                 },
             )
             .await;
-        assert!(matches!(audit_resp, IpcResponse::Ok));
+        assert!(matches!(audit_resp, IpcResponse::Ok { .. }));
 
         module.stop().await.unwrap();
     }
@@ -3969,7 +4012,7 @@ policy:
         let (address, _) = proxy_of(ipc(&module, register("s-end", "claude")).await);
         assert!(matches!(
             ipc(&module, update("stopped")).await,
-            IpcResponse::Ok
+            IpcResponse::Ok { .. }
         ));
         assert!(refuses_connections(&address).await);
 
@@ -4195,7 +4238,7 @@ policy:
         ipc(&module, register("s-audit", "claude")).await;
         assert!(matches!(
             ipc(&module, audit("s-audit", 3)).await,
-            IpcResponse::Ok
+            IpcResponse::Ok { .. }
         ));
         let status = module.status().await.unwrap();
         assert_eq!(
@@ -4236,7 +4279,7 @@ policy:
             "a stalled audit write blocked the runtime for {:?}",
             started.elapsed()
         );
-        assert!(matches!(record.await.unwrap(), IpcResponse::Ok));
+        assert!(matches!(record.await.unwrap(), IpcResponse::Ok { .. }));
         assert!(!reader.join().unwrap().is_empty());
     }
 
@@ -4250,6 +4293,84 @@ policy:
 
     async fn detail(module: &AiSandboxModule, key: &str) -> Option<String> {
         module.status().await.unwrap().detail.get(key).cloned()
+    }
+
+    /// Accepted, refused and refused positions of a successful audit reply.
+    fn receipt(response: IpcResponse) -> (usize, usize, Vec<usize>) {
+        match response {
+            IpcResponse::Ok { audit: Some(a) } => (a.accepted, a.refused, a.refused_positions),
+            other => panic!("unexpected response: {other:?}"),
+        }
+    }
+
+    /// A batch for `ids`, in that order.
+    fn batch(ids: &[&str]) -> IpcRequest {
+        let events = ids
+            .iter()
+            .flat_map(|id| {
+                let IpcRequest::RecordAudit { events } = audit(id, 1) else {
+                    unreachable!()
+                };
+                events
+            })
+            .collect();
+        IpcRequest::RecordAudit { events }
+    }
+
+    /// An error would make a client send the stored events again.
+    #[tokio::test]
+    async fn a_mixed_audit_batch_succeeds_and_says_what_was_refused() {
+        let dir = TempDir::new().unwrap();
+        let module = module_with(&dir, &Arc::default(), "").await;
+        ipc(&module, register("s-audit", "claude")).await;
+        let mixed = batch(&["other", "s-audit", "other", "s-audit"]);
+        let reply = ipc(&module, mixed).await;
+        assert_eq!(receipt(reply), (2, 2, vec![0, 2]));
+        assert_eq!(detail(&module, "audit_queue_depth").await.unwrap(), "2");
+        let all = ipc(&module, batch(&["s-audit"])).await;
+        assert_eq!(receipt(all), (1, 0, vec![]));
+        assert_eq!(receipt(ipc(&module, batch(&[])).await), (0, 0, vec![]));
+        let none = ipc(&module, batch(&["other", "other"])).await;
+        assert!(matches!(none, IpcResponse::Error { .. }), "{none:?}");
+    }
+
+    /// An event too large for the queue is not stored, so not accepted.
+    #[tokio::test]
+    async fn an_event_the_queue_cannot_hold_is_reported_refused() {
+        let dir = TempDir::new().unwrap();
+        let module = module_with(&dir, &Arc::default(), "audit_queue_max_bytes: 600\n").await;
+        ipc(&module, register("s-audit", "claude")).await;
+        let IpcRequest::RecordAudit { mut events } = batch(&["s-audit", "s-audit"]) else {
+            unreachable!()
+        };
+        events[0].binary_path = Some("b".repeat(1000));
+        let reply = ipc(&module, IpcRequest::RecordAudit { events }).await;
+        assert_eq!(receipt(reply), (1, 1, vec![0]));
+        assert_eq!(detail(&module, "audit_dropped").await.unwrap(), "1");
+    }
+
+    /// Clients built for the bare `ok` still read the reply.
+    #[test]
+    fn the_audit_receipt_keeps_the_wire_format_of_ok() {
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "status", rename_all = "snake_case")]
+        enum Before {
+            Ok,
+        }
+        let plain = serde_json::to_string(&IpcResponse::OK).unwrap();
+        assert_eq!(plain, r#"{"status":"ok"}"#);
+        let with_receipt = serde_json::to_string(&IpcResponse::Ok {
+            audit: Some(crate::ipc::AuditReceipt::default()),
+        })
+        .unwrap();
+        assert!(matches!(
+            serde_json::from_str(&with_receipt),
+            Ok(Before::Ok)
+        ));
+        assert!(matches!(
+            serde_json::from_str(&plain),
+            Ok(IpcResponse::Ok { audit: None })
+        ));
     }
 
     #[tokio::test]

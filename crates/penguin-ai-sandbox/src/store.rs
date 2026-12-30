@@ -323,7 +323,12 @@ impl AuditQueue {
             }
             self.bytes += len;
             self.events.push_back((event, len));
-            self.compact()?;
+            if let Err(err) = self.compact() {
+                // The caller is told it was not stored, so it must not be.
+                self.events.pop_back();
+                self.bytes -= len;
+                return Err(err);
+            }
             return Ok(true);
         }
 
@@ -345,6 +350,12 @@ impl AuditQueue {
         self.bytes += len;
         self.events.push_back((event, len));
         Ok(false)
+    }
+
+    /// Whether `event` is small enough to be queued at all.
+    #[cfg(any(unix, test))]
+    pub(crate) fn takes(&self, event: &AuditEvent) -> bool {
+        line_len(event).is_ok_and(|len| len <= self.max_bytes)
     }
 
     /// Counts one event that could not be stored.
@@ -803,5 +814,28 @@ mod tests {
         std::fs::write(dir.path().join("audit_queue.jsonl"), bytes).unwrap();
         let q = AuditQueue::load(dir.path(), 10).unwrap();
         assert_eq!((q.len(), q.dropped()), (1, 1));
+    }
+
+    /// A push that reports failure must not leave the event queued.
+    #[test]
+    fn an_event_whose_compaction_fails_is_not_queued() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut queue = AuditQueue::load_bounded(dir.path(), 1, 1 << 20).unwrap();
+        let event = AuditEvent {
+            event_id: "00000000-0000-4000-8000-000000000001".to_string(),
+            occurred_at: "2026-12-26T10:00:00Z".to_string(),
+            sandbox_id: "s".to_string(),
+            host: None,
+            port: 443,
+            allowed: true,
+            reason: None,
+            binary_path: None,
+            matched_rule: None,
+        };
+        queue.push(event.clone()).unwrap();
+        std::fs::remove_file(&queue.log_path).unwrap();
+        std::fs::create_dir(&queue.log_path).unwrap();
+        assert!(queue.push(event).is_err());
+        assert_eq!(queue.len(), 0, "the older one made room; this one is out");
     }
 }
