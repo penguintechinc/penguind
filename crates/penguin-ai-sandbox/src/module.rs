@@ -314,7 +314,7 @@ impl Module for AiSandboxModule {
         rt.metrics.up.set(1);
 
         // Start audit-event sink that persists proxy audit events into AuditQueue.
-        let (tx, mut rx) = mpsc::channel::<AuditEvent>(AUDIT_CHANNEL_CAPACITY);
+        let (tx, rx) = mpsc::channel::<AuditEvent>(AUDIT_CHANNEL_CAPACITY);
         *rt.audit_tx.lock().await = Some(tx);
         let audit_rt = Arc::clone(&rt);
         let audit_cancel = cancel.clone();
