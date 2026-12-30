@@ -53,6 +53,13 @@ use crate::user_proxy::{UNAUTHENTICATED_SANDBOX_ID, start_egress_proxy_counting}
 
 /// How long `stop` waits for the background tasks before dropping them.
 const TASK_STOP_DEADLINE: Duration = Duration::from_secs(10);
+/// How long the automatic install waits after its first failure. The wait
+/// doubles from there.
+const INSTALL_RETRY: Duration = Duration::from_secs(30);
+
+/// The longest the automatic install waits between attempts.
+const INSTALL_RETRY_MAX: Duration = Duration::from_secs(60 * 60);
+
 /// How long `uninstall` waits for an install that is still writing.
 const INSTALL_WAIT: Duration = Duration::from_secs(60);
 
@@ -133,6 +140,25 @@ async fn install_runtime(
     Ok(checked)
 }
 
+fn next_retry(wait: Duration) -> Duration {
+    wait.saturating_mul(2).min(INSTALL_RETRY_MAX)
+}
+
+/// Installs the runtime, trying again until it is there. The caller ends it
+/// when the module stops.
+async fn auto_install(rt: &ModuleRuntime) {
+    let mut wait = rt.install_retry;
+    // Read each time: the kill switch may be set between attempts.
+    while current_flags(rt).auto_install {
+        let Err(err) = install_runtime(rt, false).await else {
+            return;
+        };
+        tracing::warn!(error = %err, ?wait, "auto-install of gVisor runtime failed, will retry");
+        tokio::time::sleep(wait).await;
+        wait = next_retry(wait);
+    }
+}
+
 /// How often the runtime is checked again, so that health notices a change
 /// without waiting for a registration.
 const RUNTIME_CHECK_INTERVAL: Duration = Duration::from_secs(30);
@@ -197,6 +223,8 @@ struct ModuleRuntime {
     fs: Arc<FsPool>,
     /// Held while anything writes the runtime.
     install_lock: Arc<Mutex<()>>,
+    /// The automatic install's first wait after a failure.
+    install_retry: Duration,
     /// Whether the installed runtime is the pinned one.
     runtime: RuntimeCheck,
     /// The local policy and overlay files.
@@ -233,6 +261,8 @@ pub struct AiSandboxModule {
     /// Replaces the process's descriptor budget.
     #[cfg(test)]
     test_budget: Option<Arc<FdBudget>>,
+    #[cfg(test)]
+    test_retry: Option<Duration>,
 }
 
 impl Default for AiSandboxModule {
@@ -253,6 +283,8 @@ impl AiSandboxModule {
             test_pin: None,
             #[cfg(test)]
             test_budget: None,
+            #[cfg(test)]
+            test_retry: None,
         }
     }
 
@@ -382,7 +414,12 @@ impl Module for AiSandboxModule {
         #[cfg(test)]
         let budget = self.test_budget.clone().unwrap_or(budget);
 
+        let install_retry = INSTALL_RETRY;
+        #[cfg(test)]
+        let install_retry = self.test_retry.unwrap_or(install_retry);
+
         let rt = Arc::new(ModuleRuntime {
+            install_retry,
             #[cfg(any(unix, test))]
             budget,
             #[cfg(test)]
@@ -441,18 +478,14 @@ impl Module for AiSandboxModule {
         });
         self.tasks.lock().await.push(sink);
 
-        if rt.config.auto_install_runtime && current_flags(&rt).auto_install {
+        if rt.config.auto_install_runtime {
             let install_rt = Arc::clone(&rt);
             let install_cancel = cancel.clone();
             let task = tokio::spawn(async move {
                 tokio::select! {
                     biased;
                     _ = install_cancel.cancelled() => {}
-                    installed = install_runtime(&install_rt, false) => {
-                        if let Err(err) = installed {
-                            tracing::warn!(error = %err, "auto-install of gVisor runtime failed");
-                        }
-                    }
+                    _ = auto_install(&install_rt) => {}
                 }
             });
             self.tasks.lock().await.push(task);
@@ -4377,6 +4410,122 @@ policy:
         let result = module.dispatch(&setup, &HashMap::new(), &[]).await;
         assert_eq!(result.unwrap().exit_code, 0);
         assert!(rt.runtime.last().installed);
+    }
+
+    /// A host whose auto-install kill switch can be set while it runs.
+    #[cfg(target_os = "linux")]
+    struct SwitchedHost(Arc<TestHost>, Arc<AtomicBool>);
+
+    #[cfg(target_os = "linux")]
+    struct SwitchedLicense(Arc<AtomicBool>);
+
+    #[cfg(target_os = "linux")]
+    impl penguin_sdk::LicenseChecker for SwitchedLicense {
+        fn feature_enabled(&self, key: &str) -> bool {
+            key == "ai-sandbox.disable-auto-install" && self.0.load(Ordering::SeqCst)
+        }
+        fn tier(&self) -> String {
+            String::new()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl HostServices for SwitchedHost {
+        fn logger(&self) -> Arc<dyn Logger> {
+            self.0.logger()
+        }
+        fn data_dir(&self) -> PathBuf {
+            self.0.data_dir()
+        }
+        fn secrets(&self) -> Arc<dyn SecretStore> {
+            self.0.secrets()
+        }
+        fn license(&self) -> Arc<dyn penguin_sdk::LicenseChecker> {
+            Arc::new(SwitchedLicense(Arc::clone(&self.1)))
+        }
+        fn metrics(&self) -> Arc<dyn Metrics> {
+            self.0.metrics()
+        }
+        fn config(&self) -> Vec<u8> {
+            self.0.config()
+        }
+        fn events(&self) -> Arc<dyn EventSink> {
+            self.0.events()
+        }
+    }
+
+    /// A started module whose assets are not there yet, so that the automatic
+    /// install fails, with its kill switch and where the archive belongs.
+    #[cfg(target_os = "linux")]
+    async fn failing_auto_install(
+        dir: &TempDir,
+    ) -> (AiSandboxModule, Arc<AtomicBool>, PathBuf, Vec<u8>) {
+        use crate::installer::test_runtime::{RUNSC, pack};
+        let assets = dir.path().join("assets");
+        std::fs::create_dir(&assets).unwrap();
+        let archive = pack(RUNSC);
+        let at = assets.join("gvisor.tar.bz2");
+        std::fs::write(&at, &archive).unwrap();
+        let mut module = AiSandboxModule::new();
+        module.test_pin = Some(crate::runtime_check::Pin {
+            release: "release-test",
+            archive_sha256: file_sha256(&at).unwrap(),
+        });
+        module.test_retry = Some(Duration::from_millis(50));
+        std::fs::remove_file(&at).unwrap();
+        let config = format!(
+            "runtime_asset_dir: \"{}\"\nuser_socket_path: \"{}\"\n",
+            assets.display(),
+            dir.path().join("s.sock").display()
+        );
+        let off = Arc::new(AtomicBool::new(false));
+        let inner = host_with(dir, &Arc::default(), &config);
+        let host = Arc::new(SwitchedHost(inner, Arc::clone(&off)));
+        module.init(host).await.unwrap();
+        module.start().await.unwrap();
+        // Long enough for the first attempts to fail.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!module.rt().unwrap().runtime.last().installed);
+        (module, off, at, archive)
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn installed_within(module: &AiSandboxModule, limit: Duration) -> bool {
+        let installed = async {
+            while !module.rt().unwrap().runtime.last().installed {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(limit, installed).await.is_ok()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn auto_install_tries_again_while_the_module_runs() {
+        let dir = TempDir::new().unwrap();
+        let (module, _off, at, archive) = failing_auto_install(&dir).await;
+        std::fs::write(&at, archive).unwrap();
+        // Past the floor under repeated runtime checks.
+        assert!(installed_within(&module, Duration::from_secs(30)).await);
+        module.stop().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_kill_switch_ends_the_auto_install_retries() {
+        let dir = TempDir::new().unwrap();
+        let (module, off, at, archive) = failing_auto_install(&dir).await;
+        off.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        std::fs::write(&at, archive).unwrap();
+        assert!(!installed_within(&module, Duration::from_secs(8)).await);
+        module.stop().await.unwrap();
+    }
+
+    #[test]
+    fn auto_install_waits_longer_each_time_up_to_a_limit() {
+        assert_eq!(next_retry(INSTALL_RETRY), INSTALL_RETRY * 2);
+        assert_eq!(next_retry(INSTALL_RETRY_MAX), INSTALL_RETRY_MAX);
     }
 
     #[cfg(unix)]

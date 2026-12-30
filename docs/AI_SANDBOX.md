@@ -139,7 +139,9 @@ are dropped and counted.
 
 `setup` installs the pinned release; `setup --force` reinstalls it. The same
 happens on start when `auto_install_runtime` is on (unless the
-`ai-sandbox.disable-auto-install` flag is set). Without network access, put the
+`ai-sandbox.disable-auto-install` flag is set). A failed automatic install is
+tried again while the module runs, after 30 s and then twice as long each time,
+up to an hour. Without network access, put the
 release's `gvisor.tar.bz2` in `runtime_asset_dir`; it is checked against the pin
 like a download.
 
