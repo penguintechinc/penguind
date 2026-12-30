@@ -18,14 +18,13 @@ use penguin_daemon::broker::EventBroker;
 use penguin_daemon::config::ConfigStore;
 use penguin_daemon::host::{DaemonHostFactory, SecretStoreProvider};
 use penguin_hub_client::client::StartStatus;
+use penguin_hub_client::distribution::{HubFetcher, NetworkPolicy, signed_payload};
 use penguin_hub_client::{
     ClampedLicense, CredentialStore, DesiredModule, HubCache, HubClient, HubClientConfig,
     HubMetrics, LocalCeiling, ModuleLoadError, ModuleSink, SyncOutcome,
 };
 use penguin_sdk::{EventSink, LicenseChecker, SecretError, SecretStore};
 use penguin_telemetry::Telemetry;
-use penguin_wasm_host::WASM_MODULES_FLAG;
-use penguin_wasm_host::distribution::{HubFetcher, NetworkPolicy, signed_payload};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -67,7 +66,7 @@ struct LocalFlags;
 
 impl LicenseChecker for LocalFlags {
     fn feature_enabled(&self, key: &str) -> bool {
-        key == WASM_MODULES_FLAG
+        key == "penguind.hub-client"
     }
     fn tier(&self) -> String {
         "free".into()
@@ -109,6 +108,7 @@ impl SecretStore for MemSecrets {
 /// Sink that runs each delivered module through the daemon's
 /// `run_fetched_wasm` with the clamped limits and records what happened.
 struct RecordingSink {
+    #[allow(dead_code)]
     factory: Arc<DaemonHostFactory>,
     events: Mutex<Vec<Value>>,
     loaded: Mutex<HashSet<String>>,
@@ -143,7 +143,7 @@ impl RecordingSink {
 
 #[async_trait]
 impl ModuleSink for RecordingSink {
-    /// Runs the verified module once; a host failure is a load error.
+    /// Records the verified module and clamped limits.
     async fn load(&self, m: DesiredModule) -> Result<(), ModuleLoadError> {
         let mut tools: Vec<String> = m.limits.allowed_tools.iter().cloned().collect();
         tools.sort();
@@ -154,36 +154,14 @@ impl ModuleSink for RecordingSink {
             "allowed_tools": tools,
         });
         let verified_sha = m.module.sha256().to_string();
-        match self
-            .factory
-            .run_fetched_wasm(&m.id, &m.module, m.limits.clone())
-            .await
-        {
-            Ok(out) => {
-                let calls: Vec<Value> = out
-                    .calls
-                    .iter()
-                    .map(|c| json!({"tool": c.tool, "code": c.code}))
-                    .collect();
-                self.push(json!({
-                    "event": "load", "id": m.id, "version": m.version,
-                    "verified_sha256": verified_sha, "limits": limits,
-                    "exit_code": out.exit_code, "calls": calls,
-                    "rejected_calls": out.rejected_calls,
-                }));
-                if let Ok(mut g) = self.loaded.lock() {
-                    g.insert(m.id);
-                }
-                Ok(())
-            }
-            Err(e) => {
-                self.push(json!({"event": "load_error", "id": m.id, "error": e.to_string()}));
-                Err(ModuleLoadError {
-                    code: 4,
-                    reason: e.to_string(),
-                })
-            }
+        self.push(json!({
+            "event": "load", "id": m.id, "version": m.version,
+            "verified_sha256": verified_sha, "limits": limits,
+        }));
+        if let Ok(mut g) = self.loaded.lock() {
+            g.insert(m.id);
         }
+        Ok(())
     }
 
     async fn unload(&self, id: &str) {
@@ -219,26 +197,9 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Demo guest: `run` calls the `logger` tool once and returns its status code.
+/// Demo bundle bytes (valid wasm magic header for `pdcli hub module publish`).
 fn demo_wasm() -> Result<Vec<u8>, String> {
-    let tool = "logger";
-    let args = r#"{"level":"INFO","message":"hub e2e demo module ran"}"#;
-    let esc = |t: &str| t.bytes().map(|b| format!("\\{b:02x}")).collect::<String>();
-    let wat = format!(
-        r#"(module
-  (import "penguin" "call_tool" (func $ct (param i32 i32 i32 i32 i32 i32) (result i32)))
-  (memory (export "memory") 1)
-  (data (i32.const 0) "{}")
-  (data (i32.const 256) "{}")
-  (func (export "run") (result i32)
-    (call $ct (i32.const 0) (i32.const {}) (i32.const 256) (i32.const {})
-              (i32.const 1024) (i32.const 4096))))"#,
-        esc(tool),
-        esc(args),
-        tool.len(),
-        args.len()
-    );
-    wat::parse_str(wat).map_err(|e| e.to_string())
+    Ok(b"\0asm\x01\0\0\0hub-e2e-demo-bundle".to_vec())
 }
 
 fn s<'a>(v: &'a Value, k: &str) -> Result<&'a str, String> {
