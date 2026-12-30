@@ -1330,20 +1330,17 @@ impl IpcHandler for RuntimeIpcHandler {
                         message: "invalid sandbox_id".to_string(),
                     };
                 }
-                if !self
-                    .rt
-                    .inventory
-                    .lock()
-                    .await
-                    .is_owned_by(&sandbox_id, peer_uid)
-                {
+                // Held from the ownership check to the end of the action, in
+                // the order registration takes them.
+                let mut proxies = self.rt.proxies.lock().await;
+                let mut inv = self.rt.inventory.lock().await;
+                if !inv.is_owned_by(&sandbox_id, peer_uid) {
                     return IpcResponse::Error {
                         message: "sandbox is not owned by this peer".to_string(),
                     };
                 }
                 match state.as_str() {
                     "running" => {
-                        let inv = self.rt.inventory.lock().await;
                         if inv.get(&sandbox_id).is_some_and(|r| r.state == "running") {
                             IpcResponse::Ok
                         } else {
@@ -1353,25 +1350,19 @@ impl IpcHandler for RuntimeIpcHandler {
                         }
                     }
                     "stopped" => {
-                        {
-                            let mut proxies = self.rt.proxies.lock().await;
-                            if let Some(p) = proxies.remove(&sandbox_id) {
-                                p.stop();
-                            }
+                        if let Some(p) = proxies.remove(&sandbox_id) {
+                            p.stop();
                         }
-                        {
-                            let mut inv = self.rt.inventory.lock().await;
-                            inv.mark_stopped(&sandbox_id);
-                            if let Err(e) = inv.save(&self.rt.data_dir) {
-                                return IpcResponse::Error {
-                                    message: format!("failed to persist sandbox record: {e}"),
-                                };
-                            }
-                            self.rt
-                                .metrics
-                                .running_sandboxes
-                                .set(inv.running_count() as i64);
+                        inv.mark_stopped(&sandbox_id);
+                        if let Err(e) = inv.save(&self.rt.data_dir) {
+                            return IpcResponse::Error {
+                                message: format!("failed to persist sandbox record: {e}"),
+                            };
                         }
+                        self.rt
+                            .metrics
+                            .running_sandboxes
+                            .set(inv.running_count() as i64);
                         IpcResponse::Ok
                     }
                     _ => IpcResponse::Error {
@@ -3205,6 +3196,47 @@ policy:
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(Arc::strong_count(&held), 1);
+    }
+
+    /// The id changes hands while the old owner's request is in progress.
+    #[tokio::test]
+    async fn a_state_update_is_checked_and_applied_under_one_lock() {
+        let dir = TempDir::new().unwrap();
+        let module = module_with(&dir, &Arc::default(), "").await;
+        proxy_of(ipc(&module, register("s-1", "claude")).await);
+        let rt = Arc::clone(module.rt().unwrap());
+        let proxies = rt.proxies.lock().await;
+        let handler = RuntimeIpcHandler {
+            rt: Arc::clone(&rt),
+        };
+        let update = tokio::spawn(async move {
+            handler
+                .handle(
+                    test_owner_uid(),
+                    IpcRequest::UpdateSandboxState {
+                        sandbox_id: "s-1".to_string(),
+                        state: "stopped".to_string(),
+                    },
+                )
+                .await
+        });
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        {
+            let mut inv = rt.inventory.lock().await;
+            let mut record = inv.get("s-1").unwrap().clone();
+            record.owner_uid = Some(test_owner_uid() + 1);
+            inv.upsert(record);
+        }
+        drop(proxies);
+        let reply = update.await.unwrap();
+        assert!(matches!(reply, IpcResponse::Error { .. }), "{reply:?}");
+        assert_eq!(
+            rt.inventory.lock().await.get("s-1").unwrap().state,
+            "running"
+        );
+        assert!(rt.proxies.lock().await.contains_key("s-1"));
     }
 
     async fn ipc_as(module: &AiSandboxModule, uid: u32, req: IpcRequest) -> IpcResponse {
