@@ -126,6 +126,7 @@ pub async fn run(args: Vec<String>) -> ExitCode {
         "load" => cmd_load(client, sub_matches, &socket_path).await,
         "unload" => cmd_unload(client, sub_matches, &socket_path).await,
         "status" => cmd_status(client, sub_matches, &socket_path).await,
+        "ps" => cmd_ps(client, sub_matches, &socket_path).await,
         "logs" => cmd_logs(client, sub_matches, &socket_path).await,
         "update" => cmd_update(client, sub_matches, &socket_path).await,
         module_name => cmd_dispatch(client, module_name, &modules, sub_matches, &socket_path).await,
@@ -345,6 +346,41 @@ async fn cmd_status(
                     "{}",
                     penguin_cli_core::render::render_status_table(&response.modules)
                 );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(status) => {
+            print_rpc_error(&status, socket_path);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `penguin ps [module]`.
+async fn cmd_ps(
+    client: Option<DaemonClient<Channel>>,
+    matches: &ArgMatches,
+    socket_path: &str,
+) -> ExitCode {
+    let module = penguin_cli_core::verbs::module_name(matches)
+        .unwrap_or("")
+        .to_string();
+    let Some(mut client) = client else {
+        print_daemon_unreachable(socket_path);
+        return ExitCode::FAILURE;
+    };
+
+    let request = pb::GetStatsRequest {
+        api_version: penguin_cli_core::API_VERSION.to_string(),
+        name: module,
+    };
+    match with_timeout(DEFAULT_RPC_TIMEOUT, client.get_stats(request)).await {
+        Ok(response) => {
+            let response = response.into_inner();
+            if penguin_cli_core::verbs::json_requested(matches) {
+                print!("{}", penguin_cli_core::json::ps_json(&response));
+            } else {
+                print!("{}", penguin_cli_core::render::render_ps_table(&response));
             }
             ExitCode::SUCCESS
         }

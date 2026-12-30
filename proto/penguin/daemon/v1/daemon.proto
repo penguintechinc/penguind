@@ -21,6 +21,7 @@ service Daemon {
   rpc TailLogs(TailLogsRequest) returns (stream LogLine);
   rpc CheckUpdate(CheckUpdateRequest) returns (CheckUpdateResponse);
   rpc ApplyUpdate(ApplyUpdateRequest) returns (ApplyUpdateResponse);
+  rpc GetStats(GetStatsRequest) returns (GetStatsResponse);
 }
 
 message VersionRequest { string api_version = 1; }
@@ -142,4 +143,28 @@ message ApplyUpdateRequest { string api_version = 1; }
 message ApplyUpdateResponse {
   bool applied = 1;
   string message = 2;
+}
+
+message GetStatsRequest {
+  string api_version = 1;
+  string name = 2;            // empty = daemon + all loaded modules
+}
+message ProcessStats {
+  uint32 pid = 1;             // 0 when in-process (shares daemon PID)
+  uint64 rss_bytes = 2;       // resident set size in bytes (0 if unavailable)
+  uint64 cpu_time_ms = 3;     // total user+sys CPU time in ms (0 if unavailable)
+  uint64 uptime_secs = 4;     // seconds since process/module started
+}
+message ModuleStats {
+  string name = 1;
+  string state = 2;
+  bool external = 3;          // true for external child-process plugins
+  bool in_process = 4;        // true when running inside penguind's process
+  uint32 restarts = 5;
+  ProcessStats process = 6;
+}
+message GetStatsResponse {
+  string daemon_version = 1;
+  ProcessStats daemon = 2;
+  repeated ModuleStats modules = 3;
 }

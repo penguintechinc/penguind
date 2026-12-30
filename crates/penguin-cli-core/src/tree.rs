@@ -59,6 +59,11 @@ pub fn build_static_root() -> Command {
                 .arg(module_arg(false)),
         )
         .subcommand(
+            Command::new("ps")
+                .about("Show real-time resource usage of daemon and modules")
+                .arg(module_arg(false)),
+        )
+        .subcommand(
             Command::new("logs")
                 .about("Tail daemon or module logs")
                 .arg(module_arg(false))
@@ -100,8 +105,8 @@ pub fn build_static_root() -> Command {
 /// assertion time for a duplicate name, so a colliding module is skipped
 /// here rather than risking that panic. Not required by any test in the M4
 /// gate; recorded as a divergence in `docs/PARITY.md`.
-const RESERVED_STATIC_VERBS: [&str; 7] = [
-    "version", "modules", "load", "unload", "status", "logs", "update",
+const RESERVED_STATIC_VERBS: [&str; 8] = [
+    "version", "modules", "load", "unload", "status", "ps", "logs", "update",
 ];
 
 /// Grafts one top-level [`Command`] per module onto `root`, each carrying

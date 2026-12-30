@@ -43,4 +43,5 @@ pub mod lock;
 pub mod logring;
 pub mod service;
 pub mod state;
+pub mod stats;
 pub mod supervisor;

@@ -139,6 +139,23 @@ struct Inner {
     load_seq: AtomicU64,
 }
 
+/// Live resource snapshot for a single loaded module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleStatSnapshot {
+    /// Module name.
+    pub name: String,
+    /// Current lifecycle state.
+    pub state: ModuleState,
+    /// Whether this module is an external child-process plugin.
+    pub external: bool,
+    /// Child-process PID when `external` is true and the process is alive.
+    pub pid: Option<u32>,
+    /// Restart count in the current stability window.
+    pub restarts: u32,
+    /// Seconds since the current module instance started.
+    pub uptime_secs: u64,
+}
+
 /// Drives every module's `init`/`start`/`stop` lifecycle, persists the
 /// user-enabled set, fans status changes out through the shared
 /// [`EventBroker`], and restarts modules that crash or report unhealthy.
@@ -363,6 +380,49 @@ impl Supervisor {
     pub async fn status(&self, name: &str) -> Result<Status, SupervisorError> {
         let module = self.loaded_module_or_err(name).await?;
         module.status().await.map_err(SupervisorError::Module)
+    }
+
+    /// Snapshots live resource metadata for all loaded modules (when `name` is
+    /// empty) or the named loaded module.
+    pub async fn stats_snapshot(
+        &self,
+        name: &str,
+    ) -> Result<Vec<ModuleStatSnapshot>, SupervisorError> {
+        let shared = self.inner.shared.read().await;
+        if !name.is_empty() {
+            let Some(loaded) = shared.loaded.get(name) else {
+                if self.inner.module_infos.contains_key(name) {
+                    return Err(SupervisorError::NotLoaded(name.to_string()));
+                }
+                return Err(SupervisorError::UnknownModule(name.to_string()));
+            };
+            let external = !self.inner.module_infos.contains_key(name);
+            return Ok(vec![ModuleStatSnapshot {
+                name: name.to_string(),
+                state: loaded.state,
+                external,
+                pid: loaded.instance.process_id(),
+                restarts: loaded.restart_attempt,
+                uptime_secs: loaded.started_at.elapsed().as_secs(),
+            }]);
+        }
+
+        let mut names: Vec<&String> = shared.loaded.keys().collect();
+        names.sort();
+        let mut out = Vec::with_capacity(names.len());
+        for mod_name in names {
+            let loaded = &shared.loaded[mod_name];
+            let external = !self.inner.module_infos.contains_key(mod_name);
+            out.push(ModuleStatSnapshot {
+                name: mod_name.clone(),
+                state: loaded.state,
+                external,
+                pid: loaded.instance.process_id(),
+                restarts: loaded.restart_attempt,
+                uptime_secs: loaded.started_at.elapsed().as_secs(),
+            });
+        }
+        Ok(out)
     }
 
     /// Returns `name`'s current [`HealthReport`].

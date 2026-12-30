@@ -80,12 +80,21 @@ pub enum ExternalLoadError {
 /// lets a unit test substitute a fake that never touches a process.
 #[async_trait]
 trait ProcessTeardown: Send {
+    /// Returns the OS process ID if backed by a live child process.
+    fn pid(&self) -> Option<u32> {
+        None
+    }
+
     /// Consumes the handle and shuts down whatever it holds.
     async fn shutdown(self: Box<Self>) -> Result<(), String>;
 }
 
 #[async_trait]
 impl ProcessTeardown for PluginProcess {
+    fn pid(&self) -> Option<u32> {
+        PluginProcess::pid(self)
+    }
+
     async fn shutdown(self: Box<Self>) -> Result<(), String> {
         PluginProcess::shutdown(*self)
             .await
@@ -103,6 +112,7 @@ impl ProcessTeardown for PluginProcess {
 /// only ever gets `&self`, so the process has to be `.take()`-able out of
 /// shared storage rather than moved out directly.
 struct ExternalModule {
+    pid: Option<u32>,
     process: AsyncMutex<Option<Box<dyn ProcessTeardown>>>,
     inner: Box<dyn Module>,
 }
@@ -117,7 +127,9 @@ impl ExternalModule {
     /// [`ExternalModule::new`] uses for a real process, and tests use to
     /// substitute a fake.
     fn from_teardown(process: Box<dyn ProcessTeardown>, inner: Box<dyn Module>) -> ExternalModule {
+        let pid = process.pid();
         ExternalModule {
+            pid,
             process: AsyncMutex::new(Some(process)),
             inner,
         }
@@ -182,6 +194,10 @@ impl Module for ExternalModule {
 
     fn config_schema(&self) -> Option<Vec<u8>> {
         self.inner.config_schema()
+    }
+
+    fn process_id(&self) -> Option<u32> {
+        self.pid
     }
 }
 

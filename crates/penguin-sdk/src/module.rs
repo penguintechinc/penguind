@@ -53,6 +53,12 @@ pub trait Module: Send + Sync {
     /// Returns the JSON Schema the daemon validates the module's config file
     /// against, or `None` when the module takes no configuration.
     fn config_schema(&self) -> Option<Vec<u8>>;
+
+    /// Returns the OS process ID when this module runs in a dedicated child
+    /// process (e.g. an external plugin), or `None` for in-process modules.
+    fn process_id(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// Constructs a fresh, un-initialised [`Module`].

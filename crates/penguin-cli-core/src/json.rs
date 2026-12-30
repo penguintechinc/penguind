@@ -130,6 +130,69 @@ pub fn status_json(response: &pb::GetStatusResponse) -> String {
     text
 }
 
+#[derive(Serialize)]
+struct ProcessStatsJson {
+    pid: u32,
+    rss_bytes: u64,
+    cpu_time_ms: u64,
+    uptime_secs: u64,
+}
+
+impl From<&pb::ProcessStats> for ProcessStatsJson {
+    fn from(p: &pb::ProcessStats) -> ProcessStatsJson {
+        ProcessStatsJson {
+            pid: p.pid,
+            rss_bytes: p.rss_bytes,
+            cpu_time_ms: p.cpu_time_ms,
+            uptime_secs: p.uptime_secs,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ModuleStatsJson {
+    name: String,
+    state: String,
+    external: bool,
+    in_process: bool,
+    restarts: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    process: Option<ProcessStatsJson>,
+}
+
+impl From<&pb::ModuleStats> for ModuleStatsJson {
+    fn from(m: &pb::ModuleStats) -> ModuleStatsJson {
+        ModuleStatsJson {
+            name: m.name.clone(),
+            state: m.state.clone(),
+            external: m.external,
+            in_process: m.in_process,
+            restarts: m.restarts,
+            process: m.process.as_ref().map(ProcessStatsJson::from),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct GetStatsResponseJson {
+    daemon_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    daemon: Option<ProcessStatsJson>,
+    modules: Vec<ModuleStatsJson>,
+}
+
+/// Renders `penguin ps --json`'s output as pretty-printed JSON with a trailing newline.
+pub fn ps_json(response: &pb::GetStatsResponse) -> String {
+    let payload = GetStatsResponseJson {
+        daemon_version: response.daemon_version.clone(),
+        daemon: response.daemon.as_ref().map(ProcessStatsJson::from),
+        modules: response.modules.iter().map(ModuleStatsJson::from).collect(),
+    };
+    let mut text = serde_json::to_string_pretty(&payload).unwrap_or_default();
+    text.push('\n');
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,5 +253,35 @@ mod tests {
         assert!(!text.contains("detail"));
         assert!(!text.contains("checked_at_unix_nano"));
         assert!(!text.contains("health_message"));
+    }
+
+    #[test]
+    fn ps_json_includes_daemon_and_modules() {
+        let response = pb::GetStatsResponse {
+            daemon_version: "0.2.0".to_string(),
+            daemon: Some(pb::ProcessStats {
+                pid: 42,
+                rss_bytes: 1024,
+                cpu_time_ms: 50,
+                uptime_secs: 10,
+            }),
+            modules: vec![pb::ModuleStats {
+                name: "squawk".to_string(),
+                state: "running".to_string(),
+                external: false,
+                in_process: true,
+                restarts: 0,
+                process: Some(pb::ProcessStats {
+                    pid: 0,
+                    rss_bytes: 0,
+                    cpu_time_ms: 0,
+                    uptime_secs: 8,
+                }),
+            }],
+        };
+        let text = ps_json(&response);
+        assert!(text.contains("\"daemon_version\": \"0.2.0\""));
+        assert!(text.contains("\"rss_bytes\": 1024"));
+        assert!(text.contains("\"in_process\": true"));
     }
 }

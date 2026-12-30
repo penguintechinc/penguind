@@ -136,6 +136,109 @@ pub fn render_update_failed(message: &str) -> String {
     format!("Update failed: {message}\n")
 }
 
+/// Formats bytes into a human-readable IEC unit (`B`, `KiB`, `MiB`, `GiB`).
+pub fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Formats CPU time in milliseconds into `ms` or `s`.
+pub fn format_cpu_ms(ms: u64) -> String {
+    if ms >= 1000 {
+        format!("{:.2}s", ms as f64 / 1000.0)
+    } else {
+        format!("{ms}ms")
+    }
+}
+
+/// Formats uptime seconds into `Xs`, `Xm Ys`, or `Xh Ym Zs`.
+pub fn format_uptime(secs: u64) -> String {
+    let hours = secs / 3600;
+    let mins = (secs % 3600) / 60;
+    let rem = secs % 60;
+    if hours > 0 {
+        format!("{hours}h {mins}m {rem}s")
+    } else if mins > 0 {
+        format!("{mins}m {rem}s")
+    } else {
+        format!("{rem}s")
+    }
+}
+
+/// Renders `penguin ps` as an aligned table covering the daemon and loaded modules.
+pub fn render_ps_table(resp: &pb::GetStatsResponse) -> String {
+    let mut out = format!(
+        "{:<20} {:<12} {:<9} {:<8} {:<11} {:<9} {:<12} {}\n",
+        "NAME", "STATE", "MODE", "PID", "RSS", "CPU", "UPTIME", "RESTARTS"
+    );
+    out.push_str(&"-".repeat(90));
+    out.push('\n');
+
+    if let Some(d) = &resp.daemon {
+        let rss = if d.rss_bytes > 0 {
+            format_bytes(d.rss_bytes)
+        } else {
+            "-".to_string()
+        };
+        let cpu = format_cpu_ms(d.cpu_time_ms);
+        out.push_str(&format!(
+            "{:<20} {:<12} {:<9} {:<8} {:<11} {:<9} {:<12} {}\n",
+            "penguind",
+            "running",
+            "daemon",
+            d.pid,
+            rss,
+            cpu,
+            format_uptime(d.uptime_secs),
+            "-"
+        ));
+    }
+
+    for m in &resp.modules {
+        let mode = if m.external { "external" } else { "in-proc" };
+        let (pid, rss, cpu, uptime) = match &m.process {
+            Some(p) if m.external && p.pid > 0 => (
+                p.pid.to_string(),
+                if p.rss_bytes > 0 {
+                    format_bytes(p.rss_bytes)
+                } else {
+                    "-".to_string()
+                },
+                format_cpu_ms(p.cpu_time_ms),
+                format_uptime(p.uptime_secs),
+            ),
+            Some(p) => (
+                "-".to_string(),
+                "-".to_string(),
+                "-".to_string(),
+                format_uptime(p.uptime_secs),
+            ),
+            None => (
+                "-".to_string(),
+                "-".to_string(),
+                "-".to_string(),
+                "-".to_string(),
+            ),
+        };
+        out.push_str(&format!(
+            "{:<20} {:<12} {:<9} {:<8} {:<11} {:<9} {:<12} {}\n",
+            m.name, m.state, mode, pid, rss, cpu, uptime, m.restarts
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,5 +350,55 @@ mod tests {
             render_update_failed("disk full"),
             "Update failed: disk full\n"
         );
+    }
+
+    #[test]
+    fn ps_table_renders_daemon_in_process_and_external_modules() {
+        let resp = pb::GetStatsResponse {
+            daemon_version: "0.2.0".to_string(),
+            daemon: Some(pb::ProcessStats {
+                pid: 4242,
+                rss_bytes: 12 * 1024 * 1024,
+                cpu_time_ms: 1500,
+                uptime_secs: 90,
+            }),
+            modules: vec![
+                pb::ModuleStats {
+                    name: "squawk".to_string(),
+                    state: "running".to_string(),
+                    external: false,
+                    in_process: true,
+                    restarts: 0,
+                    process: Some(pb::ProcessStats {
+                        pid: 0,
+                        rss_bytes: 0,
+                        cpu_time_ms: 0,
+                        uptime_secs: 85,
+                    }),
+                },
+                pb::ModuleStats {
+                    name: "ext-mod".to_string(),
+                    state: "running".to_string(),
+                    external: true,
+                    in_process: false,
+                    restarts: 2,
+                    process: Some(pb::ProcessStats {
+                        pid: 5150,
+                        rss_bytes: 2 * 1024 * 1024,
+                        cpu_time_ms: 450,
+                        uptime_secs: 3661,
+                    }),
+                },
+            ],
+        };
+        let rendered = render_ps_table(&resp);
+        assert!(rendered.contains("penguind"));
+        assert!(rendered.contains("4242"));
+        assert!(rendered.contains("12.0 MiB"));
+        assert!(rendered.contains("squawk"));
+        assert!(rendered.contains("in-proc"));
+        assert!(rendered.contains("ext-mod"));
+        assert!(rendered.contains("5150"));
+        assert!(rendered.contains("1h 1m 1s"));
     }
 }

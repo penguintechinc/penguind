@@ -79,6 +79,7 @@ pub struct DaemonService {
     logs: Arc<LogRing>,
     version: String,
     update: Option<Arc<dyn UpdateClient>>,
+    started_at: std::time::Instant,
 }
 
 impl DaemonService {
@@ -99,6 +100,7 @@ impl DaemonService {
             logs,
             version: version.into(),
             update,
+            started_at: std::time::Instant::now(),
         }
     }
 
@@ -250,6 +252,55 @@ impl Daemon for DaemonService {
 
         Ok(Response::new(pb::GetStatusResponse {
             daemon_version: self.version.clone(),
+            modules,
+        }))
+    }
+
+    /// Returns real-time process resource stats for `penguind` and loaded modules.
+    #[tracing::instrument(skip_all, fields(rpc = "get_stats"))]
+    async fn get_stats(
+        &self,
+        request: Request<pb::GetStatsRequest>,
+    ) -> Result<Response<pb::GetStatsResponse>, Status> {
+        let req = request.into_inner();
+        check_api_version(&req.api_version)?;
+
+        let snapshots = self
+            .supervisor
+            .stats_snapshot(&req.name)
+            .await
+            .map_err(|err| dispatch_error_to_status(&req.name, &err))?;
+
+        let daemon = crate::stats::read_process_stats(
+            std::process::id(),
+            self.started_at.elapsed().as_secs(),
+        );
+        let modules = snapshots
+            .into_iter()
+            .map(|snap| {
+                let process = match snap.pid {
+                    Some(pid) => crate::stats::read_process_stats(pid, snap.uptime_secs),
+                    None => pb::ProcessStats {
+                        pid: 0,
+                        rss_bytes: 0,
+                        cpu_time_ms: 0,
+                        uptime_secs: snap.uptime_secs,
+                    },
+                };
+                pb::ModuleStats {
+                    name: snap.name,
+                    state: snap.state.as_str().to_string(),
+                    external: snap.external,
+                    in_process: !snap.external,
+                    restarts: snap.restarts,
+                    process: Some(process),
+                }
+            })
+            .collect();
+
+        Ok(Response::new(pb::GetStatsResponse {
+            daemon_version: self.version.clone(),
+            daemon: Some(daemon),
             modules,
         }))
     }
@@ -1311,6 +1362,40 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_eq!(response.state, "stopped");
+    }
+
+    #[tokio::test]
+    async fn get_stats_returns_daemon_and_loaded_modules() {
+        register_control("alpha");
+        let fixture = build_service(single_registry("alpha", factory_alpha), None);
+        fixture.supervisor.load("alpha").await.unwrap();
+
+        let resp = fixture
+            .service
+            .get_stats(Request::new(pb::GetStatsRequest {
+                api_version: String::new(),
+                name: String::new(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+
+        let daemon = resp.daemon.expect("daemon stats present");
+        assert_eq!(daemon.pid, std::process::id());
+        assert_eq!(resp.modules.len(), 1);
+        assert_eq!(resp.modules[0].name, "alpha");
+        assert!(resp.modules[0].in_process);
+        assert!(!resp.modules[0].external);
+
+        let err = fixture
+            .service
+            .get_stats(Request::new(pb::GetStatsRequest {
+                api_version: String::new(),
+                name: "missing".to_string(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
     }
 
     #[tokio::test]
