@@ -21,6 +21,25 @@ use penguin_telemetry::Telemetry;
 
 use crate::config::ConfigStore;
 
+/// Why a module's [`HostServices`] could not be built.
+///
+/// Returned by [`HostFactory::host_for`]. A module whose on-disk config cannot
+/// be read, parsed, or validated must not start: starting it on empty bytes
+/// would silently replace an operator's (possibly security-relevant) config
+/// with the module's defaults.
+#[derive(Debug, thiserror::Error)]
+pub enum HostError {
+    /// The module's config file exists but is unreadable, unparseable, or fails
+    /// the module's schema.
+    #[error("invalid config for module {module:?}: {reason}")]
+    InvalidConfig {
+        /// The module whose config was rejected.
+        module: String,
+        /// Human-readable reason from the config store.
+        reason: String,
+    },
+}
+
 /// Builds the [`HostServices`] handed to a module's `Init`.
 ///
 /// One instance is shared by the whole daemon; [`HostFactory::host_for`] is
@@ -28,7 +47,16 @@ use crate::config::ConfigStore;
 pub trait HostFactory: Send + Sync {
     /// Builds the host services for `module`, validating its on-disk config
     /// against `schema` (the module's own `Module::config_schema()`).
-    fn host_for(&self, module: &str, schema: Option<&[u8]>) -> Arc<dyn HostServices>;
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostError::InvalidConfig`] when the module's config exists but
+    /// cannot be read, parsed, or validated. The caller must fail the load.
+    fn host_for(
+        &self,
+        module: &str,
+        schema: Option<&[u8]>,
+    ) -> Result<Arc<dyn HostServices>, HostError>;
 }
 
 /// The [`HostServices`] implementation for one loaded built-in module.
@@ -146,12 +174,16 @@ impl DaemonHostFactory {
 }
 
 impl HostFactory for DaemonHostFactory {
-    fn host_for(&self, module: &str, schema: Option<&[u8]>) -> Arc<dyn HostServices> {
+    fn host_for(
+        &self,
+        module: &str,
+        schema: Option<&[u8]>,
+    ) -> Result<Arc<dyn HostServices>, HostError> {
         let logger = self.telemetry.module_logger(module);
-        let config = resolve_config(&self.config_store, module, schema, logger.as_ref());
+        let config = resolve_config(&self.config_store, module, schema)?;
         let data_dir = ensure_data_dir(&self.state_dir, module, logger.as_ref());
 
-        Arc::new(DaemonHost {
+        Ok(Arc::new(DaemonHost {
             logger: logger.clone(),
             secrets: self.secrets.store_for(module),
             license: self.license.clone(),
@@ -159,32 +191,27 @@ impl HostFactory for DaemonHostFactory {
             data_dir,
             events: self.events.clone(),
             config,
-        })
+        }))
     }
 }
 
 /// Resolves and schema-validates `module`'s on-disk config.
 ///
-/// A read, parse, or validation failure is logged and treated as "no config"
-/// — matching Go's `hostFactory` closure in `service.go`, which never fails
-/// module construction over a bad config file; the module falls back to its
-/// own defaults instead.
+/// An absent file is "no config" (`Ok(empty)`). A read, parse, or validation
+/// failure is a [`HostError::InvalidConfig`]: the load fails and the module is
+/// not started, so it never runs on defaults that the operator did not choose.
 fn resolve_config(
     store: &ConfigStore,
     module: &str,
     schema: Option<&[u8]>,
-    logger: &dyn Logger,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, HostError> {
     match store.module_raw(module, schema) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => Vec::new(),
-        Err(err) => {
-            logger.warn(
-                "invalid module config; module will start with defaults",
-                &[("module", module), ("error", &err.to_string())],
-            );
-            Vec::new()
-        }
+        Ok(Some(bytes)) => Ok(bytes),
+        Ok(None) => Ok(Vec::new()),
+        Err(err) => Err(HostError::InvalidConfig {
+            module: module.to_string(),
+            reason: err.to_string(),
+        }),
     }
 }
 
@@ -322,7 +349,7 @@ mod tests {
     #[test]
     fn host_for_creates_the_module_data_dir_with_owner_only_mode() {
         let (_config_dir, state_dir, factory) = test_factory();
-        let host = factory.host_for("squawk", None);
+        let host = factory.host_for("squawk", None).unwrap();
 
         let expected = state_dir.path().join("squawk");
         assert_eq!(host.data_dir(), expected);
@@ -339,7 +366,7 @@ mod tests {
     #[test]
     fn host_for_returns_empty_config_when_no_module_file_exists() {
         let (_config_dir, _state_dir, factory) = test_factory();
-        let host = factory.host_for("squawk", None);
+        let host = factory.host_for("squawk", None).unwrap();
         assert!(host.config().is_empty());
     }
 
@@ -350,23 +377,40 @@ mod tests {
         std::fs::create_dir_all(&modules_dir).unwrap();
         std::fs::write(modules_dir.join("squawk.yaml"), "endpoint: us-east\n").unwrap();
 
-        let host = factory.host_for("squawk", None);
+        let host = factory.host_for("squawk", None).unwrap();
         assert_eq!(host.config(), b"endpoint: us-east\n");
     }
 
     #[test]
-    fn host_for_returns_empty_config_when_schema_validation_fails() {
+    fn host_for_fails_when_schema_validation_fails() {
         let (config_dir, _state_dir, factory) = test_factory();
         let modules_dir = config_dir.path().join("modules.d");
         std::fs::create_dir_all(&modules_dir).unwrap();
         std::fs::write(modules_dir.join("squawk.yaml"), "port: 53\n").unwrap();
 
         let schema = br#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"endpoint":{"type":"string"}},"required":["endpoint"]}"#;
-        let host = factory.host_for("squawk", Some(schema));
+        // Validation failed (missing required "endpoint"). The load must fail
+        // with a distinct error; it must not start the module on empty bytes,
+        // which would silently replace an invalid config with defaults.
+        let err = factory
+            .host_for("squawk", Some(schema))
+            .err()
+            .expect("invalid config must fail the host build");
+        assert!(
+            matches!(&err, HostError::InvalidConfig { module, .. } if module == "squawk"),
+            "unexpected error: {err}"
+        );
+    }
 
-        // Validation failed (missing required "endpoint"); the module falls
-        // back to its own defaults rather than the load failing outright.
-        assert!(host.config().is_empty());
+    #[test]
+    fn host_for_fails_when_the_config_file_is_not_valid_yaml() {
+        let (config_dir, _state_dir, factory) = test_factory();
+        let modules_dir = config_dir.path().join("modules.d");
+        std::fs::create_dir_all(&modules_dir).unwrap();
+        std::fs::write(modules_dir.join("squawk.yaml"), "endpoint: [unclosed\n").unwrap();
+
+        let schema = br#"{"type":"object"}"#;
+        assert!(factory.host_for("squawk", Some(schema)).is_err());
     }
 
     #[test]
@@ -377,7 +421,7 @@ mod tests {
         std::fs::write(modules_dir.join("squawk.yaml"), "endpoint: us-east\n").unwrap();
 
         let schema = br#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"endpoint":{"type":"string"}},"required":["endpoint"]}"#;
-        let host = factory.host_for("squawk", Some(schema));
+        let host = factory.host_for("squawk", Some(schema)).unwrap();
         assert_eq!(host.config(), b"endpoint: us-east\n");
     }
 
@@ -403,7 +447,7 @@ mod tests {
             blocking_file.clone(),
         );
 
-        let host = factory.host_for("squawk", None);
+        let host = factory.host_for("squawk", None).unwrap();
         assert_eq!(host.data_dir(), blocking_file.join("squawk"));
     }
 
@@ -413,8 +457,8 @@ mod tests {
         // matches the Go reference, which never namespaces license checks
         // per module.
         let (_config_dir, _state_dir, factory) = test_factory();
-        let host_a = factory.host_for("module-a", None);
-        let host_b = factory.host_for("module-b", None);
+        let host_a = factory.host_for("module-a", None).unwrap();
+        let host_b = factory.host_for("module-b", None).unwrap();
 
         assert_eq!(host_a.license().tier(), host_b.license().tier());
         assert!(Arc::ptr_eq(&host_a.license(), &host_b.license()));
@@ -423,8 +467,8 @@ mod tests {
     #[tokio::test]
     async fn host_for_gives_two_modules_isolated_secret_values_for_the_same_key() {
         let (_config_dir, _state_dir, factory) = test_factory();
-        let host_a = factory.host_for("module-a", None);
-        let host_b = factory.host_for("module-b", None);
+        let host_a = factory.host_for("module-a", None).unwrap();
+        let host_b = factory.host_for("module-b", None).unwrap();
 
         host_a
             .secrets()
@@ -450,8 +494,8 @@ mod tests {
     #[tokio::test]
     async fn host_for_deleting_one_modules_secret_leaves_anothers_intact() {
         let (_config_dir, _state_dir, factory) = test_factory();
-        let host_a = factory.host_for("module-a", None);
-        let host_b = factory.host_for("module-b", None);
+        let host_a = factory.host_for("module-a", None).unwrap();
+        let host_b = factory.host_for("module-b", None).unwrap();
 
         host_a
             .secrets()
@@ -481,8 +525,8 @@ mod tests {
     #[tokio::test]
     async fn host_for_a_module_cannot_read_a_key_written_under_another_modules_namespace() {
         let (_config_dir, _state_dir, factory) = test_factory();
-        let host_a = factory.host_for("module-a", None);
-        let host_b = factory.host_for("module-b", None);
+        let host_a = factory.host_for("module-a", None).unwrap();
+        let host_b = factory.host_for("module-b", None).unwrap();
 
         host_b
             .secrets()
@@ -513,7 +557,7 @@ mod tests {
         );
 
         let mut subscriber = broker.subscribe();
-        let host = factory.host_for("squawk", None);
+        let host = factory.host_for("squawk", None).unwrap();
         host.events().publish(penguin_sdk::Event {
             module: "squawk".to_string(),
             event_type: penguin_sdk::EventType::Info,

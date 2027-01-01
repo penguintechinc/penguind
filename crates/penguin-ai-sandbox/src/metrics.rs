@@ -1,18 +1,14 @@
 //! Prometheus/OTel metrics for `penguin-ai-sandbox`, registered through
 //! [`penguin_sdk::Metrics`].
 
-use prometheus::{Histogram, HistogramOpts, IntCounter, IntCounterVec, IntGauge, Opts};
+use prometheus::{IntCounter, IntCounterVec, IntGauge, Opts};
 
 use penguin_sdk::Metrics;
 
 /// Collectors owned by the AI sandbox module.
 pub struct AiSandboxMetrics {
-    /// `1` when the module is running and healthy/enrolled, `0` otherwise.
+    /// `1` when the module is running and healthy, `0` otherwise.
     pub up: IntGauge,
-    /// Sync attempts partitioned by outcome (`ok`, `not_modified`, `error`, `revoked`).
-    pub sync_total: IntCounterVec,
-    /// Sync request latency in seconds.
-    pub sync_latency_seconds: Histogram,
     /// Current number of running sandboxes tracked by the module.
     pub running_sandboxes: IntGauge,
     /// Egress decisions partitioned by `decision` (`allowed`, `denied`).
@@ -35,21 +31,6 @@ impl AiSandboxMetrics {
         ))
         .expect("valid gauge");
 
-        let sync_total = IntCounterVec::new(
-            Opts::new(
-                "penguin_ai_sandbox_sync_total",
-                "Total WaddleAI policy sync attempts by outcome",
-            ),
-            &["outcome"],
-        )
-        .expect("valid counter vec");
-
-        let sync_latency_seconds = Histogram::with_opts(HistogramOpts::new(
-            "penguin_ai_sandbox_sync_latency_seconds",
-            "WaddleAI policy sync round-trip latency in seconds",
-        ))
-        .expect("valid histogram");
-
         let running_sandboxes = IntGauge::with_opts(Opts::new(
             "penguin_ai_sandbox_running_sandboxes",
             "Currently running sandboxes tracked by the module",
@@ -67,7 +48,7 @@ impl AiSandboxMetrics {
 
         let audit_queue_depth = IntGauge::with_opts(Opts::new(
             "penguin_ai_sandbox_audit_queue_depth",
-            "Queued audit events awaiting upload",
+            "Audit events held in the bounded local queue",
         ))
         .expect("valid gauge");
 
@@ -78,8 +59,6 @@ impl AiSandboxMetrics {
         .expect("valid counter");
 
         let _ = sink.register(Box::new(up.clone()));
-        let _ = sink.register(Box::new(sync_total.clone()));
-        let _ = sink.register(Box::new(sync_latency_seconds.clone()));
         let _ = sink.register(Box::new(running_sandboxes.clone()));
         let _ = sink.register(Box::new(egress_decisions_total.clone()));
         let _ = sink.register(Box::new(audit_queue_depth.clone()));
@@ -87,8 +66,6 @@ impl AiSandboxMetrics {
 
         Self {
             up,
-            sync_total,
-            sync_latency_seconds,
             running_sandboxes,
             egress_decisions_total,
             audit_queue_depth,

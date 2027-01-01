@@ -394,6 +394,10 @@ the example plugin stores `host` and never uses it.
 
 **Rust:** the host serves `penguin.sdk.v1.HostService` on broker id 1, correctly
 TLS-wrapped (host is the TLS server, pinning the plugin's leaf certificate).
+`penguind` serves it to every external plugin from that module's own host
+services, on a socket in a directory private to that launch. Plugins run as the
+daemon's user, so this separates what a plugin is *given*; it does not stop a
+hostile plugin from reading the daemon's files.
 
 **Consequence for the compat gate:** an existing *Go-built* plugin still will not
 dial the broker, because the dead code is on the plugin side. So the M3 gate
@@ -404,9 +408,9 @@ correctly-written `plugin-hello-rs` for the HostService callbacks.
 **Verified.** `plugin-hello-rs` receives a working, RPC-backed `HostServices`
 from our host: the log line and event published during `init` both arrive, and a
 secrets round-trip succeeds. Loaded by the *frozen Go host* instead, the same
-binary finds only a plaintext listener on broker id 1, fails the TLS handshake
-fast, and falls back to a no-op `HostServices` without hanging — which is what
-makes it a valid reverse-compatibility fixture as well.
+binary finds only a plaintext listener on broker id 1, fails the TLS handshake,
+and refuses to start: it never runs on an empty config or a temporary data
+directory.
 
 ### 1.26 Squawk's `config`/`license` shed a phantom two-word subcommand (M5)
 

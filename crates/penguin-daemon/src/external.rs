@@ -28,6 +28,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use penguin_extplugin::{Verifier, load_manifest};
 use penguin_goplugin_host::client::PluginProcess;
+use penguin_goplugin_host::hostservice;
 use penguin_sdk::{
     CommandResult, CommandSpec, HealthReport, HostServices, Module, ModuleError, ModuleInfo, Status,
 };
@@ -68,28 +69,44 @@ pub enum ExternalLoadError {
     Load(String),
 }
 
-/// What [`ExternalModule::stop`] tears down once the wire-level module has
-/// been stopped: a running go-plugin child process in production, or a
-/// call-counting fake in tests.
+/// The running process behind an [`ExternalModule`]: a go-plugin child
+/// process in production, or a call-counting fake in tests.
 ///
 /// `PluginProcess` has no public constructor besides
 /// [`PluginProcess::launch`], which spawns a real subprocess — so without
 /// this seam, `ExternalModule`'s pure-delegation and idempotent-stop
 /// behaviour could only be exercised by an integration test that launches
-/// a real plugin binary. Boxing the teardown step behind a trait instead
-/// lets a unit test substitute a fake that never touches a process.
+/// a real plugin binary. Boxing these steps behind a trait instead lets a
+/// unit test substitute a fake that never touches a process.
 #[async_trait]
-trait ProcessTeardown: Send {
+trait ProcessHandle: Send {
+    /// Serves `host` to the process as its `HostService`.
+    async fn serve_host(&mut self, host: Arc<dyn HostServices>) -> Result<(), String>;
+
     /// Consumes the handle and shuts down whatever it holds.
     async fn shutdown(self: Box<Self>) -> Result<(), String>;
 }
 
+/// A launched plugin with what it takes to serve it a host.
+struct LaunchedPlugin {
+    process: PluginProcess,
+    /// The name it was loaded under: whose services it is given.
+    name: String,
+    socket_dir: PathBuf,
+}
+
 #[async_trait]
-impl ProcessTeardown for PluginProcess {
-    async fn shutdown(self: Box<Self>) -> Result<(), String> {
-        PluginProcess::shutdown(*self)
+impl ProcessHandle for LaunchedPlugin {
+    async fn serve_host(&mut self, host: Arc<dyn HostServices>) -> Result<(), String> {
+        let routes = hostservice::routes(self.name.clone(), host);
+        self.process
+            .serve_host(routes, &self.socket_dir)
             .await
             .map_err(|err| err.to_string())
+    }
+
+    async fn shutdown(self: Box<Self>) -> Result<(), String> {
+        self.process.shutdown().await.map_err(|err| err.to_string())
     }
 }
 
@@ -99,24 +116,17 @@ impl ProcessTeardown for PluginProcess {
 /// `process` is `None` once torn down — that is what makes a second `stop()`
 /// call the no-op [`Module::stop`]'s contract requires ("must be
 /// idempotent"), and it is also why ownership has to live behind a lock at
-/// all: [`ProcessTeardown::shutdown`] consumes `self`, but `Module::stop`
+/// all: [`ProcessHandle::shutdown`] consumes `self`, but `Module::stop`
 /// only ever gets `&self`, so the process has to be `.take()`-able out of
 /// shared storage rather than moved out directly.
 struct ExternalModule {
-    process: AsyncMutex<Option<Box<dyn ProcessTeardown>>>,
+    process: AsyncMutex<Option<Box<dyn ProcessHandle>>>,
     inner: Box<dyn Module>,
 }
 
 impl ExternalModule {
-    /// Production constructor: wraps a real launched [`PluginProcess`].
-    fn new(process: PluginProcess, inner: Box<dyn Module>) -> ExternalModule {
-        ExternalModule::from_teardown(Box::new(process), inner)
-    }
-
-    /// Builds from an already-boxed [`ProcessTeardown`] — the seam
-    /// [`ExternalModule::new`] uses for a real process, and tests use to
-    /// substitute a fake.
-    fn from_teardown(process: Box<dyn ProcessTeardown>, inner: Box<dyn Module>) -> ExternalModule {
+    /// Wraps a launched process: a [`LaunchedPlugin`], or a test's fake.
+    fn new(process: Box<dyn ProcessHandle>, inner: Box<dyn Module>) -> ExternalModule {
         ExternalModule {
             process: AsyncMutex::new(Some(process)),
             inner,
@@ -130,7 +140,20 @@ impl Module for ExternalModule {
         self.inner.info()
     }
 
+    /// Serves `host` to the plugin, then runs the wire-level init. The plugin
+    /// fetches its config and data directory from this host and nowhere else,
+    /// and does not start without them.
     async fn init(&self, host: Arc<dyn HostServices>) -> Result<(), ModuleError> {
+        {
+            let mut guard = self.process.lock().await;
+            let process = guard
+                .as_mut()
+                .ok_or_else(|| ModuleError::new("external plugin is already stopped"))?;
+            process
+                .serve_host(Arc::clone(&host))
+                .await
+                .map_err(ModuleError::new)?;
+        }
         self.inner.init(host).await
     }
 
@@ -236,11 +259,8 @@ impl PluginDirLoader {
     /// `bins/penguind`), keeping this loader itself privilege-free to
     /// construct.
     ///
-    /// `socket_dir` is where the go-plugin broker would create secondary
-    /// unix sockets — unused today since every `load` passes `host_routes:
-    /// None` (no built-in module currently needs to receive callbacks from
-    /// an external plugin), but required by
-    /// [`PluginProcess::launch`]'s signature regardless.
+    /// `socket_dir` must exist: each loaded plugin's `HostService` socket is
+    /// created in its own owner-only directory under it.
     pub fn new(plugins_dir: PathBuf, socket_dir: PathBuf, daemon_uid: u32) -> PluginDirLoader {
         PluginDirLoader {
             plugins_dir,
@@ -323,7 +343,12 @@ impl ExternalLoader for PluginDirLoader {
             }
         };
 
-        Ok(Box::new(ExternalModule::new(process, inner)))
+        let launched = LaunchedPlugin {
+            process,
+            name: name.to_string(),
+            socket_dir: self.socket_dir.clone(),
+        };
+        Ok(Box::new(ExternalModule::new(Box::new(launched), inner)))
     }
 }
 
@@ -512,7 +537,7 @@ mod tests {
         }
     }
 
-    /// Fake [`ProcessTeardown`]: records how many times `shutdown` ran
+    /// Fake [`ProcessHandle`]: records how many times `shutdown` ran
     /// (shared with the test via the cloned `Arc`) and returns a
     /// configured result, without touching any real process.
     struct FakeProcessTeardown {
@@ -521,7 +546,11 @@ mod tests {
     }
 
     #[async_trait]
-    impl ProcessTeardown for FakeProcessTeardown {
+    impl ProcessHandle for FakeProcessTeardown {
+        async fn serve_host(&mut self, _host: Arc<dyn HostServices>) -> Result<(), String> {
+            Ok(())
+        }
+
         async fn shutdown(self: Box<Self>) -> Result<(), String> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.result.clone()
@@ -617,7 +646,7 @@ mod tests {
             calls: teardown_calls.clone(),
             result: Ok(()),
         };
-        let module = ExternalModule::from_teardown(Box::new(teardown), Box::new(inner));
+        let module = ExternalModule::new(Box::new(teardown), Box::new(inner));
         (module, teardown_calls)
     }
 
@@ -824,7 +853,7 @@ mod tests {
             calls: teardown_calls.clone(),
             result: Err("kill failed".to_string()),
         };
-        let module = ExternalModule::from_teardown(Box::new(teardown), Box::new(inner));
+        let module = ExternalModule::new(Box::new(teardown), Box::new(inner));
 
         let err = module
             .stop()

@@ -1,17 +1,19 @@
-//! Independent, cryptographically-verified installer and remover for the local
-//! gVisor runtime (`runsc` from upstream gVisor on Linux, `sentrydarwin` from
-//! `mrene/gvisor` on macOS, and Ubuntu-on-WSL2 guidance on Windows) plus agent
-//! wrapper shims.
+//! Installer, verifier and remover for the pinned gVisor runtime (`runsc` on
+//! Linux) and the agent wrapper shims.
 //!
-//! Uses immutable pinned references (SHA-256 tarballs on Linux, pinned commit
-//! SHA on `mrene/gvisor` for macOS) matching
-//! `experiments/gvisor-sandbox/scripts/setup-gshell.sh`. Never fetches mutable
-//! `latest`/`main` refs without verification.
+//! The only runtime accepted is the one in the archive whose SHA-256 is
+//! compiled in here. Releases live side by side under `releases/`, and the
+//! `current` link names the one in use. macOS has no pinned binary and is
+//! refused; on Windows the runtime belongs inside WSL2.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -107,10 +109,7 @@ pub fn runtime_target_for(os: &str, arch: &str) -> Result<RuntimeTarget, AiSandb
             sha256: SHA256_GVISOR_LINUX_ARM64,
             filename: "gvisor.tar.bz2",
         }),
-        ("macos", "aarch64") | ("macos", "x86_64") => Ok(RuntimeTarget::MacOs {
-            repo: SENTRYDARWIN_REPO,
-            commit: SENTRYDARWIN_COMMIT,
-        }),
+        ("macos", _) => Err(macos_refusal()),
         ("windows", _) => Ok(RuntimeTarget::WindowsUnsupported {
             recommendation: WINDOWS_WSL_RECOMMENDATION,
         }),
@@ -132,8 +131,11 @@ pub fn file_sha256(path: &Path) -> Result<String, AiSandboxError> {
         }
         hasher.update(&buf[..n]);
     }
-    let digest = hasher.finalize();
-    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+    Ok(hex(&hasher.finalize()))
+}
+
+fn hex(digest: &[u8]) -> String {
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Verifies `path` matches `expected_sha256` (case-insensitive hex).
@@ -157,19 +159,15 @@ pub fn inspect_runtime(bin_dir: &Path) -> RuntimeInstallStatus {
 pub fn inspect_runtime_for(bin_dir: &Path, os: &str) -> RuntimeInstallStatus {
     match os {
         "macos" => {
+            // Never reported installed: there is no pinned hash to verify against.
             let bin = bin_dir.join("sentrydarwin");
-            let installed = bin.is_file();
             RuntimeInstallStatus {
-                installed,
+                installed: false,
                 binary_name: "sentrydarwin".to_string(),
                 binary_path: bin.display().to_string(),
                 version_ref: format!("mrene/gvisor@{SENTRYDARWIN_COMMIT}"),
-                sha256: if installed {
-                    file_sha256(&bin).ok()
-                } else {
-                    None
-                },
-                note: None,
+                sha256: None,
+                note: Some(macos_refusal().to_string()),
             }
         }
         "windows" => RuntimeInstallStatus {
@@ -180,33 +178,472 @@ pub fn inspect_runtime_for(bin_dir: &Path, os: &str) -> RuntimeInstallStatus {
             sha256: None,
             note: Some(WINDOWS_WSL_RECOMMENDATION.to_string()),
         },
-        _ => {
-            let bin = bin_dir.join("runsc");
-            let installed = bin.is_file();
-            RuntimeInstallStatus {
-                installed,
+        _ => match current_linux_pin() {
+            Some(sha) => inspect_linux_runtime(bin_dir, GVISOR_LINUX_RELEASE, sha),
+            None => RuntimeInstallStatus {
+                installed: false,
                 binary_name: "runsc".to_string(),
-                binary_path: bin.display().to_string(),
+                binary_path: bin_dir.join("current/runsc").display().to_string(),
                 version_ref: GVISOR_LINUX_RELEASE.to_string(),
-                sha256: if installed {
-                    file_sha256(&bin).ok()
-                } else {
-                    None
-                },
-                note: None,
+                sha256: None,
+                note: Some("no pinned gVisor archive for this architecture".to_string()),
+            },
+        },
+    }
+}
+
+/// The in-module pinned archive digest for the running architecture.
+pub(crate) fn current_linux_pin() -> Option<&'static str> {
+    match std::env::consts::ARCH {
+        "x86_64" => Some(SHA256_GVISOR_LINUX_AMD64),
+        "aarch64" => Some(SHA256_GVISOR_LINUX_ARM64),
+        _ => None,
+    }
+}
+
+fn macos_refusal() -> AiSandboxError {
+    AiSandboxError::Config(
+        "macOS gVisor runtime (sentrydarwin) is refused: this build has no pinned binary hash \
+         for it, and a checksum stored beside the binary is not trusted"
+            .to_string(),
+    )
+}
+
+/// The verified release archive, kept beside the runtime: it is what the
+/// installed files are compared with. Nothing else stored there is trusted.
+pub(crate) const ARCHIVE_NAME: &str = "gvisor.tar.bz2";
+
+/// Helper name (under `gvisor-bin`) or `runsc` to lowercase hex SHA-256.
+pub(crate) type FileHashes = BTreeMap<String, String>;
+
+const HELPER_DIR: &str = "gvisor-bin";
+/// Holds one directory per installed release.
+pub(crate) const RELEASES_DIR: &str = "releases";
+/// The only link in a runtime directory: it names the release in use, and
+/// replacing it is how an install takes effect.
+pub(crate) const CURRENT_LINK: &str = "current";
+/// Written by earlier builds that installed directly into the directory.
+const OLD_MANIFEST: &str = "runtime-manifest.json";
+/// Every release name, and so every directory this module makes, starts so.
+const RELEASE_PREFIX: &str = "release-";
+
+/// The release directory `current` names, relative to `bin_dir`.
+pub(crate) fn current_release(bin_dir: &Path) -> Option<PathBuf> {
+    let target = fs::read_link(bin_dir.join(CURRENT_LINK)).ok()?;
+    let mut parts = target.components();
+    let inside = matches!(parts.next(), Some(Component::Normal(d)) if d == RELEASES_DIR)
+        && matches!(parts.next(), Some(Component::Normal(_)))
+        && parts.next().is_none();
+    inside.then_some(target)
+}
+
+fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_dir(target, link)
+    }
+}
+
+/// Makes what was written to `path`, a file or directory, survive a crash.
+fn sync(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::File::open(path)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+fn mismatch(message: String) -> AiSandboxError {
+    AiSandboxError::Config(message)
+}
+
+/// Whether a runtime file or directory with this owner and mode can only be
+/// changed by `euid` or root.
+#[cfg(unix)]
+fn only_us_or_root(owner: u32, mode: u32, euid: u32) -> bool {
+    (owner == euid || owner == 0) && mode & 0o022 == 0
+}
+
+#[cfg(unix)]
+fn check_access(path: &Path, meta: &fs::Metadata) -> Result<(), AiSandboxError> {
+    use std::os::unix::fs::MetadataExt;
+    let euid = nix::unistd::geteuid().as_raw();
+    if only_us_or_root(meta.uid(), meta.mode(), euid) {
+        return Ok(());
+    }
+    Err(mismatch(format!(
+        "{} can be changed by another user (owner {}, mode {:o}): it must belong to this \
+         user or root and not be group or world writable",
+        path.display(),
+        meta.uid(),
+        meta.mode() & 0o7777
+    )))
+}
+
+#[cfg(not(unix))]
+fn check_access(_path: &Path, _meta: &fs::Metadata) -> Result<(), AiSandboxError> {
+    Ok(())
+}
+
+/// `path` must be what `kind` says, not a link to it.
+fn require(path: &Path, directory: bool) -> Result<(), AiSandboxError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| absent(path, e))?;
+    let right = if directory {
+        meta.is_dir()
+    } else {
+        meta.is_file()
+    };
+    if !right {
+        return Err(mismatch(format!(
+            "{} is not a regular {}",
+            path.display(),
+            if directory { "directory" } else { "file" }
+        )));
+    }
+    check_access(path, &meta)
+}
+
+/// A missing file is a fact about the runtime; any other failure to look at
+/// one (no permission, no descriptor, a bad disk) is not.
+fn absent(path: &Path, err: std::io::Error) -> AiSandboxError {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        return mismatch(format!("{} is missing: {err}", path.display()));
+    }
+    AiSandboxError::Unavailable(format!("{}: {err}", path.display()))
+}
+
+/// The directory runtime files live in; it may itself be reached by a link.
+fn check_bin_dir(bin_dir: &Path) -> Result<(), AiSandboxError> {
+    let meta = fs::metadata(bin_dir).map_err(|e| absent(bin_dir, e))?;
+    check_access(bin_dir, &meta).map_err(|e| match chmod_remedy(bin_dir, &meta) {
+        Some(command) => mismatch(format!("{e}; run: {command}")),
+        None => e,
+    })
+}
+
+/// The command that closes a directory of this user that others can write to.
+#[cfg(unix)]
+fn chmod_remedy(dir: &Path, meta: &fs::Metadata) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let ours = meta.uid() == nix::unistd::geteuid().as_raw();
+    // Quoted for a shell, whatever the name holds.
+    let quoted = dir.display().to_string().replace('\'', r"'\''");
+    (ours && meta.mode() & 0o022 != 0).then(|| format!("chmod go-w '{quoted}'"))
+}
+
+#[cfg(not(unix))]
+fn chmod_remedy(_dir: &Path, _meta: &fs::Metadata) -> Option<String> {
+    None
+}
+
+/// Takes group and other write away from `bin_dir`, a directory this module
+/// chose, when it is this user's own. A directory the operator configured is
+/// theirs to change: see the command in the check's refusal.
+pub(crate) fn repair_bin_dir(bin_dir: &Path) -> Result<(), AiSandboxError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = match fs::symlink_metadata(bin_dir) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        if meta.is_dir() && chmod_remedy(bin_dir, &meta).is_some() {
+            set_mode(bin_dir, meta.mode() & 0o7755)?;
+            tracing::warn!(path = %bin_dir.display(), "removed group and other write access");
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = bin_dir;
+    Ok(())
+}
+
+/// A new directory only this user can enter.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(dir)
+    }
+}
+
+fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+        Ok(())
+    }
+}
+
+fn read_archive(path: &Path) -> Result<Vec<u8>, AiSandboxError> {
+    require(path, false)?;
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_DOWNLOAD_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_DOWNLOAD_BYTES {
+        return Err(mismatch(format!("{} is too large", path.display())));
+    }
+    Ok(bytes)
+}
+
+/// Sets its flag when dropped, so that work on a blocking thread learns that
+/// whoever waited for it has given up.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Runs `command` with `input` on its stdin until it ends. Once `cancelled` is
+/// set the child is killed, and the result is an error however it ended.
+fn run_cancellable(
+    mut command: Command,
+    input: &[u8],
+    cancelled: &AtomicBool,
+) -> std::io::Result<ExitStatus> {
+    use std::io::Write;
+    let mut child = command.stdin(Stdio::piped()).spawn()?;
+    let stdin = child.stdin.take();
+    std::thread::scope(|scope| {
+        let feeder = stdin.map(|mut pipe| scope.spawn(move || pipe.write_all(input)));
+        let status = loop {
+            if cancelled.load(Ordering::SeqCst) {
+                // Killing a child that has just ended is no error to report.
+                let _ = child.kill();
+                child.wait()?;
+                break Err(std::io::Error::other("cancelled"));
+            }
+            match child.try_wait()? {
+                Some(status) => break Ok(status),
+                None => std::thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        let fed = match feeder.map(|thread| thread.join()) {
+            Some(Ok(fed)) => fed,
+            _ => Err(std::io::Error::other("the child was not fed")),
+        };
+        let status = status?;
+        // A failed child says more than the broken pipe it left behind.
+        if status.success() {
+            fed?;
+        }
+        Ok(status)
+    })
+}
+
+/// `tar` unpacking its input into `dest`. As root it would otherwise give the
+/// files whatever owner and mode (set-id bits included) the archive names; the
+/// install sets the modes it wants itself.
+fn unpack_command(dest: &Path) -> Command {
+    let mut tar = Command::new("tar");
+    tar.args([
+        "--no-same-owner",
+        "--no-same-permissions",
+        "-xjf",
+        "-",
+        "-C",
+    ]);
+    tar.arg(dest);
+    tar
+}
+
+/// Extracts `archive` into `dest` if it is the one `sha256` names. The bytes
+/// hashed are the bytes extracted, whatever happens to any file meanwhile.
+fn extract_pinned(
+    archive: &[u8],
+    sha256: &str,
+    dest: &Path,
+    cancelled: &AtomicBool,
+) -> Result<(), AiSandboxError> {
+    let actual = hex(&Sha256::digest(archive));
+    if !actual.eq_ignore_ascii_case(sha256) {
+        return Err(mismatch(format!(
+            "checksum mismatch for the gVisor archive: got {actual}, expected {sha256}"
+        )));
+    }
+    let status = run_cancellable(unpack_command(dest), archive, cancelled)
+        .map_err(|e| mismatch(format!("failed to run tar: {e}")))?;
+    if !status.success() {
+        return Err(mismatch(format!(
+            "tar extraction failed with status {status}"
+        )));
+    }
+    Ok(())
+}
+
+/// The runtime files of an extracted archive: `runsc` and the helpers.
+fn extracted_files(root: &Path) -> Result<BTreeMap<String, PathBuf>, AiSandboxError> {
+    let runsc = root.join("runsc");
+    if !runsc.is_file() {
+        return Err(mismatch(
+            "no runsc at the top of the gVisor archive".to_string(),
+        ));
+    }
+    let mut files = BTreeMap::from([("runsc".to_string(), runsc)]);
+    let helpers = root.join(HELPER_DIR);
+    if fs::symlink_metadata(&helpers).is_ok_and(|m| m.is_dir()) {
+        for entry in fs::read_dir(&helpers)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                files.insert(format!("{HELPER_DIR}/{name}"), entry.path());
             }
         }
     }
+    Ok(files)
+}
+
+/// What the files of the pinned release hash to, taken from the archive by
+/// unpacking it under `scratch_root`. The caller has checked the archive, so a
+/// failure here is the machine's: no space, no `tar`, no permission.
+fn pinned_hashes(
+    archive: &[u8],
+    sha256: &str,
+    scratch_root: &Path,
+) -> Result<FileHashes, AiSandboxError> {
+    use rand::RngCore;
+    let unavailable = |e: AiSandboxError| AiSandboxError::Unavailable(e.to_string());
+    let scratch = scratch_root.join(format!(
+        "penguin-ai-sandbox-verify-{:016x}",
+        rand::rng().next_u64()
+    ));
+    create_private_dir(&scratch).map_err(|e| unavailable(e.into()))?;
+    let hashes =
+        extract_pinned(archive, sha256, &scratch, &AtomicBool::new(false)).and_then(|()| {
+            extracted_files(&scratch)?
+                .into_iter()
+                .map(|(name, path)| Ok((name, file_sha256(&path)?)))
+                .collect()
+        });
+    let removed = fs::remove_dir_all(&scratch);
+    if let Err(err) = removed {
+        tracing::warn!(error = %err, path = %scratch.display(), "failed to remove scratch files");
+    }
+    hashes.map_err(unavailable)
+}
+
+/// Checks the installed runtime against the kept archive, and that archive
+/// against `sha256`. `known` carries the archive's file hashes from one check
+/// to the next. Returns the hash of `runsc`.
+pub(crate) fn verify_linux_runtime(
+    bin_dir: &Path,
+    release: &str,
+    sha256: &str,
+    known: &mut Option<FileHashes>,
+    scratch_root: &Path,
+) -> Result<String, AiSandboxError> {
+    check_bin_dir(bin_dir)?;
+    require(&bin_dir.join(RELEASES_DIR), true)?;
+    let current = current_release(bin_dir)
+        .ok_or_else(|| mismatch(format!("no current release in {}", bin_dir.display())))?;
+    let name = current.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if name != release && !name.starts_with(&format!("{release}-")) {
+        return Err(mismatch(format!(
+            "the current release is not the pinned {release}"
+        )));
+    }
+    let release_dir = bin_dir.join(&current);
+    require(&release_dir, true)?;
+    for entry in fs::read_dir(&release_dir)? {
+        let name = entry?.file_name();
+        if name != ARCHIVE_NAME && name != "runsc" && name != HELPER_DIR {
+            return Err(mismatch(format!(
+                "unexpected entry in the release directory: {}",
+                name.to_string_lossy()
+            )));
+        }
+    }
+    let archive = read_archive(&release_dir.join(ARCHIVE_NAME))?;
+    let actual = hex(&Sha256::digest(&archive));
+    if !actual.eq_ignore_ascii_case(sha256) {
+        return Err(mismatch(
+            "the kept gVisor archive is not the pinned one".to_string(),
+        ));
+    }
+    let expected = match known {
+        Some(hashes) => hashes,
+        None => known.insert(pinned_hashes(&archive, sha256, scratch_root)?),
+    };
+
+    let mut installed = BTreeMap::from([("runsc".to_string(), release_dir.join("runsc"))]);
+    let helpers = release_dir.join(HELPER_DIR);
+    if fs::symlink_metadata(&helpers).is_ok() {
+        require(&helpers, true)?;
+        for entry in fs::read_dir(&helpers)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            installed.insert(format!("{HELPER_DIR}/{name}"), entry.path());
+        }
+    }
+    if !installed.keys().eq(expected.keys()) {
+        return Err(mismatch(
+            "installed runtime files are not those of the pinned release".to_string(),
+        ));
+    }
+    for (name, path) in &installed {
+        require(path, false)?;
+        if expected.get(name) != Some(&file_sha256(path)?) {
+            return Err(mismatch(format!("{name} is not the pinned file")));
+        }
+    }
+    Ok(expected.get("runsc").cloned().unwrap_or_default())
+}
+
+/// The status of a Linux runtime for a finished verification.
+pub(crate) fn linux_status(
+    bin_dir: &Path,
+    release: &str,
+    verified: Result<String, AiSandboxError>,
+) -> RuntimeInstallStatus {
+    // Never through the link: what was verified is what gets run.
+    let dir = current_release(bin_dir).unwrap_or_else(|| PathBuf::from(CURRENT_LINK));
+    RuntimeInstallStatus {
+        installed: verified.is_ok(),
+        binary_name: "runsc".to_string(),
+        binary_path: bin_dir.join(dir).join("runsc").display().to_string(),
+        version_ref: release.to_string(),
+        note: verified.as_ref().err().map(|e| e.to_string()),
+        sha256: verified.ok(),
+    }
+}
+
+/// Reports a Linux runtime as installed only when `verify_linux_runtime` passes.
+pub fn inspect_linux_runtime(
+    bin_dir: &Path,
+    release: &str,
+    archive_sha256: &str,
+) -> RuntimeInstallStatus {
+    let scratch = std::env::temp_dir();
+    let verified = verify_linux_runtime(bin_dir, release, archive_sha256, &mut None, &scratch);
+    linux_status(bin_dir, release, verified)
 }
 
 /// Installs the gVisor runtime for `target` into `bin_dir`.
 ///
-/// - **Linux**: downloads (or reads from `asset_dir`) `gvisor.tar.bz2`,
-///   verifies SHA-256, and installs `runsc` + `gvisor-bin/*`.
-/// - **macOS**: verifies offline `sentrydarwin` + `sentrydarwin.sha256` from
-///   `asset_dir`, or clones `mrene/gvisor` at pinned `SENTRYDARWIN_COMMIT`,
-///   builds via `nix` or `bazel`, and ad-hoc codesigns with Hypervisor.framework
-///   entitlements.
+/// - **Linux**: downloads (or copies from `asset_dir`) `gvisor.tar.bz2`,
+///   verifies its SHA-256, and installs it as a new release. Without `force`,
+///   an install that already verifies is left alone.
+/// - **macOS**: refused, as there is no pinned binary.
 /// - **Windows**: fails with [`WINDOWS_WSL_RECOMMENDATION`].
 pub async fn install_gvisor_runtime(
     bin_dir: &Path,
@@ -214,61 +651,135 @@ pub async fn install_gvisor_runtime(
     asset_dir: Option<&Path>,
     force: bool,
 ) -> Result<RuntimeInstallStatus, AiSandboxError> {
+    let linux = match target {
+        RuntimeTarget::Linux {
+            release, sha256, ..
+        } => Some((*release, *sha256)),
+        _ => None,
+    };
+    // Skip only a runtime that verifies; anything else is replaced (upgrade or
+    // repair).
+    if let Some((release, sha256)) = linux
+        && !force
+    {
+        let status = inspect_off_thread(bin_dir, release, sha256).await?;
+        if status.installed {
+            return Ok(status);
+        }
+    }
+    write_runtime(bin_dir, target, asset_dir, Arc::new(())).await?;
+    match linux {
+        Some((release, sha256)) => inspect_off_thread(bin_dir, release, sha256).await,
+        // `write_runtime` refuses every other target.
+        None => Err(macos_refusal()),
+    }
+}
+
+/// Something kept alive while an install may still write files: the threads
+/// doing so hold it, and outlive a caller that stops waiting.
+pub(crate) type Held = Arc<dyn Send + Sync>;
+
+/// An install's private directory, removed once nothing uses it, and what
+/// must live as long.
+struct Work {
+    dir: PathBuf,
+    _held: Held,
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Writes the runtime for `target` into `bin_dir`, keeping `held` until the
+/// last write has ended. What is there is replaced, and nothing is verified
+/// afterwards: that is the caller's.
+pub(crate) async fn write_runtime(
+    bin_dir: &Path,
+    target: &RuntimeTarget,
+    asset_dir: Option<&Path>,
+    held: Held,
+) -> Result<(), AiSandboxError> {
     match target {
         RuntimeTarget::WindowsUnsupported { recommendation } => {
             Err(AiSandboxError::Config((*recommendation).to_string()))
         }
         RuntimeTarget::Linux {
+            release,
             url,
             sha256,
             filename,
-            ..
         } => {
-            let dest = bin_dir.join("runsc");
-            if dest.is_file() && !force {
-                return Ok(inspect_runtime_for(bin_dir, "linux"));
-            }
-            fs::create_dir_all(bin_dir)?;
-            let work_dir = create_temp_subdir(bin_dir, "gvisor-install")?;
-            let res =
-                install_linux_inner(bin_dir, &work_dir, url, sha256, filename, asset_dir).await;
-            let _ = fs::remove_dir_all(&work_dir);
-            res?;
-            Ok(inspect_runtime_for(bin_dir, "linux"))
+            let source = Source {
+                release,
+                url,
+                sha256,
+                filename,
+                asset_dir,
+            };
+            install_linux(bin_dir, &source, held, |from, to| fs::copy(from, to)).await
         }
-        RuntimeTarget::MacOs { repo, commit } => {
-            let dest = bin_dir.join("sentrydarwin");
-            if dest.is_file() && !force {
-                return Ok(inspect_runtime_for(bin_dir, "macos"));
-            }
-            fs::create_dir_all(bin_dir)?;
-            let bin_dir_owned = bin_dir.to_path_buf();
-            let repo_str = (*repo).to_string();
-            let commit_str = (*commit).to_string();
-            let asset_dir_owned = asset_dir.map(Path::to_path_buf);
-            tokio::task::spawn_blocking(move || {
-                install_macos_inner(
-                    &bin_dir_owned,
-                    &repo_str,
-                    &commit_str,
-                    asset_dir_owned.as_deref(),
-                )
-            })
-            .await
-            .map_err(|e| AiSandboxError::Config(format!("macos installer task failed: {e}")))??;
-            Ok(inspect_runtime_for(bin_dir, "macos"))
-        }
+        // No pinned hash for sentrydarwin: refuse before touching the disk.
+        RuntimeTarget::MacOs { .. } => Err(macos_refusal()),
     }
 }
 
-async fn install_linux_inner(
+/// [`inspect_linux_runtime`] off the async threads: it hashes every file.
+async fn inspect_off_thread(
     bin_dir: &Path,
-    work_dir: &Path,
-    url: &str,
-    sha256: &str,
-    filename: &str,
-    asset_dir: Option<&Path>,
+    release: &'static str,
+    sha256: &'static str,
+) -> Result<RuntimeInstallStatus, AiSandboxError> {
+    let bin_dir = bin_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || inspect_linux_runtime(&bin_dir, release, sha256))
+        .await
+        .map_err(|e| AiSandboxError::Unavailable(format!("runtime check task failed: {e}")))
+}
+
+/// What to install and where to get it.
+struct Source<'a> {
+    release: &'a str,
+    url: &'a str,
+    sha256: &'a str,
+    filename: &'a str,
+    asset_dir: Option<&'a Path>,
+}
+
+/// Builds the release beside the ones in use, verifies it, then switches
+/// `current` to it. Until that switch the old install is untouched.
+async fn install_linux(
+    bin_dir: &Path,
+    source: &Source<'_>,
+    held: Held,
+    copy: fn(&Path, &Path) -> std::io::Result<u64>,
 ) -> Result<(), AiSandboxError> {
+    use rand::RngCore;
+    let Source {
+        release,
+        url,
+        sha256,
+        filename,
+        asset_dir,
+    } = *source;
+    prepare_bin_dir(bin_dir)?;
+    let releases = bin_dir.join(RELEASES_DIR);
+    if fs::symlink_metadata(&releases).is_err() {
+        fs::create_dir(&releases)?;
+        set_mode(&releases, 0o755)?;
+    }
+    require(&releases, true)?;
+    remove_unfinished(bin_dir)?;
+
+    let name = format!("{release}-{:016x}", rand::rng().next_u64());
+    let stage = releases.join(format!("{name}.tmp"));
+    create_private_dir(&stage)?;
+    // Removes the stage unless it was renamed into place.
+    let work = Arc::new(Work {
+        dir: stage,
+        _held: held,
+    });
+    let work_dir = work.dir.as_path();
     let archive_path = if let Some(dir) = asset_dir {
         let local = dir.join(filename);
         if !local.is_file() {
@@ -277,57 +788,58 @@ async fn install_linux_inner(
                 local.display()
             )));
         }
-        local
+        // Copy into the private stage first: the source directory may be
+        // writable by another user, so hashing and extracting the source would
+        // be a time-of-check/time-of-use gap. Everything below uses the copy.
+        let staged = work_dir.join(ARCHIVE_NAME);
+        let (from, to) = (local.clone(), staged.clone());
+        let copying = Arc::clone(&work);
+        tokio::task::spawn_blocking(move || {
+            let _held = copying;
+            copy(&from, &to)
+        })
+        .await
+        .map_err(|e| AiSandboxError::Config(format!("copy task failed: {e}")))??;
+        staged
     } else {
-        let dl_path = work_dir.join(filename);
+        let dl_path = work_dir.join(ARCHIVE_NAME);
         download_file(url, &dl_path).await?;
         dl_path
     };
 
-    let archive_path_for_sha = archive_path.clone();
     let expected_sha = sha256.to_string();
     let bin_dir_owned = bin_dir.to_path_buf();
-    let work_dir_owned = work_dir.to_path_buf();
+    // Dropping this future, as `stop` does, ends the extraction too.
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _on_drop = CancelOnDrop(Arc::clone(&cancelled));
     tokio::task::spawn_blocking(move || -> Result<(), AiSandboxError> {
-        verify_sha256(&archive_path_for_sha, &expected_sha)?;
+        let stage = work.dir.as_path();
+        let archive = read_archive(&archive_path)?;
+        let extract_dir = stage.join("extract");
+        create_private_dir(&extract_dir)?;
+        extract_pinned(&archive, &expected_sha, &extract_dir, &cancelled)?;
+        let files = extracted_files(&extract_dir)?;
 
-        let extract_dir = work_dir_owned.join("extract");
-        fs::create_dir_all(&extract_dir)?;
-
-        let status = Command::new("tar")
-            .arg("-xjf")
-            .arg(&archive_path_for_sha)
-            .arg("-C")
-            .arg(&extract_dir)
-            .status()
-            .map_err(|e| AiSandboxError::Config(format!("failed to invoke tar: {e}")))?;
-
-        if !status.success() {
-            return Err(AiSandboxError::Config(format!(
-                "tar extraction failed with status {status}"
-            )));
+        let helpers = stage.join(HELPER_DIR);
+        if files.len() > 1 {
+            fs::create_dir(&helpers)?;
+            set_mode(&helpers, 0o755)?;
         }
-
-        let extracted_runsc = find_runsc_binary(&extract_dir).ok_or_else(|| {
-            AiSandboxError::Config("runsc binary not found inside gVisor archive".to_string())
-        })?;
-        atomic_install_exec(&extracted_runsc, &bin_dir_owned.join("runsc"))?;
-
-        let helper_src = extract_dir.join("gvisor-bin");
-        if helper_src.is_dir() {
-            let helper_dst = bin_dir_owned.join("gvisor-bin");
-            fs::create_dir_all(&helper_dst)?;
-            for entry in fs::read_dir(&helper_src)? {
-                let entry = entry?;
-                let p = entry.path();
-                if p.is_file()
-                    && let Some(name) = p.file_name()
-                {
-                    atomic_install_exec(&p, &helper_dst.join(name))?;
-                }
-            }
+        for (name, path) in &files {
+            let dest = stage.join(name);
+            fs::rename(path, &dest)?;
+            set_mode(&dest, 0o755)?;
+            sync(&dest)?;
         }
-        Ok(())
+        fs::remove_dir_all(&extract_dir)?;
+        set_mode(&archive_path, 0o644)?;
+        sync(&archive_path)?;
+        if files.len() > 1 {
+            sync(&helpers)?;
+        }
+        set_mode(stage, 0o755)?;
+        sync(stage)?;
+        activate(&bin_dir_owned, stage, &name)
     })
     .await
     .map_err(|e| AiSandboxError::Config(format!("linux installer task failed: {e}")))??;
@@ -335,190 +847,224 @@ async fn install_linux_inner(
     Ok(())
 }
 
-fn install_macos_inner(
-    bin_dir: &Path,
-    repo: &str,
-    commit: &str,
-    asset_dir: Option<&Path>,
-) -> Result<(), AiSandboxError> {
-    if let Some(dir) = asset_dir {
-        let offline_bin = dir.join("sentrydarwin");
-        if offline_bin.is_file() {
-            let sha_file = dir.join("sentrydarwin.sha256");
-            let expected = fs::read_to_string(&sha_file).map_err(|e| {
-                AiSandboxError::Config(format!(
-                    "offline sentrydarwin requires {}: {e}",
-                    sha_file.display()
-                ))
-            })?;
-            let expected_hex = expected.split_whitespace().next().unwrap_or("");
-            if expected_hex.is_empty() {
-                return Err(AiSandboxError::Config(format!(
-                    "empty checksum file {}",
-                    sha_file.display()
-                )));
-            }
-            verify_sha256(&offline_bin, expected_hex)?;
-            return atomic_install_exec(&offline_bin, &bin_dir.join("sentrydarwin"));
+/// Puts the finished `stage` in place as `name` and switches `current` to it.
+fn activate(bin_dir: &Path, stage: &Path, name: &str) -> Result<(), AiSandboxError> {
+    let releases = bin_dir.join(RELEASES_DIR);
+    let previous = current_release(bin_dir);
+    fs::rename(stage, releases.join(name))?;
+    sync(&releases)?;
+    let target = Path::new(RELEASES_DIR).join(name);
+    let next = bin_dir.join(format!("{CURRENT_LINK}.tmp-{name}"));
+    link_dir(&target, &next)?;
+    if let Err(err) = fs::rename(&next, bin_dir.join(CURRENT_LINK)) {
+        let _ = remove_dir_link(&next);
+        let _ = fs::remove_dir_all(releases.join(name));
+        return Err(err.into());
+    }
+    sync(bin_dir)?;
+
+    // The new release is in use; what follows only frees space. The one it
+    // replaced stays for whatever is still running from it.
+    let keep = [Some(target), previous];
+    let mut old = Vec::new();
+    for entry in fs::read_dir(&releases)? {
+        let file_name = entry?.file_name();
+        if file_name.to_string_lossy().starts_with(RELEASE_PREFIX)
+            && !keep
+                .iter()
+                .flatten()
+                .any(|k| k.file_name() == Some(file_name.as_os_str()))
+        {
+            old.push(releases.join(file_name));
         }
     }
-
-    let hv_out = Command::new("sysctl")
-        .args(["-n", "kern.hv_support"])
-        .output()
-        .map_err(|e| AiSandboxError::Config(format!("failed to check kern.hv_support: {e}")))?;
-    if String::from_utf8_lossy(&hv_out.stdout).trim() != "1" {
-        return Err(AiSandboxError::Config(
-            "Apple Hypervisor.framework (kern.hv_support=1) is required on macOS".to_string(),
-        ));
+    let mut failures = Vec::new();
+    for dir in old {
+        remove(&dir, &mut failures);
     }
-
-    let src_dir = create_temp_subdir(bin_dir, "mrene-gvisor-src")?;
-    let res = build_sentrydarwin_from_git(bin_dir, &src_dir, repo, commit);
-    let _ = fs::remove_dir_all(&src_dir);
-    res
+    remove_flat_install(bin_dir, &mut failures);
+    for failure in failures {
+        tracing::warn!(%failure, "failed to remove an old runtime file");
+    }
+    Ok(())
 }
 
-fn build_sentrydarwin_from_git(
-    bin_dir: &Path,
-    src_dir: &Path,
-    repo: &str,
-    commit: &str,
-) -> Result<(), AiSandboxError> {
-    run_checked(
-        Command::new("git")
-            .args(["clone", "--filter=blob:none", "--no-checkout", repo])
-            .arg(src_dir),
-        "git clone mrene/gvisor",
-    )?;
-    run_checked(
-        Command::new("git")
-            .current_dir(src_dir)
-            .args(["fetch", "--depth", "1", "origin", commit]),
-        "git fetch pinned mrene/gvisor commit",
-    )?;
-    run_checked(
-        Command::new("git")
-            .current_dir(src_dir)
-            .args(["checkout", "--detach", commit]),
-        "git checkout pinned mrene/gvisor commit",
-    )?;
-
-    let head_out = Command::new("git")
-        .current_dir(src_dir)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .map_err(|e| AiSandboxError::Config(format!("git rev-parse HEAD failed: {e}")))?;
-    let actual_head = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
-    if actual_head != commit {
-        return Err(AiSandboxError::Config(format!(
-            "mrene/gvisor commit mismatch: got {actual_head}, expected {commit}"
-        )));
+/// Removes a directory symlink created by [`link_dir`].
+fn remove_dir_link(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::remove_file(path)
     }
+    #[cfg(windows)]
+    {
+        fs::remove_dir(path)
+    }
+}
 
-    let built_bin = if command_exists("nix") {
-        run_checked(
-            Command::new("nix")
-                .current_dir(src_dir)
-                .args(["build", ".#sentrydarwin"]),
-            "nix build .#sentrydarwin",
-        )?;
-        src_dir.join("result/bin/sentrydarwin")
-    } else if command_exists("bazel") {
-        run_checked(
-            Command::new("bazel").current_dir(src_dir).args([
-                "build",
-                "--config=hvf",
-                "//cmd/sentrydarwin",
-            ]),
-            "bazel build //cmd/sentrydarwin",
-        )?;
-        src_dir.join("bazel-bin/cmd/sentrydarwin/sentrydarwin_/sentrydarwin")
-    } else {
-        return Err(AiSandboxError::Config(
-            "neither nix nor bazel found to build mrene/gvisor sentrydarwin".to_string(),
-        ));
+/// Removes a file, link or directory tree, noting why it could not.
+fn remove(path: &Path, failures: &mut Vec<String>) {
+    let removed = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
+        #[cfg(windows)]
+        Ok(meta) if std::os::windows::fs::FileTypeExt::is_symlink_dir(&meta.file_type()) => {
+            fs::remove_dir(path)
+        }
+        Ok(_) => fs::remove_file(path),
+        Err(err) => Err(err),
     };
-
-    if !built_bin.is_file() {
-        return Err(AiSandboxError::Config(format!(
-            "built sentrydarwin binary not found at {}",
-            built_bin.display()
-        )));
+    match removed {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => failures.push(format!("{}: {err}", path.display())),
     }
-
-    let dest = bin_dir.join("sentrydarwin");
-    atomic_install_exec(&built_bin, &dest)?;
-
-    let entitlements = src_dir.join("cmd/sentrydarwin/entitlements.plist");
-    if entitlements.is_file() && command_exists("codesign") {
-        run_checked(
-            Command::new("codesign")
-                .arg("--entitlements")
-                .arg(&entitlements)
-                .args(["-f", "--sign", "-"])
-                .arg(&dest),
-            "codesign sentrydarwin",
-        )?;
-    }
-
-    Ok(())
 }
 
-fn command_exists(name: &str) -> bool {
-    Command::new("which")
-        .arg(name)
-        .output()
-        .is_ok_and(|o| o.status.success())
+/// The names in `dir` that `wanted` picks.
+fn entries_named(
+    dir: &Path,
+    wanted: impl Fn(&str) -> bool,
+) -> Result<Vec<PathBuf>, AiSandboxError> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if wanted(&entry.file_name().to_string_lossy()) {
+            found.push(entry.path());
+        }
+    }
+    Ok(found)
 }
 
-fn run_checked(cmd: &mut Command, label: &str) -> Result<(), AiSandboxError> {
-    let status = cmd
-        .status()
-        .map_err(|e| AiSandboxError::Config(format!("{label} failed to launch: {e}")))?;
-    if !status.success() {
-        return Err(AiSandboxError::Config(format!(
-            "{label} exited with status {status}"
-        )));
+/// What an install that crashed leaves behind.
+fn unfinished(bin_dir: &Path) -> Result<Vec<PathBuf>, AiSandboxError> {
+    let mut found = entries_named(bin_dir, |n| {
+        n.starts_with(&format!("{CURRENT_LINK}.tmp-")) || n.starts_with(".gvisor-install-")
+    })?;
+    let releases = bin_dir.join(RELEASES_DIR);
+    if fs::symlink_metadata(&releases).is_ok_and(|m| m.is_dir()) {
+        found.extend(entries_named(&releases, |n| {
+            n.starts_with(RELEASE_PREFIX) && n.ends_with(".tmp")
+        })?);
     }
-    Ok(())
+    Ok(found)
+}
+
+/// Clears an earlier crash's files. Callers hold the install lock.
+fn remove_unfinished(bin_dir: &Path) -> Result<(), AiSandboxError> {
+    let mut failures = Vec::new();
+    for path in unfinished(bin_dir)? {
+        remove(&path, &mut failures);
+    }
+    report(failures)
+}
+
+/// Removes what an earlier build installed directly into `bin_dir`. Without
+/// its manifest or archive, a `runsc` there is someone else's.
+fn remove_flat_install(bin_dir: &Path, failures: &mut Vec<String>) {
+    let ours = [OLD_MANIFEST, ARCHIVE_NAME];
+    if ours.iter().any(|name| bin_dir.join(name).exists()) {
+        for name in ["runsc", HELPER_DIR, ARCHIVE_NAME, OLD_MANIFEST] {
+            remove(&bin_dir.join(name), failures);
+        }
+    }
+}
+
+fn report(failures: Vec<String>) -> Result<(), AiSandboxError> {
+    if failures.is_empty() {
+        return Ok(());
+    }
+    Err(AiSandboxError::Config(format!(
+        "could not remove: {}",
+        failures.join("; ")
+    )))
+}
+
+/// Creates `bin_dir` if needed and refuses one that others can write to.
+fn prepare_bin_dir(bin_dir: &Path) -> Result<(), AiSandboxError> {
+    if fs::metadata(bin_dir).is_err() {
+        fs::create_dir_all(bin_dir)?;
+        set_mode(bin_dir, 0o755)?;
+    }
+    check_bin_dir(bin_dir)
+}
+
+/// Script body for the `g<agent>` wrapper. Also the identity used to tell an
+/// ai-sandbox wrapper from a same-named file that someone else placed there.
+fn wrapper_script(wrapper: &str) -> String {
+    let agent = wrapper.trim_start_matches('g');
+    format!("#!/bin/sh\nset -eu\nexec gshell run --agent {agent} \"$@\"\n")
 }
 
 /// Installs lightweight `gclaude`, `gcodex`, `gagy`, and `gopencode` wrapper
 /// scripts in `bin_dir` that invoke `gshell`.
+///
+/// The wrappers exec `gshell`, so they are installed only when `gshell` is
+/// present in `bin_dir`; otherwise nothing is written. A same-named file that
+/// is not an ai-sandbox wrapper is never overwritten, and no wrapper is
+/// written if any name is taken.
 pub fn install_agent_wrappers(bin_dir: &Path) -> Result<Vec<PathBuf>, AiSandboxError> {
+    if !bin_dir.join("gshell").is_file() {
+        return Ok(Vec::new());
+    }
     fs::create_dir_all(bin_dir)?;
-    let mut installed = Vec::new();
+    let mut planned = Vec::new();
     for wrapper in AGENT_WRAPPERS {
-        let agent = wrapper.trim_start_matches('g');
-        let script = format!("#!/bin/sh\nset -eu\nexec gshell run --agent {agent} \"$@\"\n");
+        let script = wrapper_script(wrapper);
         let dest = bin_dir.join(wrapper);
+        if dest.exists() && fs::read(&dest)? != script.as_bytes() {
+            return Err(AiSandboxError::Config(format!(
+                "refusing to overwrite {}: it is not an ai-sandbox wrapper",
+                dest.display()
+            )));
+        }
+        planned.push((dest, script));
+    }
+    let mut installed = Vec::new();
+    for (dest, script) in planned {
         write_exec_script(&dest, script.as_bytes())?;
         installed.push(dest);
     }
     Ok(installed)
 }
 
-/// Removes installed `runsc`, `sentrydarwin`, `gvisor-bin/`, and `g<agent>`
-/// wrappers from `bin_dir`.
+/// Removes everything an install put in `bin_dir`: the releases, the
+/// `current` link, leftovers of interrupted installs and the `g<agent>`
+/// wrappers. Carries on past a failure and reports them all. Callers hold the
+/// install lock.
 pub fn uninstall_runtime(bin_dir: &Path) -> Result<(), AiSandboxError> {
-    for name in ["runsc", "sentrydarwin"] {
-        let p = bin_dir.join(name);
-        if p.exists() {
-            fs::remove_file(&p)?;
+    match fs::metadata(bin_dir) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    }
+    let mut failures = Vec::new();
+    // First, so that a partial removal never leaves a runtime that looks whole.
+    if current_release(bin_dir).is_some() {
+        remove(&bin_dir.join(CURRENT_LINK), &mut failures);
+    }
+    for path in unfinished(bin_dir)? {
+        remove(&path, &mut failures);
+    }
+    let releases = bin_dir.join(RELEASES_DIR);
+    if fs::symlink_metadata(&releases).is_ok_and(|m| m.is_dir()) {
+        for path in entries_named(&releases, |n| n.starts_with(RELEASE_PREFIX))? {
+            remove(&path, &mut failures);
+        }
+        // Left if someone else put something in it.
+        let empty = fs::read_dir(&releases)?.next().is_none();
+        if empty && let Err(err) = fs::remove_dir(&releases) {
+            failures.push(format!("{}: {err}", releases.display()));
         }
     }
-    let helpers = bin_dir.join("gvisor-bin");
-    if helpers.is_dir() {
-        fs::remove_dir_all(&helpers)?;
-    }
+    remove_flat_install(bin_dir, &mut failures);
+    remove(&bin_dir.join("sentrydarwin"), &mut failures);
     for wrapper in AGENT_WRAPPERS {
         let p = bin_dir.join(wrapper);
-        if p.exists() {
-            fs::remove_file(&p)?;
+        // Remove only files that are still our wrapper.
+        if p.is_file() && fs::read(&p)? == wrapper_script(wrapper).as_bytes() {
+            remove(&p, &mut failures);
         }
     }
-    Ok(())
+    report(failures)
 }
 
 async fn download_file(url: &str, dest: &Path) -> Result<(), AiSandboxError> {
@@ -570,31 +1116,6 @@ async fn download_file(url: &str, dest: &Path) -> Result<(), AiSandboxError> {
     Ok(())
 }
 
-fn find_runsc_binary(extract_dir: &Path) -> Option<PathBuf> {
-    let direct = extract_dir.join("runsc");
-    if direct.is_file() {
-        return Some(direct);
-    }
-    let nested = extract_dir.join("gvisor").join("runsc");
-    if nested.is_file() {
-        return Some(nested);
-    }
-    None
-}
-
-fn create_temp_subdir(parent: &Path, prefix: &str) -> Result<PathBuf, AiSandboxError> {
-    use rand::RngCore;
-    let suffix = rand::rng().next_u64();
-    let dir = parent.join(format!(".{prefix}-{suffix:016x}"));
-    fs::create_dir_all(&dir)?;
-    Ok(dir)
-}
-
-fn atomic_install_exec(src: &Path, dst: &Path) -> Result<(), AiSandboxError> {
-    let bytes = fs::read(src)?;
-    write_exec_script(dst, &bytes)
-}
-
 fn write_exec_script(dst: &Path, bytes: &[u8]) -> Result<(), AiSandboxError> {
     use rand::RngCore;
     use std::io::Write;
@@ -620,8 +1141,131 @@ fn write_exec_script(dst: &Path, bytes: &[u8]) -> Result<(), AiSandboxError> {
     Ok(())
 }
 
+/// A stand-in runtime for tests of the code that requires one.
+#[cfg(test)]
+pub(crate) mod test_runtime {
+    use std::sync::OnceLock;
+
+    use super::*;
+    use crate::runtime_check::Pin;
+
+    pub(crate) const RUNSC: &[u8] = b"runsc-bytes";
+    pub(crate) const HELPER: &[u8] = b"helper-bytes";
+
+    /// Packs `runsc` and one helper as a release archive.
+    pub(crate) fn pack(runsc: &[u8]) -> Vec<u8> {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir_all(src.join(HELPER_DIR)).unwrap();
+        fs::write(src.join("runsc"), runsc).unwrap();
+        fs::write(src.join(HELPER_DIR).join("helper"), HELPER).unwrap();
+        let archive = tmp.path().join(ARCHIVE_NAME);
+        let packed = Command::new("tar")
+            .arg("-cjf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&src)
+            .args(["runsc", HELPER_DIR])
+            .status()
+            .unwrap();
+        assert!(packed.success());
+        fs::read(archive).unwrap()
+    }
+
+    const SEEDED: &str = "release-test-0";
+
+    /// Where `seed` puts the runtime files.
+    pub(crate) fn release_dir(bin_dir: &Path) -> PathBuf {
+        bin_dir.join(RELEASES_DIR).join(SEEDED)
+    }
+
+    /// Puts a runtime in `bin_dir` and returns the pin that accepts it.
+    pub(crate) fn seed(bin_dir: &Path) -> Pin {
+        static ARCHIVE: OnceLock<Vec<u8>> = OnceLock::new();
+        let archive = ARCHIVE.get_or_init(|| pack(RUNSC));
+        let dir = release_dir(bin_dir);
+        fs::create_dir_all(dir.join(HELPER_DIR)).unwrap();
+        fs::write(dir.join(ARCHIVE_NAME), archive).unwrap();
+        fs::write(dir.join("runsc"), RUNSC).unwrap();
+        fs::write(dir.join(HELPER_DIR).join("helper"), HELPER).unwrap();
+        let link = bin_dir.join(CURRENT_LINK);
+        if fs::symlink_metadata(&link).is_err() {
+            link_dir(&Path::new(RELEASES_DIR).join(SEEDED), &link).unwrap();
+        }
+        for path in [
+            bin_dir.to_path_buf(),
+            bin_dir.join(RELEASES_DIR),
+            dir.clone(),
+            dir.join(HELPER_DIR),
+            dir.join(ARCHIVE_NAME),
+            dir.join("runsc"),
+            dir.join("gvisor-bin/helper"),
+        ] {
+            set_mode(&path, 0o755).unwrap();
+        }
+        Pin {
+            release: "release-test",
+            archive_sha256: hex(&Sha256::digest(archive)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::sync::Arc;
+
+    /// The archive has been checked by then, so `tar` failing on it is the
+    /// machine's doing.
+    #[test]
+    fn a_failing_unpack_is_not_a_finding_about_the_runtime() {
+        let garbage = b"not an archive";
+        let sha = hex(&Sha256::digest(garbage));
+        let result = pinned_hashes(garbage, &sha, &std::env::temp_dir());
+        assert!(
+            matches!(result, Err(AiSandboxError::Unavailable(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn runsc_is_taken_from_the_top_of_the_archive_only() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::create_dir(dir.path().join("gvisor")).unwrap();
+        fs::write(dir.path().join("gvisor/runsc"), "x").unwrap();
+        assert!(extracted_files(dir.path()).is_err());
+        fs::write(dir.path().join("runsc"), "x").unwrap();
+        assert!(extracted_files(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn unpacking_takes_no_owner_or_mode_from_the_archive() {
+        let command = unpack_command(Path::new("/d"));
+        let args: Vec<_> = command.get_args().collect();
+        for flag in ["--no-same-owner", "--no-same-permissions"] {
+            assert!(args.iter().any(|a| *a == flag), "{args:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_whose_waiter_gave_up_is_killed() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let waiter = CancelOnDrop(Arc::clone(&cancelled));
+        let gave_up = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(waiter);
+        });
+        let mut sleep = Command::new("sleep");
+        sleep.arg("30");
+        let started = std::time::Instant::now();
+        assert!(run_cancellable(sleep, b"", &cancelled).is_err());
+        assert!(started.elapsed() < Duration::from_secs(10));
+        gave_up.join().unwrap();
+        // Even one that had already ended does not count.
+        assert!(run_cancellable(Command::new("true"), b"", &cancelled).is_err());
+    }
+
     use super::*;
     use tempfile::TempDir;
     use wiremock::matchers::{method, path};
@@ -637,13 +1281,9 @@ mod tests {
             other => panic!("unexpected target: {other:?}"),
         }
 
-        match runtime_target_for("macos", "aarch64").unwrap() {
-            RuntimeTarget::MacOs { repo, commit } => {
-                assert_eq!(repo, SENTRYDARWIN_REPO);
-                assert_eq!(commit, SENTRYDARWIN_COMMIT);
-            }
-            other => panic!("unexpected target: {other:?}"),
-        }
+        // macOS has no pinned binary hash, so it is refused (not a target).
+        assert!(runtime_target_for("macos", "aarch64").is_err());
+        assert!(runtime_target_for("macos", "x86_64").is_err());
 
         match runtime_target_for("windows", "x86_64").unwrap() {
             RuntimeTarget::WindowsUnsupported { recommendation } => {
@@ -663,8 +1303,11 @@ mod tests {
         assert!(err.to_string().contains("WSL2"));
     }
 
+    /// macOS has no pinned binary hash in this build, so the runtime is refused
+    /// outright. A sidecar `sentrydarwin.sha256` in the asset directory is
+    /// written by the same party as the binary and must never be trusted.
     #[tokio::test]
-    async fn macos_offline_sentrydarwin_verifies_sha256_and_installs() {
+    async fn macos_runtime_is_refused_and_a_matching_sidecar_is_not_trusted() {
         let tmp = TempDir::new().unwrap();
         let asset_dir = tmp.path().join("assets");
         let bin_dir = tmp.path().join("bin");
@@ -678,16 +1321,477 @@ mod tests {
         )
         .unwrap();
 
-        let target = runtime_target_for("macos", "aarch64").unwrap();
-        let st = install_gvisor_runtime(&bin_dir, &target, Some(&asset_dir), false)
-            .await
-            .unwrap();
-        assert!(st.installed);
-        assert_eq!(st.binary_name, "sentrydarwin");
-        assert!(bin_dir.join("sentrydarwin").is_file());
+        for arch in ["aarch64", "x86_64"] {
+            let err = runtime_target_for("macos", arch).unwrap_err().to_string();
+            assert!(err.contains("no pinned binary hash"), "{arch}: {err}");
+        }
 
-        uninstall_runtime(&bin_dir).unwrap();
+        let target = RuntimeTarget::MacOs {
+            repo: SENTRYDARWIN_REPO,
+            commit: SENTRYDARWIN_COMMIT,
+        };
+        let err = install_gvisor_runtime(&bin_dir, &target, Some(&asset_dir), true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no pinned binary hash"), "{err}");
         assert!(!bin_dir.join("sentrydarwin").exists());
+        assert!(!inspect_runtime_for(&bin_dir, "macos").installed);
+    }
+
+    #[cfg(unix)]
+    fn local<'a>(sha256: &'a str, assets: &'a Path) -> Source<'a> {
+        Source {
+            release: "release-test",
+            url: "http://127.0.0.1:1/unused",
+            sha256,
+            filename: ARCHIVE_NAME,
+            asset_dir: Some(assets),
+        }
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[cfg(unix)]
+    /// A release archive staged for install, and its pin.
+    fn staged(dir: &Path, runsc: &[u8]) -> String {
+        fs::create_dir_all(dir).unwrap();
+        let archive = test_runtime::pack(runsc);
+        fs::write(dir.join(ARCHIVE_NAME), &archive).unwrap();
+        hex(&Sha256::digest(&archive))
+    }
+
+    #[cfg(unix)]
+    async fn install(bin: &Path, assets: &Path, sha: &str) -> Result<(), AiSandboxError> {
+        install_linux(bin, &local(sha, assets), Arc::new(()), |from, to| {
+            fs::copy(from, to)
+        })
+        .await
+    }
+
+    /// A bin dir holding an installed release, and a newer one staged.
+    #[cfg(unix)]
+    async fn upgradable() -> (TempDir, PathBuf, String, PathBuf, String) {
+        let tmp = TempDir::new().unwrap();
+        let [bin, old, new] = ["bin", "old", "new"].map(|n| tmp.path().join(n));
+        let old_sha = staged(&old, b"old runsc");
+        let new_sha = staged(&new, b"new runsc");
+        install(&bin, &old, &old_sha).await.unwrap();
+        (tmp, bin, old_sha, new, new_sha)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_upgrade_switches_one_link_and_keeps_the_release_it_replaced() {
+        let (tmp, bin, old_sha, new, new_sha) = upgradable().await;
+        let first = current_release(&bin).unwrap();
+        install(&bin, &new, &new_sha).await.unwrap();
+        assert!(accepted(&bin, &new_sha));
+        assert!(!accepted(&bin, &old_sha));
+        assert!(bin.join(&first).join("runsc").is_file(), "still running?");
+        assert_eq!(names(&bin), [CURRENT_LINK, RELEASES_DIR]);
+        // A repair of the same release; only now is the first one removed.
+        install(&bin, &new, &new_sha).await.unwrap();
+        assert!(accepted(&bin, &new_sha));
+        assert!(!bin.join(&first).exists());
+        assert_eq!(names(&bin.join(RELEASES_DIR)).len(), 2);
+        drop(tmp);
+    }
+
+    // Tests Linux's atomic symlink-replace semantics for install_linux; macOS APFS
+    // can return EINVAL (os error 22) when open() races a concurrent rename() over
+    // a symlink, and install_linux only runs on Linux.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_current_release_is_usable_at_every_moment_of_an_upgrade() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let (_tmp, bin, _, new, new_sha) = upgradable().await;
+        let done = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (watched, stop, reads_bg) = (
+            bin.join("current/runsc"),
+            Arc::clone(&done),
+            Arc::clone(&reads),
+        );
+        let watcher = std::thread::spawn(move || {
+            let mut errors = Vec::new();
+            while !stop.load(Ordering::SeqCst) {
+                if let Err(err) = fs::read(&watched) {
+                    errors.push(err.to_string());
+                }
+                reads_bg.fetch_add(1, Ordering::SeqCst);
+            }
+            errors
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while reads.load(Ordering::SeqCst) < 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "watcher did not start reading"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        for _ in 0..5 {
+            install(&bin, &new, &new_sha).await.unwrap();
+            // Let the watcher complete two reads after each swap so a preempted
+            // thread cannot still hold release N-1 when the next upgrade deletes it.
+            let after = reads.load(Ordering::SeqCst);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while reads.load(Ordering::SeqCst) < after + 2 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "watcher stalled at {} reads (wanted {})",
+                    reads.load(Ordering::SeqCst),
+                    after + 2
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        }
+        done.store(true, Ordering::SeqCst);
+        let errors = watcher.join().unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// The disk fills while the archive is being staged.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_full_disk_leaves_the_old_install_working() {
+        fn fills_up(_: &Path, to: &Path) -> std::io::Result<u64> {
+            fs::write(to, b"half")?;
+            Err(std::io::Error::other("No space left on device"))
+        }
+        let (_tmp, bin, old_sha, new, new_sha) = upgradable().await;
+        let before = names(&bin.join(RELEASES_DIR));
+        let err = install_linux(&bin, &local(&new_sha, &new), Arc::new(()), fills_up)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("No space"), "{err}");
+        assert!(accepted(&bin, &old_sha));
+        assert_eq!(names(&bin.join(RELEASES_DIR)), before);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_release_that_cannot_be_unpacked_leaves_the_old_install_working() {
+        let (_tmp, bin, old_sha, new, _) = upgradable().await;
+        fs::write(new.join(ARCHIVE_NAME), b"not an archive").unwrap();
+        let pinned = file_sha256(&new.join(ARCHIVE_NAME)).unwrap();
+        let before = names(&bin.join(RELEASES_DIR));
+        assert!(install(&bin, &new, &pinned).await.is_err());
+        assert!(accepted(&bin, &old_sha));
+        assert_eq!(names(&bin.join(RELEASES_DIR)), before);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_a_crashed_install_left_is_ignored_and_then_removed() {
+        let (_tmp, bin, old_sha, new, new_sha) = upgradable().await;
+        let partial = bin.join("releases/release-test-dead.tmp");
+        fs::create_dir(&partial).unwrap();
+        fs::write(partial.join("runsc"), b"half").unwrap();
+        link_dir(
+            Path::new("releases/release-test-dead.tmp"),
+            &bin.join("current.tmp-release-test-dead"),
+        )
+        .unwrap();
+        assert!(accepted(&bin, &old_sha));
+        install(&bin, &new, &new_sha).await.unwrap();
+        assert!(accepted(&bin, &new_sha));
+        assert!(!partial.exists());
+        assert_eq!(names(&bin), [CURRENT_LINK, RELEASES_DIR]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn current_must_be_a_link_to_a_release_of_this_pin() {
+        use std::os::unix::fs::symlink;
+        for target in ["releases/release-other-0", "../elsewhere", "releases/.."] {
+            let (tmp, bin_dir, sha) = seeded();
+            let link = bin_dir.join(CURRENT_LINK);
+            let good = test_runtime::release_dir(&bin_dir);
+            // A complete copy of the runtime under the wrong name.
+            let other = bin_dir.join("releases/release-other-0");
+            let outside = tmp.path().join("elsewhere");
+            for copy in [&other, &outside] {
+                let copied = Command::new("cp")
+                    .arg("-a")
+                    .arg(&good)
+                    .arg(copy)
+                    .status()
+                    .unwrap();
+                assert!(copied.success());
+            }
+            fs::remove_file(&link).unwrap();
+            symlink(target, &link).unwrap();
+            assert!(!accepted(&bin_dir, &sha), "{target}");
+        }
+    }
+
+    #[test]
+    fn anything_extra_in_the_release_directory_is_refused() {
+        let (_tmp, bin_dir, sha) = seeded();
+        fs::write(file(&bin_dir, "other"), b"x").unwrap();
+        assert!(!accepted(&bin_dir, &sha));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn uninstall_reports_what_it_could_not_remove_and_removes_the_rest() {
+        let (_tmp, bin, ..) = upgradable().await;
+        let stuck = bin.join("releases/release-stuck/inner");
+        fs::create_dir_all(&stuck).unwrap();
+        fs::write(stuck.join("file"), b"x").unwrap();
+        set_mode(&stuck, 0o500).unwrap();
+        let result = uninstall_runtime(&bin);
+        // Root removes it regardless.
+        if !nix::unistd::geteuid().is_root() {
+            set_mode(&stuck, 0o700).unwrap();
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("release-stuck"), "{err}");
+            assert_eq!(names(&bin.join(RELEASES_DIR)), ["release-stuck"]);
+        } else {
+            if stuck.exists() {
+                set_mode(&stuck, 0o700).unwrap();
+            }
+            result.unwrap();
+        }
+        assert!(!bin.join(CURRENT_LINK).exists());
+    }
+
+    #[test]
+    fn a_runsc_this_module_did_not_install_is_left_alone() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("runsc"), b"the system's own").unwrap();
+        uninstall_runtime(tmp.path()).unwrap();
+        assert!(tmp.path().join("runsc").is_file());
+        // An earlier build's install is recognised by its manifest.
+        fs::write(tmp.path().join(OLD_MANIFEST), b"{}").unwrap();
+        uninstall_runtime(tmp.path()).unwrap();
+        assert!(names(tmp.path()).is_empty());
+    }
+
+    fn accepted(bin_dir: &Path, sha: &str) -> bool {
+        inspect_linux_runtime(bin_dir, "release-test", sha).installed
+    }
+
+    fn seeded() -> (TempDir, PathBuf, String) {
+        let tmp = TempDir::new().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        let sha = test_runtime::seed(&bin_dir).archive_sha256;
+        assert!(accepted(&bin_dir, &sha));
+        (tmp, bin_dir, sha)
+    }
+
+    /// A file of the seeded release.
+    fn file(bin_dir: &Path, name: &str) -> PathBuf {
+        test_runtime::release_dir(bin_dir).join(name)
+    }
+
+    /// Writing both a program and a description of it must prove nothing.
+    #[test]
+    fn a_runtime_is_trusted_only_through_the_pinned_archive() {
+        let (_tmp, bin_dir, sha) = seeded();
+        let script: &[u8] = b"#!/bin/sh\necho not gvisor\n";
+        fs::write(file(&bin_dir, "runsc"), script).unwrap();
+        let hashes = [
+            ("runsc", file_sha256(&file(&bin_dir, "runsc")).unwrap()),
+            (
+                "gvisor-bin/helper",
+                file_sha256(&file(&bin_dir, "gvisor-bin/helper")).unwrap(),
+            ),
+        ];
+        let manifest = serde_json::json!({
+            "release": "release-test",
+            "archive_sha256": sha,
+            "files": BTreeMap::from(hashes),
+        });
+        fs::write(bin_dir.join("runtime-manifest.json"), manifest.to_string()).unwrap();
+        assert!(!accepted(&bin_dir, &sha), "a self-written manifest");
+
+        // An archive that agrees with the program is not the pinned one.
+        fs::write(file(&bin_dir, ARCHIVE_NAME), test_runtime::pack(script)).unwrap();
+        assert!(!accepted(&bin_dir, &sha), "a substituted archive");
+
+        fs::remove_file(file(&bin_dir, ARCHIVE_NAME)).unwrap();
+        assert!(!accepted(&bin_dir, &sha), "no archive");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_place_of_a_runtime_file_is_refused() {
+        use std::os::unix::fs::symlink;
+        for name in ["runsc", "gvisor-bin/helper", "gvisor-bin", ARCHIVE_NAME] {
+            let (tmp, bin_dir, sha) = seeded();
+            // The very same content, reached through a link.
+            let elsewhere = tmp.path().join("elsewhere");
+            fs::rename(file(&bin_dir, name), &elsewhere).unwrap();
+            symlink(&elsewhere, file(&bin_dir, name)).unwrap();
+            let status = inspect_linux_runtime(&bin_dir, "release-test", &sha);
+            assert!(!status.installed, "{name}");
+            let why = status.note.unwrap_or_default();
+            assert!(why.contains("not a regular"), "{name}: {why}");
+        }
+    }
+
+    #[test]
+    fn a_missing_helper_is_refused() {
+        let (_tmp, bin_dir, sha) = seeded();
+        fs::remove_file(file(&bin_dir, "gvisor-bin/helper")).unwrap();
+        assert!(!accepted(&bin_dir, &sha));
+    }
+
+    /// The hashes taken from the archive are remembered; the archive must
+    /// still be there and unchanged.
+    #[test]
+    fn a_changed_archive_is_refused_after_its_hashes_are_known() {
+        let (_tmp, bin_dir, sha) = seeded();
+        let mut known = None;
+        verify_linux_runtime(
+            &bin_dir,
+            "release-test",
+            &sha,
+            &mut known,
+            &std::env::temp_dir(),
+        )
+        .unwrap();
+        fs::write(file(&bin_dir, ARCHIVE_NAME), b"other").unwrap();
+        assert!(
+            verify_linux_runtime(
+                &bin_dir,
+                "release-test",
+                &sha,
+                &mut known,
+                &std::env::temp_dir()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn anything_extra_among_the_helpers_is_refused() {
+        type Add = fn(&Path);
+        let extras: [Add; 2] = [
+            |p| fs::write(p, b"x").unwrap(),
+            |p| fs::create_dir(p).unwrap(),
+        ];
+        for add in extras {
+            let (_tmp, bin_dir, sha) = seeded();
+            add(&file(&bin_dir, "gvisor-bin/extra"));
+            assert!(!accepted(&bin_dir, &sha));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_runtime_another_user_could_change_is_refused() {
+        for name in ["", "runsc", "gvisor-bin", "gvisor-bin/helper", ARCHIVE_NAME] {
+            for mode in [0o775, 0o757] {
+                let (_tmp, bin_dir, sha) = seeded();
+                let path = if name.is_empty() {
+                    bin_dir.clone()
+                } else {
+                    file(&bin_dir, name)
+                };
+                set_mode(&path, mode).unwrap();
+                assert!(!accepted(&bin_dir, &sha), "{name} {mode:o}");
+            }
+        }
+        // Another owner cannot be arranged without privileges.
+        assert!(only_us_or_root(1000, 0o755, 1000));
+        assert!(only_us_or_root(0, 0o755, 1000));
+        assert!(!only_us_or_root(1001, 0o755, 1000));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nothing_is_installed_into_a_directory_others_can_write() {
+        let tmp = TempDir::new().unwrap();
+        set_mode(tmp.path(), 0o777).unwrap();
+        let target = runtime_target_for("linux", "x86_64").unwrap();
+        let err = install_gvisor_runtime(tmp.path(), &target, None, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("another user"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pre_staged_archive_is_verified_and_extracted_from_the_private_copy() {
+        let tmp = TempDir::new().unwrap();
+        let [src, assets, bin] = ["src", "assets", "bin"].map(|n| tmp.path().join(n));
+        for dir in [&src, &assets] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(src.join("runsc"), b"#!/bin/sh\necho staged\n").unwrap();
+        let good = tmp.path().join("good.tar.bz2");
+        let tar = Command::new("tar")
+            .arg("-cjf")
+            .arg(&good)
+            .arg("-C")
+            .arg(&src)
+            .arg("runsc")
+            .status()
+            .unwrap();
+        assert!(tar.success());
+        let sha = file_sha256(&good).unwrap();
+        // What the source holds after the copy was taken is irrelevant.
+        fs::write(assets.join("gvisor.tar.bz2"), b"swapped").unwrap();
+        fn copy_taken_earlier(source: &Path, staged: &Path) -> std::io::Result<u64> {
+            let good = source.parent().and_then(Path::parent).unwrap();
+            fs::copy(good.join("good.tar.bz2"), staged)
+        }
+        install_linux(
+            &bin,
+            &local(&sha, &assets),
+            Arc::new(()),
+            copy_taken_earlier,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fs::read(bin.join("current/runsc")).unwrap(),
+            b"#!/bin/sh\necho staged\n"
+        );
+    }
+
+    /// An install abandoned by its caller still holds what it was given until
+    /// the thread writing files has ended.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_abandoned_install_is_held_until_its_thread_ends() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static RELEASE: AtomicBool = AtomicBool::new(false);
+        fn blocks(_: &Path, _: &Path) -> std::io::Result<u64> {
+            while !RELEASE.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(std::io::Error::other("released"))
+        }
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("gvisor.tar.bz2"), b"x").unwrap();
+        let held: Held = Arc::new(());
+        let (bin, source) = (tmp.path().join("bin"), local("00", tmp.path()));
+        let abandoned = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            install_linux(&bin, &source, Arc::clone(&held), blocks),
+        )
+        .await;
+        let holders = Arc::strong_count(&held);
+        // Release before asserting: a parked thread would hang a failure.
+        RELEASE.store(true, Ordering::SeqCst);
+        assert!(abandoned.is_err());
+        assert_eq!(holders, 2);
+        while Arc::strong_count(&held) > 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
     }
 
     #[tokio::test]
@@ -732,27 +1836,52 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(!bin_dir.join("runsc").exists());
+        assert!(!bin_dir.join(CURRENT_LINK).exists());
 
         let good_target = RuntimeTarget::Linux {
             release: GVISOR_LINUX_RELEASE,
             url: format!("{}/gvisor.tar.bz2", server.uri()),
-            sha256: Box::leak(expected_sha.into_boxed_str()),
+            sha256: Box::leak(expected_sha.clone().into_boxed_str()),
             filename: "gvisor.tar.bz2",
         };
-        let status = install_gvisor_runtime(&bin_dir, &good_target, None, false)
+        install_gvisor_runtime(&bin_dir, &good_target, None, false)
             .await
             .unwrap();
-        assert!(status.installed);
-        assert!(bin_dir.join("runsc").is_file());
-        assert!(bin_dir.join("gvisor-bin/helper").is_file());
+        // This test archive is not the in-module pin, so the status path must
+        // not report it as installed.
+        assert!(inspect_linux_runtime(&bin_dir, GVISOR_LINUX_RELEASE, &expected_sha).installed);
+        assert!(!inspect_runtime_for(&bin_dir, "linux").installed);
+        assert!(bin_dir.join("current/runsc").is_file());
+        assert!(bin_dir.join("current/gvisor-bin/helper").is_file());
 
+        fs::write(bin_dir.join("gshell"), b"#!/bin/sh\n").unwrap();
         install_agent_wrappers(&bin_dir).unwrap();
         assert!(bin_dir.join("gclaude").is_file());
 
         uninstall_runtime(&bin_dir).unwrap();
-        assert!(!bin_dir.join("runsc").exists());
-        assert!(!bin_dir.join("gvisor-bin").exists());
-        assert!(!bin_dir.join("gclaude").exists());
+        assert_eq!(names(&bin_dir), ["gshell"]);
+    }
+
+    #[test]
+    fn agent_wrappers_wait_for_gshell_in_the_bundle() {
+        let tmp = TempDir::new().unwrap();
+        let installed = install_agent_wrappers(tmp.path()).unwrap();
+        assert!(installed.is_empty());
+        assert!(!tmp.path().join("gclaude").exists());
+    }
+
+    #[test]
+    fn agent_wrappers_never_overwrite_or_remove_foreign_files() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("gshell"), b"#!/bin/sh\n").unwrap();
+        fs::write(tmp.path().join("gclaude"), b"the user's own tool\n").unwrap();
+        assert!(install_agent_wrappers(tmp.path()).is_err());
+        assert_eq!(
+            fs::read(tmp.path().join("gclaude")).unwrap(),
+            b"the user's own tool\n"
+        );
+        // Uninstall leaves the same-named foreign file alone.
+        uninstall_runtime(tmp.path()).unwrap();
+        assert!(tmp.path().join("gclaude").is_file());
     }
 }

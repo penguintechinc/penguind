@@ -21,6 +21,13 @@ pub trait Module: Send + Sync {
     /// Returns static identity metadata. Must be callable before `init`.
     fn info(&self) -> ModuleInfo;
 
+    /// The feature flags the module reads. A plugin process fetches them
+    /// before `init` and keeps them fresh, since it cannot read the host's
+    /// cache synchronously.
+    fn feature_flags(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Prepares the module with host-provided services. Called exactly once
     /// before `start` and must not begin any background work.
     async fn init(&self, host: Arc<dyn HostServices>) -> Result<(), ModuleError>;

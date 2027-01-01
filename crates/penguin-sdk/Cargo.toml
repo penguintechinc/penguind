@@ -41,3 +41,5 @@ base64.workspace = true
 hyper-util.workspace = true
 rand.workspace = true
 tracing.workspace = true
+# Forwards a plugin's tracing events to the host logger.
+tracing-subscriber.workspace = true

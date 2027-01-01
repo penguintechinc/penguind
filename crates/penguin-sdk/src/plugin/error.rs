@@ -1,12 +1,9 @@
 //! The error type the `plugin` module's internals use.
 //!
-//! Two very different failure classes share this enum, matching the pattern
-//! `penguin-goplugin-host::HostError` already uses on the other side of the
-//! wire: startup errors ([`serve::serve`] cannot recover from a failed
-//! listener bind or certificate generation, so these are logged and the
-//! process exits) and best-effort errors from the broker/`HostServices` leg
-//! (these are always caught and degrade to [`crate::plugin::hostservices::NoopHostServices`]
-//! rather than aborting the plugin — see that module's doc comment).
+//! Startup errors ([`serve::serve`] cannot recover from a failed listener bind
+//! or certificate generation) are logged and the process exits. Errors on the
+//! broker/`HostServices` leg leave the module uninitialised and make `start`
+//! fail.
 
 /// Everything that can go wrong inside the plugin-side go-plugin runtime.
 #[derive(Debug, thiserror::Error)]
@@ -36,4 +33,9 @@ pub enum PluginError {
     /// failed.
     #[error("failed to connect to host services: {0}")]
     HostConnect(String),
+
+    /// The host was reached but did not return the module's config or data
+    /// directory.
+    #[error("failed to fetch module config or data dir from host: {0}")]
+    HostConfig(String),
 }

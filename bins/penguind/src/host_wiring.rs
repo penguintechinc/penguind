@@ -123,7 +123,7 @@ mod tests {
     #[tokio::test]
     async fn a_module_receives_a_working_secret_store_through_host_services() {
         let (_secrets_dir, _config_dir, _state_dir, factory, _root) = real_factory();
-        let host = factory.host_for("squawk", None);
+        let host = factory.host_for("squawk", None).unwrap();
 
         // The exact call shape a module's `init(host: Arc<dyn HostServices>)`
         // makes: fetch the secrets handle off the host, then use it.
@@ -136,8 +136,8 @@ mod tests {
     #[tokio::test]
     async fn two_modules_have_isolated_secret_namespaces() {
         let (_secrets_dir, _config_dir, _state_dir, factory, _root) = real_factory();
-        let host_a = factory.host_for("module-a", None);
-        let host_b = factory.host_for("module-b", None);
+        let host_a = factory.host_for("module-a", None).unwrap();
+        let host_b = factory.host_for("module-b", None).unwrap();
 
         host_a
             .secrets()
@@ -185,7 +185,7 @@ mod tests {
         // directly, bypassing any namespacing, so it only finds the value at
         // the single-prefixed key if there is exactly one layer.
         let (_secrets_dir, _config_dir, _state_dir, factory, root) = real_factory();
-        let host = factory.host_for("squawk", None);
+        let host = factory.host_for("squawk", None).unwrap();
 
         host.secrets()
             .set("api_key", b"squawk-secret")

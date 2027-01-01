@@ -65,6 +65,22 @@ pub struct PluginProcess {
     /// raw wire contract independently of whether the subsequent TLS
     /// handshake and health check also succeeded.
     handshake: Handshake,
+    /// TLS for the HostService leg: pinned to this launch's plugin leaf.
+    host_tls: Arc<rustls::ServerConfig>,
+    host_leg: Option<HostLeg>,
+}
+
+/// A serving HostService socket. Dropping it stops the server and removes the
+/// socket with its directory.
+struct HostLeg {
+    server: tokio::task::JoinHandle<()>,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for HostLeg {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
 }
 
 impl PluginProcess {
@@ -75,9 +91,8 @@ impl PluginProcess {
     /// `socket_dir` is where broker-announced unix sockets are created; the
     /// caller owns its lifecycle the same way go-plugin's
     /// `UnixSocketConfig.TempDir` does. `host_routes`, if given, is served
-    /// TLS-wrapped over the broker's id=1 leg — see the crate-level doc
-    /// comment on why this host, unlike the frozen Go one, can do this
-    /// correctly; pass `None` when nothing needs to receive plugin callbacks.
+    /// at once (see [`PluginProcess::serve_host`]); pass `None` when the
+    /// host is not known yet, or nothing needs to receive plugin callbacks.
     pub async fn launch(
         binary_path: &Path,
         socket_dir: &Path,
@@ -133,16 +148,7 @@ impl PluginProcess {
             }
         });
 
-        if let Some(routes) = host_routes {
-            let server_tls = build_server_tls_config(&identity, peer_cert)?;
-            let listener = broker.accept(HOST_SERVICE_BROKER_ID, socket_dir).await?;
-            let acceptor = tokio_rustls::TlsAcceptor::from(server_tls);
-            tokio::spawn(async move {
-                if let Err(e) = broker::serve_tls(listener, acceptor, routes).await {
-                    tracing::warn!(error = %e, "HostService broker leg exited");
-                }
-            });
-        }
+        let host_tls = build_server_tls_config(&identity, peer_cert)?;
 
         // go-plugin's Go host sets SERVING on this check unconditionally
         // before it starts serving anything else, so a successful check only
@@ -152,13 +158,56 @@ impl PluginProcess {
 
         let controller = Controller::new(channel.clone());
 
-        Ok(PluginProcess {
+        let mut process = PluginProcess {
             child,
             channel,
             controller,
             broker,
             handshake,
-        })
+            host_tls,
+            host_leg: None,
+        };
+        if let Some(routes) = host_routes {
+            process.serve_host(routes, socket_dir).await?;
+        }
+        Ok(process)
+    }
+
+    /// Serves `routes` to this plugin over the broker's id=1 leg, TLS-wrapped
+    /// and pinned to the plugin's own certificate. The socket is in a new
+    /// owner-only directory under `socket_dir`, so two plugins never share or
+    /// replace each other's path.
+    ///
+    /// The plugin waits only a few seconds after starting for this leg, so
+    /// call it promptly. A plugin that never dials is unaffected.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the leg is already served, the socket cannot be bound, or the
+    /// broker stream is closed.
+    pub async fn serve_host(
+        &mut self,
+        routes: tonic::service::Routes,
+        socket_dir: &Path,
+    ) -> Result<(), HostError> {
+        if self.host_leg.is_some() {
+            return Err(HostError::Broker(
+                "HostService is already being served".to_string(),
+            ));
+        }
+        let dir = private_socket_dir(socket_dir)?;
+        let listener = self
+            .broker
+            .accept(HOST_SERVICE_BROKER_ID, dir.path())
+            .await?;
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&self.host_tls));
+        let server = tokio::spawn(async move {
+            if let Err(e) = broker::serve_tls(listener, acceptor, routes).await {
+                tracing::warn!(error = %e, "HostService broker leg exited");
+            }
+        });
+        self.host_leg = Some(HostLeg { server, _dir: dir });
+        Ok(())
     }
 
     /// Dispenses the plugin's `ModuleService` as a boxed [`Module`], the
@@ -209,6 +258,22 @@ impl PluginProcess {
         let _ = self.child.wait().await;
         Ok(())
     }
+}
+
+/// A new owner-only directory under `parent` for one broker socket. The name
+/// is short: unix socket paths are limited to about 100 bytes.
+fn private_socket_dir(parent: &Path) -> Result<tempfile::TempDir, HostError> {
+    use std::os::unix::fs::PermissionsExt as _;
+    tempfile::Builder::new()
+        .prefix("h")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)
+        .map_err(|e| {
+            HostError::Broker(format!(
+                "create a socket directory under {}: {e}",
+                parent.display()
+            ))
+        })
 }
 
 /// Spawns the plugin binary with the launch environment go-plugin requires.

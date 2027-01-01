@@ -23,7 +23,7 @@ use penguin_sdk::{
 
 use crate::broker::EventBroker;
 use crate::external::{ExternalLoadError, ExternalLoader};
-use crate::host::HostFactory;
+use crate::host::{HostError, HostFactory};
 use crate::state::PersistedState;
 
 /// An error from a supervisor operation.
@@ -51,6 +51,10 @@ pub enum SupervisorError {
     /// A module lifecycle or dispatch call itself failed.
     #[error("{0}")]
     Module(#[from] ModuleError),
+    /// The module's host services could not be built, usually because its
+    /// on-disk config is invalid. The module is not started.
+    #[error("{0}")]
+    Host(#[from] HostError),
 }
 
 /// Construction parameters for a [`Supervisor`].
@@ -206,7 +210,19 @@ impl Supervisor {
             .publish(state_event(name, ModuleState::Initializing));
 
         let schema = module.config_schema();
-        let host = self.inner.host_factory.host_for(name, schema.as_deref());
+        let host = match self.inner.host_factory.host_for(name, schema.as_deref()) {
+            Ok(host) => host,
+            Err(err) => {
+                stop_failed_instance(&module, name).await;
+                self.inner
+                    .broker
+                    .publish(error_event(name, &err.to_string()));
+                self.inner
+                    .broker
+                    .publish(state_event(name, ModuleState::Disabled));
+                return Err(SupervisorError::Host(err));
+            }
+        };
 
         if let Err(err) = module.init(host.clone()).await {
             stop_failed_instance(&module, name).await;
@@ -676,7 +692,18 @@ impl Supervisor {
             .broker
             .publish(state_event(name, ModuleState::Initializing));
         let schema = module.config_schema();
-        let host = self.inner.host_factory.host_for(name, schema.as_deref());
+        let host = match self.inner.host_factory.host_for(name, schema.as_deref()) {
+            Ok(host) => host,
+            Err(err) => {
+                stop_failed_instance(&module, name).await;
+                drop(shared);
+                self.inner
+                    .broker
+                    .publish(error_event(name, &format!("restart host failed: {err}")));
+                self.boxed_report_failure(name, "restart host failed").await;
+                return;
+            }
+        };
 
         if let Err(err) = module.init(host.clone()).await {
             stop_failed_instance(&module, name).await;
@@ -1769,6 +1796,40 @@ mod tests {
 
         let err = supervisor.load("alpha").await.unwrap_err();
         assert!(matches!(err, SupervisorError::Module(_)));
+        assert_eq!(control.stop_count.load(Ordering::SeqCst), 1);
+    }
+
+    struct FailingHostFactory;
+    impl HostFactory for FailingHostFactory {
+        fn host_for(
+            &self,
+            module: &str,
+            _schema: Option<&[u8]>,
+        ) -> Result<Arc<dyn HostServices>, HostError> {
+            Err(HostError::InvalidConfig {
+                module: module.to_string(),
+                reason: "bad config".to_string(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn host_failure_still_stops_the_instance_to_avoid_leaking_it() {
+        let control = register_control("ext-plugin");
+        let state_dir = TempDir::new().unwrap();
+        let supervisor = Supervisor::new(SupervisorConfig {
+            registry: BTreeMap::new(),
+            host_factory: Arc::new(FailingHostFactory),
+            broker: Arc::new(EventBroker::new(16)),
+            state_dir: state_dir.path().to_path_buf(),
+            max_restarts: 5,
+            health_interval: Duration::from_secs(3600),
+            stability_window: Duration::from_secs(3600),
+            external: Some(FakeExternalLoader::new(vec!["ext-plugin"], Vec::new())),
+        });
+
+        let err = supervisor.load("ext-plugin").await.unwrap_err();
+        assert!(matches!(err, SupervisorError::Host(_)));
         assert_eq!(control.stop_count.load(Ordering::SeqCst), 1);
     }
 

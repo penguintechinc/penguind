@@ -1,8 +1,6 @@
-//! [`HostServices`] implementations available to a served [`Module`]:
-//! [`RemoteHostServices`], backed by RPCs to the host's `HostService` over
-//! the broker's id=1 leg, and [`NoopHostServices`], the graceful-degradation
-//! fallback used when that leg cannot be reached (see `serve.rs`'s doc
-//! comment on why that must never be fatal).
+//! [`HostServices`] for a served [`Module`]: [`RemoteHostServices`], backed by
+//! RPCs to the host's `HostService` over the broker's id=1 leg. There is no
+//! fallback: a plugin that cannot reach the leg fails to start.
 //!
 //! [`Module`]: crate::Module
 //!
@@ -16,19 +14,30 @@
 //! and the license tier exactly once, asynchronously, before the module ever
 //! sees this type (the same one-shot-fetch-and-cache pattern
 //! `penguin-goplugin-host::adapter::ModuleAdapter` already uses for
-//! `commands`/`config_schema`). [`LicenseChecker::feature_enabled`] cannot be
-//! prefetched (the flag key isn't known until called), so an unseen key
-//! returns the house-standard safe default — `false` — and kicks off a
-//! background refresh via `tokio::spawn` for next time, matching
-//! `general.md`'s "new/never-seen flags default OFF" policy exactly.
+//! `commands`/`config_schema`).
+//!
+//! Flags the module names in [`Module::feature_flags`] are fetched before
+//! `init` too, then every [`FLAG_REFRESH`]. Any other key is unknown until a
+//! first call has fetched it: [`LicenseChecker::cached_feature`] says so with
+//! `None`, and [`LicenseChecker::feature_enabled`] answers `false`, matching
+//! `general.md`'s "new/never-seen flags default OFF" policy.
 //!
 //! [`Logger::log`] and [`EventSink::publish`] are sync-and-fire-and-forget
-//! for the same reason: logging and eventing are best-effort, so each call
-//! spawns its RPC rather than blocking the caller on it.
+//! for the same reason: logging and eventing are best-effort, so neither
+//! blocks the caller on its RPC. An event spawns it. A log line joins a queue
+//! of [`LOG_QUEUE`] that one task sends from; lines that do not fit are
+//! counted and reported.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::sync::mpsc;
+
+use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 use async_trait::async_trait;
 use tonic::transport::Channel;
@@ -39,6 +48,16 @@ use penguin_proto::sdk::v1::host_service_client::HostServiceClient;
 use crate::convert::API_VERSION;
 use crate::error::{MetricsError, SecretError};
 use crate::host::{Event, EventSink, HostServices, LicenseChecker, LogLevel, Logger, Metrics};
+use crate::plugin::error::PluginError;
+
+/// How often the cached feature flags are fetched again.
+const FLAG_REFRESH: Duration = Duration::from_secs(60);
+/// Most log lines waiting to be sent.
+const LOG_QUEUE: usize = 256;
+/// Longest one log request may take, so that a stuck one does not end logging.
+const LOG_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest one flag request may take.
+const FLAG_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maps a `SecretsGet` wire error message back to a typed [`SecretError`].
 /// The host sends the exact string `"not found"` for a missing key — see
@@ -56,8 +75,7 @@ fn secret_error_from_message(message: &str) -> SecretError {
 /// Registers a metrics collector into the process-wide default prometheus
 /// registry. There is no `HostService` RPC for metrics — the Go SDK's own
 /// `HostServicesProxy.Metrics()` returns `prometheus.DefaultRegisterer`
-/// rather than proxying to the host — so [`RemoteHostServices`] and
-/// [`NoopHostServices`] share this one implementation.
+/// rather than proxying to the host.
 struct LocalMetrics;
 
 impl Metrics for LocalMetrics {
@@ -85,21 +103,19 @@ pub struct RemoteHostServices {
 impl RemoteHostServices {
     /// Connects to the host's `HostService` over `channel` and prefetches
     /// the values [`HostServices`]'s synchronous accessors need cached.
-    /// Every prefetch degrades to an empty/default value on RPC failure
-    /// rather than aborting the connection — a host that answers some calls
-    /// but not others is still more useful than falling all the way back to
-    /// [`NoopHostServices`].
-    pub async fn connect(channel: Channel) -> RemoteHostServices {
+    /// A failed `Config` or `DataDir` fetch is an error: defaulting would run
+    /// the module on settings the operator did not choose, or in a temporary
+    /// directory that does not hold the state it recorded earlier. Only the
+    /// license tier degrades to a default.
+    pub async fn connect(channel: Channel) -> Result<RemoteHostServices, PluginError> {
         let client = HostServiceClient::new(channel);
 
-        let config = fetch_config(client.clone()).await;
-        let data_dir = fetch_data_dir(client.clone()).await;
+        let config = fetch_config(client.clone()).await?;
+        let data_dir = fetch_data_dir(client.clone()).await?;
         let tier = fetch_license_tier(client.clone()).await;
 
-        RemoteHostServices {
-            logger: Arc::new(RemoteLogger {
-                client: client.clone(),
-            }),
+        Ok(RemoteHostServices {
+            logger: Arc::new(RemoteLogger::to_host(client.clone())),
             secrets: Arc::new(RemoteSecretStore {
                 client: client.clone(),
             }),
@@ -112,7 +128,16 @@ impl RemoteHostServices {
             events: Arc::new(RemoteEventSink { client }),
             config,
             data_dir,
-        }
+        })
+    }
+}
+
+impl RemoteHostServices {
+    /// Fetches `keys`, waiting until `deadline` at the latest, then keeps every
+    /// cached flag fresh for as long as these services live. A key that did
+    /// not answer in time stays unknown until it does.
+    pub(crate) async fn prefetch_flags(&self, keys: &'static [&'static str], deadline: Instant) {
+        self.license.prefetch(keys, deadline, FLAG_REFRESH).await;
     }
 }
 
@@ -140,29 +165,35 @@ impl HostServices for RemoteHostServices {
     }
 }
 
-async fn fetch_config(mut client: HostServiceClient<Channel>) -> Vec<u8> {
+async fn fetch_config(mut client: HostServiceClient<Channel>) -> Result<Vec<u8>, PluginError> {
     let request = pb::ConfigRequest {
         api_version: API_VERSION.to_string(),
     };
-    let Ok(response) = client.config(request).await else {
-        return Vec::new();
-    };
-    response.into_inner().config
+    let response = client
+        .config(request)
+        .await
+        .map_err(|status| PluginError::HostConfig(status.to_string()))?;
+    Ok(response.into_inner().config)
 }
 
-async fn fetch_data_dir(mut client: HostServiceClient<Channel>) -> PathBuf {
+async fn fetch_data_dir(mut client: HostServiceClient<Channel>) -> Result<PathBuf, PluginError> {
     let request = pb::DataDirRequest {
         api_version: API_VERSION.to_string(),
     };
-    let Ok(response) = client.data_dir(request).await else {
-        return std::env::temp_dir();
-    };
-    let path = response.into_inner().path;
+    let response = client
+        .data_dir(request)
+        .await
+        .map_err(|status| PluginError::HostConfig(format!("data dir: {status}")))?;
+    data_dir_from(response.into_inner().path)
+}
+
+fn data_dir_from(path: String) -> Result<PathBuf, PluginError> {
     if path.is_empty() {
-        std::env::temp_dir()
-    } else {
-        PathBuf::from(path)
+        return Err(PluginError::HostConfig(
+            "data dir: the host returned an empty path".to_string(),
+        ));
     }
+    Ok(PathBuf::from(path))
 }
 
 async fn fetch_license_tier(mut client: HostServiceClient<Channel>) -> String {
@@ -178,26 +209,73 @@ async fn fetch_license_tier(mut client: HostServiceClient<Channel>) -> String {
 /// [`Logger`] backed by `HostService.Log`. See the module doc comment on why
 /// this fires and forgets rather than blocking `log()`'s sync caller.
 struct RemoteLogger {
-    client: HostServiceClient<Channel>,
+    /// Events come from any thread once tracing is forwarded here.
+    queue: mpsc::Sender<pb::LogRequest>,
+    /// Lines that found the queue full and are not yet reported.
+    dropped: Arc<AtomicU64>,
+}
+
+fn log_request(level: LogLevel, message: &str, fields: &[(&str, &str)]) -> pb::LogRequest {
+    pb::LogRequest {
+        api_version: API_VERSION.to_string(),
+        level: level.as_str().to_string(),
+        message: message.to_string(),
+        fields: fields
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+    }
+}
+
+impl RemoteLogger {
+    /// A logger whose lines one task hands to `send`, in order, for as long as
+    /// the logger lives.
+    fn new<S, F>(mut send: S) -> Self
+    where
+        S: FnMut(pb::LogRequest) -> F + Send + 'static,
+        F: Future<Output = ()> + Send,
+    {
+        let (queue, mut lines) = mpsc::channel(LOG_QUEUE);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let lost = Arc::clone(&dropped);
+        tokio::spawn(async move {
+            // Lines are dropped only while others wait, so this comes round.
+            while let Some(line) = lines.recv().await {
+                let count = lost.swap(0, Ordering::Relaxed);
+                if count > 0 {
+                    let count = count.to_string();
+                    let fields = [("dropped", count.as_str())];
+                    send(log_request(LogLevel::Warn, "log lines dropped", &fields)).await;
+                }
+                send(line).await;
+            }
+        });
+        Self { queue, dropped }
+    }
+
+    /// A logger that sends to the host through `client`.
+    fn to_host(client: HostServiceClient<Channel>) -> Self {
+        Self::new(move |request| {
+            let mut client = client.clone();
+            async move {
+                match tokio::time::timeout(LOG_TIMEOUT, client.log(request)).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(status)) => {
+                        tracing::debug!(error = %status, "HostService.Log failed");
+                    }
+                    Err(_) => tracing::debug!("HostService.Log timed out"),
+                }
+            }
+        })
+    }
 }
 
 impl Logger for RemoteLogger {
     fn log(&self, level: LogLevel, message: &str, fields: &[(&str, &str)]) {
-        let mut client = self.client.clone();
-        let request = pb::LogRequest {
-            api_version: API_VERSION.to_string(),
-            level: level.as_str().to_string(),
-            message: message.to_string(),
-            fields: fields
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect(),
-        };
-        tokio::spawn(async move {
-            if let Err(status) = client.log(request).await {
-                tracing::debug!(error = %status, "HostService.Log failed");
-            }
-        });
+        let line = log_request(level, message, fields);
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.queue.try_send(line) {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -278,26 +356,60 @@ struct RemoteLicenseChecker {
     flags: Arc<Mutex<HashMap<String, bool>>>,
 }
 
+impl RemoteLicenseChecker {
+    async fn prefetch(&self, keys: &'static [&'static str], deadline: Instant, every: Duration) {
+        if keys.is_empty() {
+            return;
+        }
+        let mut first = JoinSet::new();
+        for key in keys {
+            let (client, flags) = (self.client.clone(), Arc::clone(&self.flags));
+            first.spawn(refresh_feature_flag(client, key.to_string(), flags));
+        }
+        let all = async { while first.join_next().await.is_some() {} };
+        if tokio::time::timeout_at(deadline, all).await.is_err() {
+            tracing::warn!("feature flags did not all answer in time; they are unknown for now");
+        }
+        // Late answers still count.
+        first.detach_all();
+
+        let (client, flags) = (self.client.clone(), Arc::downgrade(&self.flags));
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                let Some(flags) = flags.upgrade() else {
+                    return;
+                };
+                let mut stale: BTreeSet<String> = keys.iter().map(|k| k.to_string()).collect();
+                stale.extend(lock(&flags).keys().cloned());
+                for key in stale {
+                    refresh_feature_flag(client.clone(), key, Arc::clone(&flags)).await;
+                }
+            }
+        });
+    }
+}
+
+/// The cache holds plain values, so a panic elsewhere cannot leave it broken.
+fn lock(flags: &Mutex<HashMap<String, bool>>) -> std::sync::MutexGuard<'_, HashMap<String, bool>> {
+    flags.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl LicenseChecker for RemoteLicenseChecker {
     fn feature_enabled(&self, key: &str) -> bool {
-        let cached = {
-            let flags = self.flags.lock().unwrap_or_else(|e| e.into_inner());
-            flags.get(key).copied()
-        };
-        if let Some(value) = cached {
-            return value;
-        }
-
-        let client = self.client.clone();
-        let key_owned = key.to_string();
-        let flags = Arc::clone(&self.flags);
-        tokio::spawn(async move {
-            refresh_feature_flag(client, key_owned, flags).await;
-        });
         // House policy (general.md, Feature Toggling & License Enforcement):
-        // a never-seen flag defaults OFF while the background refresh above
-        // populates the cache for the next call.
-        false
+        // a never-seen flag defaults OFF.
+        self.cached_feature(key).unwrap_or(false)
+    }
+
+    fn cached_feature(&self, key: &str) -> Option<bool> {
+        let cached = lock(&self.flags).get(key).copied();
+        if cached.is_none() {
+            let client = self.client.clone();
+            let flags = Arc::clone(&self.flags);
+            tokio::spawn(refresh_feature_flag(client, key.to_string(), flags));
+        }
+        cached
     }
 
     fn tier(&self) -> String {
@@ -306,8 +418,7 @@ impl LicenseChecker for RemoteLicenseChecker {
 }
 
 /// Fetches `key`'s current value from the host and writes it into the shared
-/// cache, so the *next* [`RemoteLicenseChecker::feature_enabled`] call for
-/// the same key returns a real answer instead of the safe-default `false`.
+/// cache. A failed request leaves the last known value.
 async fn refresh_feature_flag(
     mut client: HostServiceClient<Channel>,
     key: String,
@@ -317,15 +428,16 @@ async fn refresh_feature_flag(
         api_version: API_VERSION.to_string(),
         key: key.clone(),
     };
-    match client.license_feature_enabled(request).await {
-        Ok(response) => {
+    let reply = client.license_feature_enabled(request);
+    match tokio::time::timeout(FLAG_TIMEOUT, reply).await {
+        Ok(Ok(response)) => {
             let enabled = response.into_inner().enabled;
-            let mut flags = flags.lock().unwrap_or_else(|e| e.into_inner());
-            flags.insert(key, enabled);
+            lock(&flags).insert(key, enabled);
         }
-        Err(status) => {
+        Ok(Err(status)) => {
             tracing::debug!(error = %status, "HostService.LicenseFeatureEnabled failed");
         }
+        Err(_) => tracing::debug!("HostService.LicenseFeatureEnabled timed out"),
     }
 }
 
@@ -347,120 +459,217 @@ impl EventSink for RemoteEventSink {
     }
 }
 
-/// The graceful-degradation [`HostServices`] used when the broker's id=1
-/// leg cannot be reached — an unreachable host, a host that never serves
-/// `HostService` at all, or (as happens against the frozen Go daemon) a
-/// host that serves it in plaintext and rejects our TLS ClientHello. See
-/// `serve.rs`'s doc comment for the full decision.
-pub struct NoopHostServices {
-    logger: Arc<NoopLogger>,
-    secrets: Arc<NoopSecretStore>,
-    license: Arc<NoopLicenseChecker>,
-    metrics: Arc<LocalMetrics>,
-    events: Arc<NoopEventSink>,
+#[cfg(test)]
+mod data_dir_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_failed_data_dir_call_is_an_error_not_the_temp_dir() {
+        let channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let res = fetch_data_dir(HostServiceClient::new(channel)).await;
+        assert!(matches!(res, Err(PluginError::HostConfig(_))), "{res:?}");
+    }
+
+    #[test]
+    fn an_empty_data_dir_is_an_error() {
+        assert!(data_dir_from(String::new()).is_err());
+        assert_eq!(
+            data_dir_from("/d".to_string()).unwrap(),
+            PathBuf::from("/d")
+        );
+    }
 }
 
-impl NoopHostServices {
-    /// Builds the no-op fallback.
-    pub fn new() -> NoopHostServices {
-        NoopHostServices {
-            logger: Arc::new(NoopLogger),
-            secrets: Arc::new(NoopSecretStore),
-            license: Arc::new(NoopLicenseChecker),
-            metrics: Arc::new(LocalMetrics),
-            events: Arc::new(NoopEventSink),
+/// A `HostService` that answers flags, for tests.
+#[cfg(test)]
+pub(crate) mod fake_host {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use tonic::transport::{Channel, Endpoint, Server};
+    use tonic::{Request, Response, Status};
+
+    use penguin_proto::sdk::v1 as pb;
+    use penguin_proto::sdk::v1::host_service_server::{HostService, HostServiceServer};
+
+    /// Every flag has the value of `on`, told after `delay`.
+    #[derive(Clone, Default)]
+    pub(crate) struct Flags {
+        pub(crate) on: Arc<AtomicBool>,
+        pub(crate) delay: Duration,
+        /// The messages sent to the host's log.
+        pub(crate) logged: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    /// Serves `flags` on a loopback port and connects to it.
+    pub(crate) async fn serve(flags: Flags) -> Channel {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let server = Server::builder().add_service(HostServiceServer::new(flags));
+        tokio::spawn(server.serve_with_incoming(incoming));
+        Endpoint::from_shared(url).unwrap().connect().await.unwrap()
+    }
+
+    type Reply<T> = Result<Response<T>, Status>;
+
+    #[tonic::async_trait]
+    impl HostService for Flags {
+        async fn license_feature_enabled(
+            &self,
+            _: Request<pb::LicenseFeatureEnabledRequest>,
+        ) -> Reply<pb::LicenseFeatureEnabledResponse> {
+            tokio::time::sleep(self.delay).await;
+            let enabled = self.on.load(Ordering::SeqCst);
+            Ok(Response::new(pb::LicenseFeatureEnabledResponse { enabled }))
+        }
+        async fn license_tier(
+            &self,
+            _: Request<pb::LicenseTierRequest>,
+        ) -> Reply<pb::LicenseTierResponse> {
+            Ok(Response::new(pb::LicenseTierResponse::default()))
+        }
+        async fn data_dir(&self, _: Request<pb::DataDirRequest>) -> Reply<pb::DataDirResponse> {
+            let path = "/data".to_string();
+            Ok(Response::new(pb::DataDirResponse { path }))
+        }
+        async fn config(&self, _: Request<pb::ConfigRequest>) -> Reply<pb::ConfigResponse> {
+            Ok(Response::new(pb::ConfigResponse::default()))
+        }
+        async fn log(&self, request: Request<pb::LogRequest>) -> Reply<pb::LogResponse> {
+            let message = request.into_inner().message;
+            self.logged.lock().unwrap().push(message);
+            Ok(Response::new(pb::LogResponse {}))
+        }
+        async fn secrets_get(
+            &self,
+            _: Request<pb::SecretsGetRequest>,
+        ) -> Reply<pb::SecretsGetResponse> {
+            Err(Status::unimplemented("secrets"))
+        }
+        async fn secrets_set(
+            &self,
+            _: Request<pb::SecretsSetRequest>,
+        ) -> Reply<pb::SecretsSetResponse> {
+            Err(Status::unimplemented("secrets"))
+        }
+        async fn secrets_delete(
+            &self,
+            _: Request<pb::SecretsDeleteRequest>,
+        ) -> Reply<pb::SecretsDeleteResponse> {
+            Err(Status::unimplemented("secrets"))
+        }
+        async fn publish_event(
+            &self,
+            _: Request<pb::PublishEventRequest>,
+        ) -> Reply<pb::PublishEventResponse> {
+            Ok(Response::new(pb::PublishEventResponse {}))
         }
     }
 }
 
-impl Default for NoopHostServices {
-    fn default() -> NoopHostServices {
-        NoopHostServices::new()
+#[cfg(test)]
+mod flag_tests {
+    use std::sync::atomic::Ordering;
+
+    use super::fake_host::{Flags, serve};
+    use super::*;
+
+    const KEYS: &[&str] = &["x.disable-a"];
+
+    async fn checker(flags: &Flags) -> Arc<dyn LicenseChecker> {
+        let remote = RemoteHostServices::connect(serve(flags.clone()).await)
+            .await
+            .unwrap();
+        remote.license()
+    }
+
+    #[tokio::test]
+    async fn a_named_flag_is_known_before_it_is_first_read_and_stays_fresh() {
+        let flags = Flags::default();
+        flags.on.store(true, Ordering::SeqCst);
+        let channel = serve(flags.clone()).await;
+        let remote = RemoteHostServices::connect(channel).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let every = Duration::from_millis(20);
+        remote.license.prefetch(KEYS, deadline, every).await;
+        assert_eq!(remote.license.cached_feature(KEYS[0]), Some(true));
+
+        flags.on.store(false, Ordering::SeqCst);
+        for _ in 0..200 {
+            if remote.license.cached_feature(KEYS[0]) == Some(false) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the flag was never fetched again");
+    }
+
+    #[tokio::test]
+    async fn a_slow_flag_is_unknown_and_does_not_hold_the_start() {
+        let flags = Flags {
+            delay: Duration::from_secs(30),
+            ..Flags::default()
+        };
+        let remote = RemoteHostServices::connect(serve(flags).await)
+            .await
+            .unwrap();
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(100);
+        remote.prefetch_flags(KEYS, deadline).await;
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(remote.license().cached_feature(KEYS[0]), None);
+        assert!(!remote.license().feature_enabled(KEYS[0]));
+    }
+
+    #[tokio::test]
+    async fn an_unnamed_flag_is_unknown_on_first_read() {
+        let flags = Flags::default();
+        assert_eq!(checker(&flags).await.cached_feature("other"), None);
     }
 }
 
-impl HostServices for NoopHostServices {
-    fn logger(&self) -> Arc<dyn Logger> {
-        self.logger.clone()
-    }
-    fn secrets(&self) -> Arc<dyn crate::host::SecretStore> {
-        self.secrets.clone()
-    }
-    fn license(&self) -> Arc<dyn LicenseChecker> {
-        self.license.clone()
-    }
-    fn metrics(&self) -> Arc<dyn Metrics> {
-        self.metrics.clone()
-    }
-    fn config(&self) -> Vec<u8> {
-        Vec::new()
-    }
-    fn data_dir(&self) -> PathBuf {
-        std::env::temp_dir()
-    }
-    fn events(&self) -> Arc<dyn EventSink> {
-        self.events.clone()
-    }
-}
+#[cfg(test)]
+mod log_tests {
+    use super::*;
 
-/// Routes to local `tracing` output so diagnostics are not silently
-/// dropped even without a reachable host.
-struct NoopLogger;
-
-impl Logger for NoopLogger {
-    fn log(&self, level: LogLevel, message: &str, fields: &[(&str, &str)]) {
-        tracing::event!(
-            target: "penguin_sdk::plugin::noop_host",
-            tracing::Level::INFO,
-            level = level.as_str(),
-            fields = ?fields,
-            "{message}"
-        );
-    }
-}
-
-struct NoopSecretStore;
-
-#[async_trait]
-impl crate::host::SecretStore for NoopSecretStore {
-    async fn get(&self, _key: &str) -> Result<Vec<u8>, SecretError> {
-        Err(SecretError::Other(
-            "host services unavailable: broker leg was not reachable".to_string(),
-        ))
-    }
-    async fn set(&self, _key: &str, _value: &[u8]) -> Result<(), SecretError> {
-        Err(SecretError::Other(
-            "host services unavailable: broker leg was not reachable".to_string(),
-        ))
-    }
-    async fn delete(&self, _key: &str) -> Result<(), SecretError> {
-        Err(SecretError::Other(
-            "host services unavailable: broker leg was not reachable".to_string(),
-        ))
-    }
-}
-
-struct NoopLicenseChecker;
-
-impl LicenseChecker for NoopLicenseChecker {
-    fn feature_enabled(&self, _key: &str) -> bool {
-        false
-    }
-    fn tier(&self) -> String {
-        String::new()
-    }
-}
-
-struct NoopEventSink;
-
-impl EventSink for NoopEventSink {
-    fn publish(&self, event: Event) {
-        tracing::event!(
-            target: "penguin_sdk::plugin::noop_host",
-            tracing::Level::DEBUG,
-            module = %event.module,
-            event_type = event.event_type.as_str(),
-            "dropped event (no host services): {}", event.message
-        );
+    #[tokio::test]
+    async fn a_full_log_queue_counts_what_it_drops_and_one_task_sends_the_rest() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let started = Arc::new(AtomicU64::new(0));
+        let logger = {
+            let (gate, sent, started) = (gate.clone(), sent.clone(), started.clone());
+            RemoteLogger::new(move |request| {
+                started.fetch_add(1, Ordering::SeqCst);
+                let (gate, sent) = (gate.clone(), sent.clone());
+                async move {
+                    let _open = gate.acquire().await;
+                    sent.lock().unwrap().push(request);
+                }
+            })
+        };
+        for n in 0..LOG_QUEUE + 10 {
+            logger.log(LogLevel::Warn, &n.to_string(), &[]);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // One request at a time, however many lines wait.
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        gate.close();
+        for _ in 0..200 {
+            if sent.lock().unwrap().len() > LOG_QUEUE {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let sent = sent.lock().unwrap();
+        // The queued lines, and the report of the other ten.
+        assert_eq!(sent.len(), LOG_QUEUE + 1);
+        let report = sent.iter().find(|r| r.message == "log lines dropped");
+        let fields = &report.expect("no report of the dropped lines").fields;
+        assert_eq!(fields.get("dropped").map(String::as_str), Some("10"));
+        let last = sent.last().map(|r| r.message.clone());
+        assert_eq!(last, Some((LOG_QUEUE - 1).to_string()));
     }
 }

@@ -17,20 +17,14 @@ pub enum AiSandboxError {
     #[error("policy error: {0}")]
     Policy(String),
 
-    /// Enrollment or machine API communication failure.
+    /// Installer or machine API communication failure.
     #[error("client error: {0}")]
     Client(String),
 
-    /// Requested machine is revoked (`410 Machine revoked`).
-    #[error("machine is revoked; re-enroll or unenroll to continue")]
-    Revoked,
-
-    /// Machine has exceeded `max_stale_s` without a successful sync.
-    #[error("cached policy is stale beyond max_stale_s ({max_stale_s}s); refusing new sandboxes")]
-    PolicyStale {
-        /// Configured staleness ceiling in seconds.
-        max_stale_s: u64,
-    },
+    /// A check could not be carried out, so it says nothing about its subject
+    /// and is worth making again.
+    #[error("could not be checked: {0}")]
+    Unavailable(String),
 
     /// Local IPC socket or peer-credential verification failure.
     #[error("ipc error: {0}")]

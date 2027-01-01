@@ -141,6 +141,7 @@ impl Broker {
     /// the caller (see [`serve_tls`] for the broker id=1/HostService case).
     pub async fn accept(&self, id: u32, socket_dir: &Path) -> Result<UnixListener, HostError> {
         let path = socket_dir.join(format!("{id}.sock"));
+        check_socket_path(&path)?;
         // A stale socket file left behind by a crashed previous run must not
         // block the bind.
         let _ = std::fs::remove_file(&path);
@@ -395,6 +396,23 @@ impl tonic::transport::server::Connected for TlsUnixStream {
     fn connect_info(&self) -> Self::ConnectInfo {}
 }
 
+/// Longest path a unix socket address holds, without its final NUL.
+const MAX_SOCKET_PATH: usize = if cfg!(target_os = "linux") { 107 } else { 103 };
+
+/// Says what is wrong with a path too long to bind, which the system reports
+/// without naming the limit or the remedy.
+fn check_socket_path(path: &Path) -> Result<(), HostError> {
+    let length = path.as_os_str().len();
+    if length <= MAX_SOCKET_PATH {
+        return Ok(());
+    }
+    Err(HostError::Broker(format!(
+        "socket path {} is {length} bytes, over the {MAX_SOCKET_PATH} a unix socket allows; \
+         use a shorter socket directory",
+        path.display()
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,6 +433,25 @@ mod tests {
         assert_eq!(info.service_id, 7);
         assert_eq!(info.network, "unix");
         assert!(info.address.ends_with("7.sock"));
+    }
+
+    #[tokio::test]
+    async fn a_socket_path_too_long_to_bind_is_explained() {
+        let dir = tempfile::tempdir().unwrap();
+        let (outbound, _rx) = mpsc::channel::<ConnInfo>(1);
+        let broker = Broker {
+            outbound,
+            pending: Arc::new(Mutex::new(HashMap::new())),
+        };
+        let long = dir.path().join("d".repeat(MAX_SOCKET_PATH));
+        std::fs::create_dir(&long).unwrap();
+        let why = broker.accept(1, &long).await.unwrap_err().to_string();
+        assert!(why.contains("shorter socket directory"), "{why}");
+        // The longest path that fits still binds.
+        let room = MAX_SOCKET_PATH - dir.path().as_os_str().len() - "/".len() - "/1.sock".len();
+        let longest = dir.path().join("d".repeat(room));
+        std::fs::create_dir(&longest).unwrap();
+        broker.accept(1, &longest).await.unwrap();
     }
 
     #[tokio::test]

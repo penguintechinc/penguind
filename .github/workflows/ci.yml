@@ -48,7 +48,7 @@ jobs:
       - name: test
         # Bound concurrent test threads to keep peak RSS within dal2-alpha-ci
         # runner pod limits.
-        run: cargo test --workspace --locked -- --test-threads=2
+        run: bash scripts/ci/annotate-test-failures.sh cargo test --workspace --locked -- --test-threads=2
       - name: smoke-test
         # Reuses this job's build (smoke-test depends on `build`); a separate
         # job would rebuild the whole workspace from scratch for no benefit.
@@ -140,3 +140,69 @@ jobs:
         # dial_windows.rs rather than just type-checking them.
         shell: bash
         run: cargo test -p penguin-ipc --locked
+
+  ai-sandbox-platforms:
+    # Lints, builds and tests penguin-ai-sandbox on the three platforms it targets:
+    # Linux, macOS (Apple silicon) and Windows. The Linux/macOS/Windows
+    # runtime code paths are cfg-gated, so each leg exercises its own branch.
+    # Toolchain pin matches rust-toolchain.toml; no secrets are used.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    # Linux uses the same runner choice and container as the `rust` job; an
+    # empty `container` runs the macOS and Windows legs on the hosted runner.
+    runs-on: ${{ matrix.os != 'ubuntu-latest' && matrix.os || (((github.event_name == 'pull_request' && (github.base_ref == 'main' || github.event.pull_request.head.repo.full_name != github.repository)) || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))) || github.event_name == 'release') && 'ubuntu-latest' || fromJSON('{"group":"dal2alpha","labels":["dal2-alpha-ci"]}')) }}
+    container: ${{ matrix.os == 'ubuntu-latest' && 'rust:1.97-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97' || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust (matches rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
+        with:
+          toolchain: '1.97.0'
+          components: clippy
+      - name: Install protoc (Linux, pinned)
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/setup-protoc
+      # penguin-ai-sandbox reaches penguin-proto (through penguin-sdk), whose
+      # build script runs protoc. Same pins as release-tray.yml.
+      - name: Install protoc (macOS, pinned)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          PROTOC_VERSION: '35.1'
+          PROTOC_ZIP: protoc-35.1-osx-universal_binary.zip
+          PROTOC_SHA256: 9c27aebb44c537f5627cc13c9c1c6bc0e34ecfefc6e4d79b19764afb8302d95b
+        run: |
+          set -euo pipefail
+          curl -sSL -o protoc.zip "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/${PROTOC_ZIP}"
+          echo "${PROTOC_SHA256}  protoc.zip" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/protoc"
+          unzip -q protoc.zip -d "$RUNNER_TEMP/protoc"
+          chmod +x "$RUNNER_TEMP/protoc/bin/protoc"
+          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+      - name: Install protoc (Windows, pinned)
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          PROTOC_VERSION: '35.1'
+          PROTOC_ZIP: protoc-35.1-win64.zip
+          PROTOC_SHA256: 5d3ff218d7d91eea95f7569bcb5a98f3030f8996d44151279d9772edcff76082
+        run: |
+          set -euo pipefail
+          curl -sSL -o protoc.zip "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/${PROTOC_ZIP}"
+          echo "${PROTOC_SHA256}  protoc.zip" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/protoc"
+          powershell.exe -NoProfile -Command 'Expand-Archive -LiteralPath protoc.zip -DestinationPath "$env:RUNNER_TEMP\protoc" -Force'
+          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+      - name: clippy penguin-ai-sandbox (warnings = errors)
+        shell: bash
+        run: bash scripts/ci/annotate-test-failures.sh cargo clippy -p penguin-ai-sandbox --all-targets --locked -- -D warnings
+      - name: build penguin-ai-sandbox
+        shell: bash
+        run: cargo build -p penguin-ai-sandbox --locked
+      - name: test penguin-ai-sandbox
+        shell: bash
+        # The wrapper repeats each failed test as a check-run annotation and
+        # keeps cargo's exit status.
+        run: bash scripts/ci/annotate-test-failures.sh cargo test -p penguin-ai-sandbox --locked -- --test-threads=2
