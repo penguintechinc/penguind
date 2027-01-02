@@ -1,0 +1,31 @@
+{
+  "name": "windows-host",
+  "version": "1.0.0",
+  "description": "Windows 11 + WSL2/WSL3 host overlay declaring /run/gwshell/winapp and wine/box64 allowlists.",
+  "kind": "config",
+  "author": {
+    "name": "PenguinTech",
+    "url": "https://penguintech.io"
+  },
+  "category": "platform",
+  "tags": [
+    "linux-amd64",
+    "linux-arm64",
+    "windows-amd64",
+    "windows-arm64",
+    "wsl",
+    "wine",
+    "box64",
+    "windows-host"
+  ],
+  "targets": {
+    "linux": [
+      "amd64",
+      "arm64"
+    ],
+    "windows": [
+      "amd64",
+      "arm64"
+    ]
+  }
+}

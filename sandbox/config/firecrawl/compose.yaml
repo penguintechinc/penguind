@@ -1,0 +1,194 @@
+# Opt-in isolated Firecrawl stack for gshell safe_fetch render requests.
+# Installed by `make firecrawl` into ${GSHELL_CONFIG_DIR}/firecrawl/.
+#
+# Topology:
+#   backend (internal: true, no default route) — api, playwright-service, redis, rabbitmq, nuq-postgres
+#   edge (bridge) — egress-proxy and ingress only
+#   Firecrawl's outbound traffic must pass through egress-proxy, which enforces the egress policy.
+#   ingress relays 127.0.0.1:18889 -> api:3002 (internal networks cannot publish ports).
+#   This is the only published port.
+#
+# Upstream reference: firecrawl docker-compose (AGPL-3.0). Firecrawl runs unmodified.
+# Image digests for redis, rabbitmq and python are supplied via .env because they
+# could not be pinned at authoring time; see scripts/setup-gshell.sh.
+
+name: penguintech-firecrawl
+
+x-egress-hardening: &egress-hardening
+  user: "65534:65534"
+  read_only: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  mem_limit: 256m
+  memswap_limit: 256m
+  pids_limit: 512  # 128 connections, up to 2 threads each, plus headroom
+  restart: unless-stopped
+
+x-log: &log
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  egress-proxy:
+    <<: *egress-hardening
+    image: ${FIRECRAWL_PYTHON_IMAGE:?}
+    command: ["python3", "/app/egress_proxy.py", "proxy", "--listen", "0.0.0.0:3128"]
+    volumes:
+      - ./egress_proxy.py:/app/egress_proxy.py:ro
+    networks:
+      - backend
+      - edge
+    healthcheck:
+      test: ["CMD", "python3", "/app/egress_proxy.py", "healthcheck", "--connect", "127.0.0.1:3128"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    logging: *log
+
+  ingress:
+    <<: *egress-hardening
+    image: ${FIRECRAWL_PYTHON_IMAGE:?}
+    command: ["python3", "/app/egress_proxy.py", "relay", "--listen", "0.0.0.0:3002", "--target", "api:3002"]
+    volumes:
+      - ./egress_proxy.py:/app/egress_proxy.py:ro
+    networks:
+      - backend
+      - edge
+    ports:
+      - "127.0.0.1:18889:3002"
+    depends_on:
+      api:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python3", "/app/egress_proxy.py", "healthcheck", "--connect", "127.0.0.1:3002"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    logging: *log
+
+  api:
+    image: ghcr.io/firecrawl/firecrawl@sha256:5ea949a60c33ac44b646cb620c8a28ba8a24262b2afc86abce5c81cbe81bce1c
+    networks:
+      - backend
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "3002"
+      REDIS_URL: redis://redis:6379
+      REDIS_RATE_LIMIT_URL: redis://redis:6379
+      PLAYWRIGHT_MICROSERVICE_URL: http://playwright-service:3000/scrape
+      NUQ_RABBITMQ_URL: amqp://rabbitmq:5672
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?}"
+      POSTGRES_DB: ${POSTGRES_DB:-postgres}
+      POSTGRES_HOST: nuq-postgres
+      POSTGRES_PORT: "5432"
+      BULL_AUTH_KEY: "${BULL_AUTH_KEY:?}"
+      LOGGING_LEVEL: ${LOGGING_LEVEL:-info}
+      NUM_WORKERS_PER_QUEUE: ${NUM_WORKERS_PER_QUEUE:-8}
+      CRAWL_CONCURRENT_REQUESTS: ${CRAWL_CONCURRENT_REQUESTS:-10}
+      MAX_CONCURRENT_JOBS: ${MAX_CONCURRENT_JOBS:-5}
+      BROWSER_POOL_SIZE: ${BROWSER_POOL_SIZE:-5}
+      # Firecrawl's own private-address pre-check needs DNS, which the internal network lacks;
+      # the egress proxy enforces the policy, and backend has no other route out.
+      PROXY_SERVER: http://egress-proxy:3128
+      ALLOW_LOCAL_WEBHOOKS: "true"
+      ENV: local
+    depends_on:
+      redis:
+        condition: service_started
+      playwright-service:
+        condition: service_started
+      rabbitmq:
+        condition: service_healthy
+      nuq-postgres:
+        condition: service_healthy
+      egress-proxy:
+        condition: service_healthy
+    command: node dist/src/harness.js --start-docker
+    cpus: 4.0
+    mem_limit: 8G
+    memswap_limit: 8G
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    logging: *log
+
+  playwright-service:
+    image: ghcr.io/firecrawl/playwright-service@sha256:937fd57c1f093a2117d40ce0493bee4c9743ecc37f79564653b67425750903d6
+    networks:
+      - backend
+    environment:
+      PORT: "3000"
+      MAX_CONCURRENT_PAGES: ${CRAWL_CONCURRENT_REQUESTS:-10}
+      # See the api service: the egress proxy enforces the policy.
+      PROXY_SERVER: http://egress-proxy:3128
+      ALLOW_LOCAL_WEBHOOKS: "true"
+    depends_on:
+      egress-proxy:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cpus: 2.0
+    mem_limit: 4G
+    memswap_limit: 4G
+    tmpfs:
+      - /tmp/.cache:noexec,nosuid,size=1g
+    logging: *log
+
+  redis:
+    image: ${FIRECRAWL_REDIS_IMAGE:?}
+    networks:
+      - backend
+    command: redis-server --bind 0.0.0.0
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    logging: *log
+
+  rabbitmq:
+    image: ${FIRECRAWL_RABBITMQ_IMAGE:?}
+    networks:
+      - backend
+    command: rabbitmq-server
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_running"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    logging: *log
+
+  nuq-postgres:
+    image: ghcr.io/firecrawl/nuq-postgres@sha256:c2e33ff3b8d462800132cb4d9d00ea0069fb046784a85b471293931386b35fc5
+    networks:
+      - backend
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?}"
+      POSTGRES_DB: ${POSTGRES_DB:-postgres}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-postgres}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    logging: *log
+
+networks:
+  backend:
+    driver: bridge
+    internal: true
+  edge:
+    driver: bridge

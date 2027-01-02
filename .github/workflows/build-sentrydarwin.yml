@@ -1,0 +1,91 @@
+# Builds and ad-hoc signs sentrydarwin (mrene/gvisor macOS Apple Silicon HVF
+# runtime) from the pinned commit for operator distribution and pinning via
+# macos_runtime_url + macos_runtime_sha256. Manual dispatch only; read-only.
+# Actions pinned to commit SHAs; Bazel 8.5.1 verified by SHA-256.
+name: Build sentrydarwin (macOS 26+ arm64)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-sentrydarwin:
+    runs-on: macos-26
+    env:
+      GVISOR_COMMIT: '771270e24ac0e0076b9095c56cf96b056290c992'
+      BAZEL_VERSION: '8.5.1'
+      BAZEL_BIN: bazel-8.5.1-darwin-arm64
+      BAZEL_SHA256: cb6d2f19ad92157e7186f64151e665c1b0c3bacaa690784e66f446f1b7660140
+    steps:
+      - name: Verify macOS 26+ arm64 host (Darwin >= 25)
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          test "$arch" = "arm64"
+          darwin_rel="$(uname -r)"
+          darwin_major="${darwin_rel%%.*}"
+          echo "Host: arch=${arch} darwin=${darwin_rel} (major=${darwin_major})"
+          test "$darwin_major" -ge 25
+
+      - name: Check out mrene/gvisor at pinned commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: mrene/gvisor
+          ref: 771270e24ac0e0076b9095c56cf96b056290c992
+          path: gvisor
+
+      - name: Install Bazel 8.5.1 (pinned SHA-256)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bazel-bin"
+          curl -fsSL -o "$RUNNER_TEMP/bazel-bin/bazel" \
+            "https://github.com/bazelbuild/bazel/releases/download/${BAZEL_VERSION}/${BAZEL_BIN}"
+          echo "${BAZEL_SHA256}  $RUNNER_TEMP/bazel-bin/bazel" | shasum -a 256 -c -
+          chmod +x "$RUNNER_TEMP/bazel-bin/bazel"
+          echo "$RUNNER_TEMP/bazel-bin" >> "$GITHUB_PATH"
+
+      - name: Build sentrydarwin with Bazel 8
+        working-directory: gvisor
+        env:
+          # Overrides .bazelversion (9.1.1); matches mrene/gvisor nix/sentrydarwin.nix.
+          USE_BAZEL_VERSION: '8.5.1'
+        run: |
+          set -euo pipefail
+          bazel version
+          # hv_vm_config_set_ipa_granule requires macOS 26+ (Darwin 25+).
+          bazel build --config=hvf --macos_minimum_os=26.0 //cmd/sentrydarwin
+          test -f bazel-bin/cmd/sentrydarwin/sentrydarwin_/sentrydarwin
+
+      - name: Codesign, verify, and package sentrydarwin
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/out"
+          cp gvisor/bazel-bin/cmd/sentrydarwin/sentrydarwin_/sentrydarwin "$RUNNER_TEMP/out/sentrydarwin"
+          chmod 0755 "$RUNNER_TEMP/out/sentrydarwin"
+          # Ad-hoc sign with the Hypervisor.framework entitlement.
+          # Do NOT strip after signing: stripping invalidates the code signature.
+          codesign --force --sign - \
+            --entitlements gvisor/cmd/sentrydarwin/entitlements.plist \
+            "$RUNNER_TEMP/out/sentrydarwin"
+          codesign --verify --strict --verbose=2 "$RUNNER_TEMP/out/sentrydarwin"
+          # Disable macOS AppleDouble (._*) metadata so the archive contains only sentrydarwin.
+          COPYFILE_DISABLE=1 tar -czf sentrydarwin-darwin-arm64.tar.gz -C "$RUNNER_TEMP/out" sentrydarwin
+          entries="$(tar -tzf sentrydarwin-darwin-arm64.tar.gz)"
+          test "$entries" = "sentrydarwin"
+          shasum -a 256 sentrydarwin-darwin-arm64.tar.gz > sentrydarwin-darwin-arm64.tar.gz.sha256
+          cat sentrydarwin-darwin-arm64.tar.gz.sha256
+
+      - name: Upload sentrydarwin archive and checksum
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sentrydarwin-darwin-arm64
+          if-no-files-found: error
+          path: |
+            sentrydarwin-darwin-arm64.tar.gz
+            sentrydarwin-darwin-arm64.tar.gz.sha256

@@ -1,0 +1,35 @@
+{
+  "name": "local-llm",
+  "version": "1.0.0",
+  "description": "Host loopback egress rules for Ollama, FastFlowLM, Lemonade Server, and Unsloth Studio.",
+  "kind": "config",
+  "author": {
+    "name": "PenguinTech",
+    "url": "https://penguintech.io"
+  },
+  "category": "models",
+  "tags": [
+    "linux-amd64",
+    "linux-arm64",
+    "windows-amd64",
+    "windows-arm64",
+    "macos-arm64",
+    "ollama",
+    "fastflowlm",
+    "lemonade",
+    "unsloth"
+  ],
+  "targets": {
+    "linux": [
+      "amd64",
+      "arm64"
+    ],
+    "windows": [
+      "amd64",
+      "arm64"
+    ],
+    "macos": [
+      "arm64"
+    ]
+  }
+}

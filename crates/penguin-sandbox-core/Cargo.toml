@@ -1,0 +1,25 @@
+[package]
+name = "penguin-sandbox-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Core policy, tools catalog, OCI puller, compiler, egress proxy, crypto, YAML, flags, host bridges, and ai-sandbox IPC client for gshell"
+
+[lib]
+name = "penguin_sandbox_core"
+path = "src/lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-core.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

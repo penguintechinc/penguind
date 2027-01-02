@@ -23,7 +23,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::AiSandboxError;
 use crate::fd_budget::{FdBudget, FdUse};
-use crate::policy::{EffectivePolicy, check_egress, host_matches, new_uuid_v4, now_utc_z};
+use crate::policy::{
+    EffectivePolicy, check_egress, check_playwright_egress, host_matches,
+    is_playwright_browser_binary, new_uuid_v4, now_utc_z, playwright_fqdn_allowed,
+};
 use crate::store::{AuditEvent, bound_audit_strings};
 
 const CONNECT_HEADER_MAX_BYTES: usize = 8192;
@@ -403,6 +406,42 @@ fn proxy_authorized(header: &[u8], expected: &str) -> bool {
     }
 }
 
+/// Maximum accepted length of the optional `X-Penguin-Binary` CONNECT header.
+const MAX_BINARY_HEADER_BYTES: usize = 512;
+
+/// Parses the optional `X-Penguin-Binary` header from an HTTP `CONNECT` request.
+///
+/// Must be called ONLY after [`proxy_authorized`] succeeds. Rejects duplicate,
+/// empty, overlong (> [`MAX_BINARY_HEADER_BYTES`]), non-UTF-8, or
+/// control-character-bearing values.
+fn parse_binary_header(header_bytes: &[u8]) -> Result<Option<String>, &'static str> {
+    let text = match std::str::from_utf8(header_bytes) {
+        Ok(t) => t,
+        Err(_) => return Err("invalid_binary_header"),
+    };
+    let mut found: Option<String> = None;
+    for line in text.lines().skip(1) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("x-penguin-binary") {
+            continue;
+        }
+        if found.is_some() {
+            return Err("duplicate_binary_header");
+        }
+        let trimmed = value.trim_matches(|c| c == ' ' || c == '\t');
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_BINARY_HEADER_BYTES
+            || trimmed.chars().any(char::is_control)
+        {
+            return Err("invalid_binary_header");
+        }
+        found = Some(trimmed.to_string());
+    }
+    Ok(found)
+}
+
 /// Writes an error reply without letting a client that does not read hold the
 /// connection open.
 async fn reply_error(
@@ -419,7 +458,7 @@ async fn reply_error(
 fn record_auth_failure(ctx: &TunnelContext) {
     if let Some(count) = ctx.auth_failures.record(Instant::now()) {
         let reason = format!("proxy_auth_required count={count}");
-        let mut event = audit_event(ctx, None, ctx.listen_port, false, Some(&reason), None);
+        let mut event = audit_event(ctx, None, ctx.listen_port, false, Some(&reason), None, None);
         event.sandbox_id = UNAUTHENTICATED_SANDBOX_ID.to_string();
         send_audit(ctx, event);
     }
@@ -499,43 +538,105 @@ async fn handle_connect_client(
         }
     };
 
-    let policy = ctx.policy.read().await.clone();
-    let has_matching_rule = policy
-        .network
-        .endpoints
-        .iter()
-        .any(|r| r.port == port && host_matches(&r.host, &host));
-    if !has_matching_rule {
-        emit_audit(
-            ctx,
-            Some(&host),
-            port,
-            false,
-            Some("no_matching_endpoint_rule"),
-            None,
-        );
-        reply_error(ctx, &mut client, 403, "no_matching_endpoint_rule", None).await;
-        return Ok(());
-    }
+    // Only parsed and trusted after proxy_authorized() succeeds above.
+    let binary = match parse_binary_header(&buf[..header_end]) {
+        Ok(b) => b,
+        Err(reason) => {
+            reply_error(ctx, &mut client, 400, reason, None).await;
+            return Ok(());
+        }
+    };
+    let bin_ref = binary.as_deref();
+    let is_browser = bin_ref.is_some_and(is_playwright_browser_binary);
 
-    let resolved = match tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        tokio::net::lookup_host((host.as_str(), port)),
-    )
-    .await
-    {
-        Ok(Ok(iter)) => iter.collect::<Vec<_>>(),
-        _ => {
+    let policy = ctx.policy.read().await.clone();
+    if is_browser {
+        // Browser binaries are governed exclusively by `policy.playwright` and
+        // never fall back to general `policy.network.endpoints`.
+        if !policy.playwright.enabled {
             emit_audit(
                 ctx,
                 Some(&host),
                 port,
                 false,
-                Some("dns_resolution_failed"),
+                Some("playwright_disabled"),
                 None,
+                bin_ref,
             );
-            reply_error(ctx, &mut client, 502, "dns_resolution_failed", None).await;
+            reply_error(ctx, &mut client, 403, "playwright_disabled", None).await;
             return Ok(());
+        }
+        if !policy.playwright.allow_ports.contains(&port) {
+            emit_audit(
+                ctx,
+                Some(&host),
+                port,
+                false,
+                Some("playwright_port_not_allowed"),
+                None,
+                bin_ref,
+            );
+            reply_error(ctx, &mut client, 403, "playwright_port_not_allowed", None).await;
+            return Ok(());
+        }
+        if host.parse::<IpAddr>().is_err() && !playwright_fqdn_allowed(&policy.playwright, &host) {
+            emit_audit(
+                ctx,
+                Some(&host),
+                port,
+                false,
+                Some("playwright_no_matching_rule"),
+                None,
+                bin_ref,
+            );
+            reply_error(ctx, &mut client, 403, "playwright_no_matching_rule", None).await;
+            return Ok(());
+        }
+    } else {
+        let has_matching_rule = policy.network.endpoints.iter().any(|r| {
+            r.port == port
+                && host_matches(&r.host, &host)
+                && (r.binaries.is_empty()
+                    || bin_ref.is_some_and(|b| r.binaries.iter().any(|rb| rb == b)))
+        });
+        if !has_matching_rule {
+            emit_audit(
+                ctx,
+                Some(&host),
+                port,
+                false,
+                Some("no_matching_endpoint_rule"),
+                None,
+                bin_ref,
+            );
+            reply_error(ctx, &mut client, 403, "no_matching_endpoint_rule", None).await;
+            return Ok(());
+        }
+    }
+
+    let resolved = if let Ok(ip) = host.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        match tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            tokio::net::lookup_host((host.as_str(), port)),
+        )
+        .await
+        {
+            Ok(Ok(iter)) => iter.collect::<Vec<_>>(),
+            _ => {
+                emit_audit(
+                    ctx,
+                    Some(&host),
+                    port,
+                    false,
+                    Some("dns_resolution_failed"),
+                    None,
+                    bin_ref,
+                );
+                reply_error(ctx, &mut client, 502, "dns_resolution_failed", None).await;
+                return Ok(());
+            }
         }
     };
     let candidates = order_candidates(resolved);
@@ -547,6 +648,7 @@ async fn handle_connect_client(
             false,
             Some("no_resolved_addresses"),
             None,
+            bin_ref,
         );
         reply_error(ctx, &mut client, 502, "no_resolved_addresses", None).await;
         return Ok(());
@@ -560,11 +662,19 @@ async fn handle_connect_client(
 
     // Every candidate is checked against policy with its own IP; the first
     // allowed address that accepts the connection wins.
-    let mut last_reason = String::from("no_matching_endpoint_rule");
+    let mut last_reason = String::from(if is_browser {
+        "playwright_no_matching_rule"
+    } else {
+        "no_matching_endpoint_rule"
+    });
     let mut last_rule: Option<String> = None;
     let mut connected: Option<(TcpStream, IpAddr, Option<String>)> = None;
     for addr in candidates {
-        let decision = check_egress(&policy, &host, port, addr.ip(), None);
+        let decision = if is_browser {
+            check_playwright_egress(&policy.playwright, &host, port, Some(addr.ip()))
+        } else {
+            check_egress(&policy, &host, port, addr.ip(), bin_ref)
+        };
         if !decision.allowed {
             last_reason = decision.reason;
             last_rule = decision.matched_rule;
@@ -595,6 +705,7 @@ async fn handle_connect_client(
             false,
             Some(&last_reason),
             last_rule.as_deref(),
+            bin_ref,
         );
         reply_error(ctx, &mut client, code, &last_reason, None).await;
         return Ok(());
@@ -622,6 +733,7 @@ async fn handle_connect_client(
                     false,
                     Some(reason),
                     matched_rule.as_deref(),
+                    bin_ref,
                 );
                 return Ok(());
             }
@@ -633,6 +745,7 @@ async fn handle_connect_client(
                     false,
                     Some("tls_client_hello_incomplete"),
                     matched_rule.as_deref(),
+                    bin_ref,
                 );
                 return Ok(());
             }
@@ -646,6 +759,7 @@ async fn handle_connect_client(
                     false,
                     Some("tls_sni_missing"),
                     matched_rule.as_deref(),
+                    bin_ref,
                 );
                 return Ok(());
             }
@@ -657,6 +771,7 @@ async fn handle_connect_client(
                     false,
                     Some("tls_sni_mismatch"),
                     matched_rule.as_deref(),
+                    bin_ref,
                 );
                 return Ok(());
             }
@@ -674,24 +789,37 @@ async fn handle_connect_client(
         true,
         Some("allowed"),
         matched_rule.as_deref(),
+        bin_ref,
     );
 
     tokio::select! {
         _ = relay(&mut client, &mut upstream, ctx.limits.idle_timeout) => {}
-        _ = policy_revoked(ctx, &host, port, ip) => {
+        _ = policy_revoked(ctx, &host, port, ip, bin_ref, is_browser) => {
             let reason = Some("policy_revoked");
-            emit_audit(ctx, Some(&host), port, false, reason, matched_rule.as_deref());
+            emit_audit(ctx, Some(&host), port, false, reason, matched_rule.as_deref(), bin_ref);
         }
     }
     Ok(())
 }
 
 /// Returns once the live policy no longer allows an open tunnel.
-async fn policy_revoked(ctx: &TunnelContext, host: &str, port: u16, ip: IpAddr) {
+async fn policy_revoked(
+    ctx: &TunnelContext,
+    host: &str,
+    port: u16,
+    ip: IpAddr,
+    binary: Option<&str>,
+    is_browser: bool,
+) {
     loop {
         tokio::time::sleep(ctx.limits.recheck_interval).await;
         let policy = ctx.policy.read().await;
-        if !check_egress(&policy, host, port, ip, None).allowed {
+        let allowed = if is_browser {
+            check_playwright_egress(&policy.playwright, host, port, Some(ip)).allowed
+        } else {
+            check_egress(&policy, host, port, ip, binary).allowed
+        };
+        if !allowed {
             return;
         }
     }
@@ -775,8 +903,9 @@ fn emit_audit(
     allowed: bool,
     reason: Option<&str>,
     matched_rule: Option<&str>,
+    binary_path: Option<&str>,
 ) {
-    let event = audit_event(ctx, host, port, allowed, reason, matched_rule);
+    let event = audit_event(ctx, host, port, allowed, reason, matched_rule, binary_path);
     send_audit(ctx, event);
 }
 
@@ -787,6 +916,7 @@ fn audit_event(
     allowed: bool,
     reason: Option<&str>,
     matched_rule: Option<&str>,
+    binary_path: Option<&str>,
 ) -> AuditEvent {
     let mut event = AuditEvent {
         event_id: new_uuid_v4(),
@@ -796,7 +926,7 @@ fn audit_event(
         port,
         allowed,
         reason: reason.map(ToOwned::to_owned),
-        binary_path: None,
+        binary_path: binary_path.map(ToOwned::to_owned),
         matched_rule: matched_rule.map(ToOwned::to_owned),
     };
     bound_audit_strings(&mut event);
@@ -2093,5 +2223,122 @@ mod tests {
             let mut stream = TcpStream::connect(proxy.listen_addr).await.unwrap();
             assert_eq!(!answer(&mut stream).await.is_empty(), served, "{owner}");
         }
+    }
+
+    async fn connect_with_headers(
+        addr: SocketAddr,
+        target: &str,
+        extra_headers: &str,
+    ) -> (TcpStream, String) {
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(format!("CONNECT {target} HTTP/1.1\r\n{extra_headers}\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut resp = vec![0u8; 512];
+        let n = tokio::time::timeout(Duration::from_secs(5), c.read(&mut resp))
+            .await
+            .expect("proxy must answer")
+            .unwrap_or(0);
+        (c, String::from_utf8_lossy(&resp[..n]).to_string())
+    }
+
+    #[tokio::test]
+    async fn playwright_binary_uses_only_playwright_policy_and_records_binary() {
+        let (up, _rx) = sink_upstream().await;
+        let (other_up, _rx2) = sink_upstream().await;
+        let mut pol = EffectivePolicy {
+            playwright: crate::policy::PlaywrightPolicy {
+                enabled: true,
+                allow_cidrs: vec!["127.0.0.0/8".into()],
+                allow_fqdns: vec!["localhost".into()],
+                allow_ports: vec![up.port()],
+                deny_cidrs: vec!["169.254.0.0/16".into()],
+            },
+            ..Default::default()
+        };
+        // Non-playwright general endpoint should NOT be usable by browser binaries,
+        // and playwright.allow_cidrs should NOT be usable by non-browser binaries.
+        pol.network.endpoints.push(EndpointRule {
+            host: "127.0.0.1".into(),
+            port: other_up.port(),
+            binaries: vec![],
+            allow_private: true,
+        });
+        let mut h = harness(
+            pol,
+            ProxyLimits {
+                recheck_interval: Duration::from_millis(20),
+                ..ProxyLimits::default()
+            },
+        )
+        .await;
+        let browser = "/opt/ms-playwright/chromium-1140/chrome-linux/chrome";
+        let auth = bearer(&h.proxy);
+
+        // 1. Browser reaches allowed playwright loopback port and records binary_path.
+        let (mut browser_conn, reply) = connect_with_headers(
+            h.proxy.listen_addr,
+            &up.to_string(),
+            &format!("{auth}X-Penguin-Binary: {browser}\r\n"),
+        )
+        .await;
+        assert!(reply.contains(" 200 "), "{reply}");
+        let ev = h.events.recv().await.unwrap();
+        assert!(ev.allowed);
+        assert_eq!(ev.binary_path.as_deref(), Some(browser));
+
+        // Live revocation respects playwright policy too.
+        h.policy.write().await.playwright.enabled = false;
+        assert!(closed(&mut browser_conn).await);
+        let rev = h.events.recv().await.unwrap();
+        assert_eq!(rev.reason.as_deref(), Some("policy_revoked"));
+        assert_eq!(rev.binary_path.as_deref(), Some(browser));
+        h.policy.write().await.playwright.enabled = true;
+
+        // 2. Browser blocked from 169.254.169.254.
+        let (_c, reply) = connect_with_headers(
+            h.proxy.listen_addr,
+            &format!("169.254.169.254:{}", up.port()),
+            &format!("{auth}X-Penguin-Binary: {browser}\r\n"),
+        )
+        .await;
+        assert!(reply.contains(" 403 "), "{reply}");
+        assert!(reply.contains("playwright_denied"), "{reply}");
+
+        // 3. Browser blocked from non-playwright general endpoint.
+        let (_c, reply) = connect_with_headers(
+            h.proxy.listen_addr,
+            &other_up.to_string(),
+            &format!("{auth}X-Penguin-Binary: {browser}\r\n"),
+        )
+        .await;
+        assert!(reply.contains(" 403 "), "{reply}");
+
+        // 4. Non-browser binary blocked from playwright.allow_cidrs.
+        let (_c, reply) = connect_with_headers(
+            h.proxy.listen_addr,
+            &up.to_string(),
+            &format!("{auth}X-Penguin-Binary: /usr/bin/curl\r\n"),
+        )
+        .await;
+        assert!(reply.contains(" 403 "), "{reply}");
+
+        // 5. Malformed header gets 400 after auth, and 407 before auth.
+        let (_c, reply) = connect_with_headers(
+            h.proxy.listen_addr,
+            &up.to_string(),
+            "X-Penguin-Binary: bad\x07header\r\n",
+        )
+        .await;
+        assert!(reply.contains(" 407 "), "{reply}");
+
+        let (_c, reply) = connect_with_headers(
+            h.proxy.listen_addr,
+            &up.to_string(),
+            &format!("{auth}X-Penguin-Binary: bad\x07header\r\n"),
+        )
+        .await;
+        assert!(reply.contains(" 400 "), "{reply}");
+        h.proxy.stop();
     }
 }

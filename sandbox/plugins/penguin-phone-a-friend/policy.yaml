@@ -1,0 +1,23 @@
+mcp_servers:
+  phone-a-friend:
+    transport: stdio
+    command: ~/.claude/mcp/phone-a-friend/.venv/bin/python3
+    args:
+    - ~/.claude/mcp/phone-a-friend/mcp-server.py
+    env_pass_through:
+    - HOME
+    - OLLAMA_HOST
+    - PAF_CODEX_MODEL
+    - PAF_CODEX_EFFORT
+    - PAF_CODEX_BIN
+    - AGY_MODEL
+    - AGY_EFFORT
+    - AGY_BIN
+    - GEMINI_AGY_BIN
+    - PAF_CLAUDE_MODEL
+    - PAF_CLAUDE_BIN
+    - CLAUDE_BIN
+    - CODEX_HOME
+    - CLAUDE_CONFIG_DIR
+    isolation:
+      mode: host

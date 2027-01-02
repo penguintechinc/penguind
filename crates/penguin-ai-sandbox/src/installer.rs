@@ -1,10 +1,11 @@
 //! Installer, verifier and remover for the pinned gVisor runtime (`runsc` on
-//! Linux) and the agent wrapper shims.
+//! Linux, `sentrydarwin` on macOS 26+ `arm64`) and the agent wrapper shims.
 //!
-//! The only runtime accepted is the one in the archive whose SHA-256 is
-//! compiled in here. Releases live side by side under `releases/`, and the
-//! `current` link names the one in use. macOS has no pinned binary and is
-//! refused; on Windows the runtime belongs inside WSL2.
+//! The only runtime accepted is the one in the archive whose SHA-256 is pinned
+//! (compiled in on Linux; configured via `macos_runtime_url` and
+//! `macos_runtime_sha256` on macOS 26+ `arm64`). Releases live side by side
+//! under `releases/`, and the `current` link names the one in use. macOS
+//! `x86_64` is unsupported; on Windows the runtime belongs inside WSL2.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -37,6 +38,14 @@ pub const SHA256_GVISOR_LINUX_ARM64: &str =
 pub const SENTRYDARWIN_REPO: &str = "https://github.com/mrene/gvisor.git";
 /// Pinned `mrene/gvisor` commit SHA for macOS (`sentrydarwin`).
 pub const SENTRYDARWIN_COMMIT: &str = "771270e24ac0e0076b9095c56cf96b056290c992";
+/// Minimum supported macOS major version for `sentrydarwin` (`hv_vm_config_set_ipa_granule`).
+pub const MACOS_MIN_MAJOR: u32 = 26;
+/// Minimum supported Darwin kernel major version (macOS 26 corresponds to Darwin 25).
+pub const DARWIN_MIN_MAJOR: u32 = 25;
+/// Archive filename for pinned macOS `sentrydarwin` tarballs.
+pub const MACOS_ARCHIVE_NAME: &str = "sentrydarwin.tar.gz";
+/// Release directory prefix for macOS `sentrydarwin` installs.
+pub const SENTRYDARWIN_RELEASE_PREFIX: &str = "sentrydarwin-";
 
 /// Actionable recommendation shown on Windows hosts where native gVisor is unavailable.
 pub const WINDOWS_WSL_RECOMMENDATION: &str = "gVisor is not supported natively on Windows yet; \
@@ -62,12 +71,18 @@ pub enum RuntimeTarget {
         /// Archive filename (`gvisor.tar.bz2`).
         filename: &'static str,
     },
-    /// macOS `mrene/gvisor` (`sentrydarwin` with Apple Hypervisor.framework).
+    /// macOS 26+ `arm64` `mrene/gvisor` (`sentrydarwin` with Apple Hypervisor.framework).
     MacOs {
         /// Git repository URL (`https://github.com/mrene/gvisor.git`).
         repo: &'static str,
         /// Pinned commit SHA.
         commit: &'static str,
+        /// HTTPS download URL for the pinned `sentrydarwin` `.tar.gz` archive.
+        url: String,
+        /// Expected lowercase SHA-256 hex digest (64 chars).
+        sha256: String,
+        /// Archive filename (`sentrydarwin.tar.gz`).
+        filename: &'static str,
     },
     /// Windows (unsupported natively; recommends Ubuntu on WSL2).
     WindowsUnsupported {
@@ -94,8 +109,78 @@ pub struct RuntimeInstallStatus {
     pub note: Option<String>,
 }
 
-/// Resolves the pinned gVisor runtime target for `(os, arch)`.
+/// Checks whether a Darwin kernel release string (e.g. `"25.0.0"`) meets
+/// [`DARWIN_MIN_MAJOR`] (macOS [`MACOS_MIN_MAJOR`]+).
+pub fn check_darwin_kernel_release(release: &str) -> Result<(), AiSandboxError> {
+    let major_str = release.trim().split('.').next().unwrap_or("");
+    let major = major_str.parse::<u32>().map_err(|_| {
+        AiSandboxError::Config(format!(
+            "macOS gVisor runtime (sentrydarwin) requires macOS {MACOS_MIN_MAJOR}+ \
+             (Darwin {DARWIN_MIN_MAJOR}+); could not parse Darwin kernel release '{release}'"
+        ))
+    })?;
+    if major < DARWIN_MIN_MAJOR {
+        return Err(AiSandboxError::Config(format!(
+            "macOS gVisor runtime (sentrydarwin) requires macOS {MACOS_MIN_MAJOR}+ \
+             (Darwin {DARWIN_MIN_MAJOR}+); detected Darwin {release}"
+        )));
+    }
+    Ok(())
+}
+
+/// Checks whether the running macOS host's Darwin kernel meets [`DARWIN_MIN_MAJOR`].
+/// Returns `Ok(())` on non-macOS hosts.
+pub fn current_darwin_kernel_ok() -> Result<(), AiSandboxError> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("uname").arg("-r").output().map_err(|e| {
+            AiSandboxError::Config(format!(
+                "macOS gVisor runtime (sentrydarwin) requires macOS {MACOS_MIN_MAJOR}+ \
+                 (Darwin {DARWIN_MIN_MAJOR}+); failed to run uname -r: {e}"
+            ))
+        })?;
+        if !out.status.success() {
+            return Err(AiSandboxError::Config(format!(
+                "macOS gVisor runtime (sentrydarwin) requires macOS {MACOS_MIN_MAJOR}+ \
+                 (Darwin {DARWIN_MIN_MAJOR}+); uname -r exited with {}",
+                out.status
+            )));
+        }
+        let rel = String::from_utf8_lossy(&out.stdout);
+        check_darwin_kernel_release(&rel)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(())
+    }
+}
+
+/// Returns the release directory prefix for a `sentrydarwin` commit SHA.
+pub fn sentrydarwin_release(commit: &str) -> String {
+    format!("{SENTRYDARWIN_RELEASE_PREFIX}{commit}")
+}
+
+/// Resolves the pinned gVisor runtime target for `(os, arch)` without any
+/// operator-configured macOS pin.
 pub fn runtime_target_for(os: &str, arch: &str) -> Result<RuntimeTarget, AiSandboxError> {
+    runtime_target_for_config(os, arch, None, None)
+}
+
+/// Resolves the pinned gVisor runtime target for `(os, arch)` and optional
+/// macOS archive pin (`macos_url`, `macos_sha256`).
+///
+/// Supported platforms (exact 5):
+/// - Linux `x86_64` and `aarch64`: compiled-in upstream `runsc` pin.
+/// - macOS 26+ `aarch64`: `sentrydarwin.tar.gz` when both `macos_url`
+///   (`https://...`) and `macos_sha256` (64 lowercase hex chars) are set;
+///   macOS `x86_64` is explicitly unsupported.
+/// - Windows `x86_64` and `aarch64`: WSL2 recommendation (`gwshell.exe`).
+pub fn runtime_target_for_config(
+    os: &str,
+    arch: &str,
+    macos_url: Option<&str>,
+    macos_sha256: Option<&str>,
+) -> Result<RuntimeTarget, AiSandboxError> {
     match (os, arch) {
         ("linux", "x86_64") => Ok(RuntimeTarget::Linux {
             release: GVISOR_LINUX_RELEASE,
@@ -109,8 +194,33 @@ pub fn runtime_target_for(os: &str, arch: &str) -> Result<RuntimeTarget, AiSandb
             sha256: SHA256_GVISOR_LINUX_ARM64,
             filename: "gvisor.tar.bz2",
         }),
-        ("macos", _) => Err(macos_refusal()),
-        ("windows", _) => Ok(RuntimeTarget::WindowsUnsupported {
+        ("macos", "aarch64") => {
+            let (Some(url), Some(sha256)) = (macos_url, macos_sha256) else {
+                return Err(macos_refusal());
+            };
+            if !url.starts_with("https://") {
+                return Err(AiSandboxError::Config(
+                    "macos_runtime_url must start with https://".to_string(),
+                ));
+            }
+            if !crate::policy::validate_etag_hex(sha256) {
+                return Err(AiSandboxError::Config(
+                    "macos_runtime_sha256 must be 64 lowercase hex characters".to_string(),
+                ));
+            }
+            Ok(RuntimeTarget::MacOs {
+                repo: SENTRYDARWIN_REPO,
+                commit: SENTRYDARWIN_COMMIT,
+                url: url.to_string(),
+                sha256: sha256.to_string(),
+                filename: MACOS_ARCHIVE_NAME,
+            })
+        }
+        ("macos", "x86_64") => Err(AiSandboxError::Config(format!(
+            "macOS x86_64 (Intel) is unsupported: sentrydarwin requires macOS {MACOS_MIN_MAJOR}+ \
+             on Apple Silicon (arm64 / aarch64) with Hypervisor.framework"
+        ))),
+        ("windows", "x86_64") | ("windows", "aarch64") => Ok(RuntimeTarget::WindowsUnsupported {
             recommendation: WINDOWS_WSL_RECOMMENDATION,
         }),
         _ => Err(AiSandboxError::Config(format!(
@@ -192,13 +302,18 @@ pub fn inspect_runtime_for(bin_dir: &Path, os: &str) -> RuntimeInstallStatus {
     }
 }
 
-/// The in-module pinned archive digest for the running architecture.
-pub(crate) fn current_linux_pin() -> Option<&'static str> {
-    match std::env::consts::ARCH {
+/// The in-module pinned archive digest for `arch` on Linux.
+pub(crate) fn current_linux_pin_for(arch: &str) -> Option<&'static str> {
+    match arch {
         "x86_64" => Some(SHA256_GVISOR_LINUX_AMD64),
         "aarch64" => Some(SHA256_GVISOR_LINUX_ARM64),
         _ => None,
     }
+}
+
+/// The in-module pinned archive digest for the running architecture.
+pub(crate) fn current_linux_pin() -> Option<&'static str> {
+    current_linux_pin_for(std::env::consts::ARCH)
 }
 
 fn macos_refusal() -> AiSandboxError {
@@ -227,6 +342,36 @@ const OLD_MANIFEST: &str = "runtime-manifest.json";
 /// Every release name, and so every directory this module makes, starts so.
 const RELEASE_PREFIX: &str = "release-";
 
+/// Archive and binary layout descriptor for a pinned runtime release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RuntimeSpec<'a> {
+    pub(crate) binary_name: &'a str,
+    pub(crate) archive_name: &'a str,
+    pub(crate) gzip: bool,
+    pub(crate) include_helpers: bool,
+}
+
+impl RuntimeSpec<'static> {
+    pub(crate) const LINUX: Self = Self {
+        binary_name: "runsc",
+        archive_name: ARCHIVE_NAME,
+        gzip: false,
+        include_helpers: true,
+    };
+
+    pub(crate) const MACOS: Self = Self {
+        binary_name: "sentrydarwin",
+        archive_name: MACOS_ARCHIVE_NAME,
+        gzip: true,
+        include_helpers: false,
+    };
+}
+
+/// Returns `true` when `name` is a release directory managed by this module.
+fn is_release_dir_name(name: &str) -> bool {
+    name.starts_with(RELEASE_PREFIX) || name.starts_with(SENTRYDARWIN_RELEASE_PREFIX)
+}
+
 /// The release directory `current` names, relative to `bin_dir`.
 pub(crate) fn current_release(bin_dir: &Path) -> Option<PathBuf> {
     let target = fs::read_link(bin_dir.join(CURRENT_LINK)).ok()?;
@@ -235,6 +380,20 @@ pub(crate) fn current_release(bin_dir: &Path) -> Option<PathBuf> {
         && matches!(parts.next(), Some(Component::Normal(_)))
         && parts.next().is_none();
     inside.then_some(target)
+}
+
+/// Returns `<bin_dir>/current/<binary_name>` when `current` resolves to a
+/// release directory inside `releases/`. Callers must also confirm
+/// verification status.
+pub fn current_runtime_path(bin_dir: &Path, binary_name: &str) -> Option<PathBuf> {
+    current_release(bin_dir)?;
+    Some(bin_dir.join(CURRENT_LINK).join(binary_name))
+}
+
+/// Returns `<bin_dir>/current/runsc` when `current` resolves to a release
+/// directory inside `releases/`. Callers must also confirm verification status.
+pub fn current_runsc_path(bin_dir: &Path) -> Option<PathBuf> {
+    current_runtime_path(bin_dir, "runsc")
 }
 
 fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
@@ -454,15 +613,10 @@ fn run_cancellable(
 /// `tar` unpacking its input into `dest`. As root it would otherwise give the
 /// files whatever owner and mode (set-id bits included) the archive names; the
 /// install sets the modes it wants itself.
-fn unpack_command(dest: &Path) -> Command {
+fn unpack_command(dest: &Path, gzip: bool) -> Command {
     let mut tar = Command::new("tar");
-    tar.args([
-        "--no-same-owner",
-        "--no-same-permissions",
-        "-xjf",
-        "-",
-        "-C",
-    ]);
+    let flags = if gzip { "-xzf" } else { "-xjf" };
+    tar.args(["--no-same-owner", "--no-same-permissions", flags, "-", "-C"]);
     tar.arg(dest);
     tar
 }
@@ -473,6 +627,7 @@ fn extract_pinned(
     archive: &[u8],
     sha256: &str,
     dest: &Path,
+    gzip: bool,
     cancelled: &AtomicBool,
 ) -> Result<(), AiSandboxError> {
     let actual = hex(&Sha256::digest(archive));
@@ -481,7 +636,7 @@ fn extract_pinned(
             "checksum mismatch for the gVisor archive: got {actual}, expected {sha256}"
         )));
     }
-    let status = run_cancellable(unpack_command(dest), archive, cancelled)
+    let status = run_cancellable(unpack_command(dest, gzip), archive, cancelled)
         .map_err(|e| mismatch(format!("failed to run tar: {e}")))?;
     if !status.success() {
         return Err(mismatch(format!(
@@ -491,22 +646,29 @@ fn extract_pinned(
     Ok(())
 }
 
-/// The runtime files of an extracted archive: `runsc` and the helpers.
-fn extracted_files(root: &Path) -> Result<BTreeMap<String, PathBuf>, AiSandboxError> {
-    let runsc = root.join("runsc");
-    if !runsc.is_file() {
-        return Err(mismatch(
-            "no runsc at the top of the gVisor archive".to_string(),
-        ));
+/// The runtime files of an extracted archive: the runtime binary and optional
+/// `gvisor-bin/` helpers.
+fn extracted_files(
+    root: &Path,
+    binary_name: &str,
+    include_helpers: bool,
+) -> Result<BTreeMap<String, PathBuf>, AiSandboxError> {
+    let bin = root.join(binary_name);
+    if !bin.is_file() {
+        return Err(mismatch(format!(
+            "no {binary_name} at the top of the gVisor archive"
+        )));
     }
-    let mut files = BTreeMap::from([("runsc".to_string(), runsc)]);
-    let helpers = root.join(HELPER_DIR);
-    if fs::symlink_metadata(&helpers).is_ok_and(|m| m.is_dir()) {
-        for entry in fs::read_dir(&helpers)? {
-            let entry = entry?;
-            if entry.file_type()?.is_file() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                files.insert(format!("{HELPER_DIR}/{name}"), entry.path());
+    let mut files = BTreeMap::from([(binary_name.to_string(), bin)]);
+    if include_helpers {
+        let helpers = root.join(HELPER_DIR);
+        if fs::symlink_metadata(&helpers).is_ok_and(|m| m.is_dir()) {
+            for entry in fs::read_dir(&helpers)? {
+                let entry = entry?;
+                if entry.file_type()?.is_file() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    files.insert(format!("{HELPER_DIR}/{name}"), entry.path());
+                }
             }
         }
     }
@@ -519,6 +681,7 @@ fn extracted_files(root: &Path) -> Result<BTreeMap<String, PathBuf>, AiSandboxEr
 fn pinned_hashes(
     archive: &[u8],
     sha256: &str,
+    spec: RuntimeSpec<'_>,
     scratch_root: &Path,
 ) -> Result<FileHashes, AiSandboxError> {
     use rand::RngCore;
@@ -528,13 +691,19 @@ fn pinned_hashes(
         rand::rng().next_u64()
     ));
     create_private_dir(&scratch).map_err(|e| unavailable(e.into()))?;
-    let hashes =
-        extract_pinned(archive, sha256, &scratch, &AtomicBool::new(false)).and_then(|()| {
-            extracted_files(&scratch)?
-                .into_iter()
-                .map(|(name, path)| Ok((name, file_sha256(&path)?)))
-                .collect()
-        });
+    let hashes = extract_pinned(
+        archive,
+        sha256,
+        &scratch,
+        spec.gzip,
+        &AtomicBool::new(false),
+    )
+    .and_then(|()| {
+        extracted_files(&scratch, spec.binary_name, spec.include_helpers)?
+            .into_iter()
+            .map(|(name, path)| Ok((name, file_sha256(&path)?)))
+            .collect()
+    });
     let removed = fs::remove_dir_all(&scratch);
     if let Err(err) = removed {
         tracing::warn!(error = %err, path = %scratch.display(), "failed to remove scratch files");
@@ -544,11 +713,12 @@ fn pinned_hashes(
 
 /// Checks the installed runtime against the kept archive, and that archive
 /// against `sha256`. `known` carries the archive's file hashes from one check
-/// to the next. Returns the hash of `runsc`.
-pub(crate) fn verify_linux_runtime(
+/// to the next. Returns the hash of `spec.binary_name`.
+pub(crate) fn verify_runtime(
     bin_dir: &Path,
     release: &str,
     sha256: &str,
+    spec: RuntimeSpec<'_>,
     known: &mut Option<FileHashes>,
     scratch_root: &Path,
 ) -> Result<String, AiSandboxError> {
@@ -566,14 +736,17 @@ pub(crate) fn verify_linux_runtime(
     require(&release_dir, true)?;
     for entry in fs::read_dir(&release_dir)? {
         let name = entry?.file_name();
-        if name != ARCHIVE_NAME && name != "runsc" && name != HELPER_DIR {
+        let allowed = name == spec.archive_name
+            || name == spec.binary_name
+            || (spec.include_helpers && name == HELPER_DIR);
+        if !allowed {
             return Err(mismatch(format!(
                 "unexpected entry in the release directory: {}",
                 name.to_string_lossy()
             )));
         }
     }
-    let archive = read_archive(&release_dir.join(ARCHIVE_NAME))?;
+    let archive = read_archive(&release_dir.join(spec.archive_name))?;
     let actual = hex(&Sha256::digest(&archive));
     if !actual.eq_ignore_ascii_case(sha256) {
         return Err(mismatch(
@@ -582,17 +755,22 @@ pub(crate) fn verify_linux_runtime(
     }
     let expected = match known {
         Some(hashes) => hashes,
-        None => known.insert(pinned_hashes(&archive, sha256, scratch_root)?),
+        None => known.insert(pinned_hashes(&archive, sha256, spec, scratch_root)?),
     };
 
-    let mut installed = BTreeMap::from([("runsc".to_string(), release_dir.join("runsc"))]);
-    let helpers = release_dir.join(HELPER_DIR);
-    if fs::symlink_metadata(&helpers).is_ok() {
-        require(&helpers, true)?;
-        for entry in fs::read_dir(&helpers)? {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            installed.insert(format!("{HELPER_DIR}/{name}"), entry.path());
+    let mut installed = BTreeMap::from([(
+        spec.binary_name.to_string(),
+        release_dir.join(spec.binary_name),
+    )]);
+    if spec.include_helpers {
+        let helpers = release_dir.join(HELPER_DIR);
+        if fs::symlink_metadata(&helpers).is_ok() {
+            require(&helpers, true)?;
+            for entry in fs::read_dir(&helpers)? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                installed.insert(format!("{HELPER_DIR}/{name}"), entry.path());
+            }
         }
     }
     if !installed.keys().eq(expected.keys()) {
@@ -606,12 +784,32 @@ pub(crate) fn verify_linux_runtime(
             return Err(mismatch(format!("{name} is not the pinned file")));
         }
     }
-    Ok(expected.get("runsc").cloned().unwrap_or_default())
+    Ok(expected.get(spec.binary_name).cloned().unwrap_or_default())
 }
 
-/// The status of a Linux runtime for a finished verification.
-pub(crate) fn linux_status(
+/// Checks the installed Linux runtime against the kept `gvisor.tar.bz2`.
+#[cfg(test)]
+pub(crate) fn verify_linux_runtime(
     bin_dir: &Path,
+    release: &str,
+    sha256: &str,
+    known: &mut Option<FileHashes>,
+    scratch_root: &Path,
+) -> Result<String, AiSandboxError> {
+    verify_runtime(
+        bin_dir,
+        release,
+        sha256,
+        RuntimeSpec::LINUX,
+        known,
+        scratch_root,
+    )
+}
+
+/// The status of a runtime for a finished verification.
+pub(crate) fn runtime_status(
+    bin_dir: &Path,
+    binary_name: &str,
     release: &str,
     verified: Result<String, AiSandboxError>,
 ) -> RuntimeInstallStatus {
@@ -619,23 +817,43 @@ pub(crate) fn linux_status(
     let dir = current_release(bin_dir).unwrap_or_else(|| PathBuf::from(CURRENT_LINK));
     RuntimeInstallStatus {
         installed: verified.is_ok(),
-        binary_name: "runsc".to_string(),
-        binary_path: bin_dir.join(dir).join("runsc").display().to_string(),
+        binary_name: binary_name.to_string(),
+        binary_path: bin_dir.join(dir).join(binary_name).display().to_string(),
         version_ref: release.to_string(),
         note: verified.as_ref().err().map(|e| e.to_string()),
         sha256: verified.ok(),
     }
 }
 
-/// Reports a Linux runtime as installed only when `verify_linux_runtime` passes.
+/// Reports a runtime as installed only when [`verify_runtime`] passes.
+pub(crate) fn inspect_runtime_for_spec(
+    bin_dir: &Path,
+    release: &str,
+    archive_sha256: &str,
+    spec: RuntimeSpec<'_>,
+) -> RuntimeInstallStatus {
+    let scratch = std::env::temp_dir();
+    let verified = verify_runtime(bin_dir, release, archive_sha256, spec, &mut None, &scratch);
+    runtime_status(bin_dir, spec.binary_name, release, verified)
+}
+
+/// Reports a Linux runtime as installed only when [`verify_runtime`] passes.
 pub fn inspect_linux_runtime(
     bin_dir: &Path,
     release: &str,
     archive_sha256: &str,
 ) -> RuntimeInstallStatus {
-    let scratch = std::env::temp_dir();
-    let verified = verify_linux_runtime(bin_dir, release, archive_sha256, &mut None, &scratch);
-    linux_status(bin_dir, release, verified)
+    inspect_runtime_for_spec(bin_dir, release, archive_sha256, RuntimeSpec::LINUX)
+}
+
+/// Reports a macOS `sentrydarwin` runtime as installed only when
+/// [`verify_runtime`] passes.
+pub fn inspect_macos_runtime(
+    bin_dir: &Path,
+    release: &str,
+    archive_sha256: &str,
+) -> RuntimeInstallStatus {
+    inspect_runtime_for_spec(bin_dir, release, archive_sha256, RuntimeSpec::MACOS)
 }
 
 /// Installs the gVisor runtime for `target` into `bin_dir`.
@@ -643,7 +861,9 @@ pub fn inspect_linux_runtime(
 /// - **Linux**: downloads (or copies from `asset_dir`) `gvisor.tar.bz2`,
 ///   verifies its SHA-256, and installs it as a new release. Without `force`,
 ///   an install that already verifies is left alone.
-/// - **macOS**: refused, as there is no pinned binary.
+/// - **macOS 26+ `arm64`**: downloads (or copies from `asset_dir`)
+///   `sentrydarwin.tar.gz` when both `url` (`https://...`) and `sha256` (64
+///   lowercase hex chars) are pinned and the host Darwin kernel is `>= 25`.
 /// - **Windows**: fails with [`WINDOWS_WSL_RECOMMENDATION`].
 pub async fn install_gvisor_runtime(
     bin_dir: &Path,
@@ -651,27 +871,53 @@ pub async fn install_gvisor_runtime(
     asset_dir: Option<&Path>,
     force: bool,
 ) -> Result<RuntimeInstallStatus, AiSandboxError> {
-    let linux = match target {
+    let check_spec = match target {
         RuntimeTarget::Linux {
             release, sha256, ..
-        } => Some((*release, *sha256)),
-        _ => None,
+        } => Some((
+            (*release).to_string(),
+            (*sha256).to_string(),
+            RuntimeSpec::LINUX,
+        )),
+        RuntimeTarget::MacOs {
+            commit,
+            url,
+            sha256,
+            ..
+        } => {
+            if !crate::policy::validate_etag_hex(sha256) {
+                return Err(macos_refusal());
+            }
+            if !url.starts_with("https://") {
+                return Err(AiSandboxError::Config(
+                    "macos_runtime_url must start with https://".to_string(),
+                ));
+            }
+            current_darwin_kernel_ok()?;
+            Some((
+                sentrydarwin_release(commit),
+                sha256.clone(),
+                RuntimeSpec::MACOS,
+            ))
+        }
+        RuntimeTarget::WindowsUnsupported { .. } => None,
     };
     // Skip only a runtime that verifies; anything else is replaced (upgrade or
     // repair).
-    if let Some((release, sha256)) = linux
+    if let Some((ref release, ref sha256, spec)) = check_spec
         && !force
     {
-        let status = inspect_off_thread(bin_dir, release, sha256).await?;
+        let status = inspect_off_thread(bin_dir, release.clone(), sha256.clone(), spec).await?;
         if status.installed {
             return Ok(status);
         }
     }
     write_runtime(bin_dir, target, asset_dir, Arc::new(())).await?;
-    match linux {
-        Some((release, sha256)) => inspect_off_thread(bin_dir, release, sha256).await,
-        // `write_runtime` refuses every other target.
-        None => Err(macos_refusal()),
+    match check_spec {
+        Some((release, sha256, spec)) => inspect_off_thread(bin_dir, release, sha256, spec).await,
+        None => Err(AiSandboxError::Config(
+            WINDOWS_WSL_RECOMMENDATION.to_string(),
+        )),
     }
 }
 
@@ -717,22 +963,49 @@ pub(crate) async fn write_runtime(
                 sha256,
                 filename,
                 asset_dir,
+                spec: RuntimeSpec::LINUX,
             };
-            install_linux(bin_dir, &source, held, |from, to| fs::copy(from, to)).await
+            install_archive(bin_dir, &source, held, |from, to| fs::copy(from, to)).await
         }
-        // No pinned hash for sentrydarwin: refuse before touching the disk.
-        RuntimeTarget::MacOs { .. } => Err(macos_refusal()),
+        RuntimeTarget::MacOs {
+            commit,
+            url,
+            sha256,
+            filename,
+            ..
+        } => {
+            if !crate::policy::validate_etag_hex(sha256) {
+                return Err(macos_refusal());
+            }
+            if !url.starts_with("https://") {
+                return Err(AiSandboxError::Config(
+                    "macos_runtime_url must start with https://".to_string(),
+                ));
+            }
+            current_darwin_kernel_ok()?;
+            let release = sentrydarwin_release(commit);
+            let source = Source {
+                release: &release,
+                url,
+                sha256,
+                filename,
+                asset_dir,
+                spec: RuntimeSpec::MACOS,
+            };
+            install_archive(bin_dir, &source, held, |from, to| fs::copy(from, to)).await
+        }
     }
 }
 
-/// [`inspect_linux_runtime`] off the async threads: it hashes every file.
+/// [`inspect_runtime_for_spec`] off the async threads: it hashes every file.
 async fn inspect_off_thread(
     bin_dir: &Path,
-    release: &'static str,
-    sha256: &'static str,
+    release: String,
+    sha256: String,
+    spec: RuntimeSpec<'static>,
 ) -> Result<RuntimeInstallStatus, AiSandboxError> {
     let bin_dir = bin_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || inspect_linux_runtime(&bin_dir, release, sha256))
+    tokio::task::spawn_blocking(move || inspect_runtime_for_spec(&bin_dir, &release, &sha256, spec))
         .await
         .map_err(|e| AiSandboxError::Unavailable(format!("runtime check task failed: {e}")))
 }
@@ -744,11 +1017,12 @@ struct Source<'a> {
     sha256: &'a str,
     filename: &'a str,
     asset_dir: Option<&'a Path>,
+    spec: RuntimeSpec<'static>,
 }
 
 /// Builds the release beside the ones in use, verifies it, then switches
 /// `current` to it. Until that switch the old install is untouched.
-async fn install_linux(
+async fn install_archive(
     bin_dir: &Path,
     source: &Source<'_>,
     held: Held,
@@ -761,6 +1035,7 @@ async fn install_linux(
         sha256,
         filename,
         asset_dir,
+        spec,
     } = *source;
     prepare_bin_dir(bin_dir)?;
     let releases = bin_dir.join(RELEASES_DIR);
@@ -791,7 +1066,7 @@ async fn install_linux(
         // Copy into the private stage first: the source directory may be
         // writable by another user, so hashing and extracting the source would
         // be a time-of-check/time-of-use gap. Everything below uses the copy.
-        let staged = work_dir.join(ARCHIVE_NAME);
+        let staged = work_dir.join(spec.archive_name);
         let (from, to) = (local.clone(), staged.clone());
         let copying = Arc::clone(&work);
         tokio::task::spawn_blocking(move || {
@@ -802,7 +1077,7 @@ async fn install_linux(
         .map_err(|e| AiSandboxError::Config(format!("copy task failed: {e}")))??;
         staged
     } else {
-        let dl_path = work_dir.join(ARCHIVE_NAME);
+        let dl_path = work_dir.join(spec.archive_name);
         download_file(url, &dl_path).await?;
         dl_path
     };
@@ -817,11 +1092,11 @@ async fn install_linux(
         let archive = read_archive(&archive_path)?;
         let extract_dir = stage.join("extract");
         create_private_dir(&extract_dir)?;
-        extract_pinned(&archive, &expected_sha, &extract_dir, &cancelled)?;
-        let files = extracted_files(&extract_dir)?;
+        extract_pinned(&archive, &expected_sha, &extract_dir, spec.gzip, &cancelled)?;
+        let files = extracted_files(&extract_dir, spec.binary_name, spec.include_helpers)?;
 
         let helpers = stage.join(HELPER_DIR);
-        if files.len() > 1 {
+        if spec.include_helpers && files.len() > 1 {
             fs::create_dir(&helpers)?;
             set_mode(&helpers, 0o755)?;
         }
@@ -834,7 +1109,7 @@ async fn install_linux(
         fs::remove_dir_all(&extract_dir)?;
         set_mode(&archive_path, 0o644)?;
         sync(&archive_path)?;
-        if files.len() > 1 {
+        if spec.include_helpers && files.len() > 1 {
             sync(&helpers)?;
         }
         set_mode(stage, 0o755)?;
@@ -842,7 +1117,7 @@ async fn install_linux(
         activate(&bin_dir_owned, stage, &name)
     })
     .await
-    .map_err(|e| AiSandboxError::Config(format!("linux installer task failed: {e}")))??;
+    .map_err(|e| AiSandboxError::Config(format!("runtime installer task failed: {e}")))??;
 
     Ok(())
 }
@@ -869,7 +1144,7 @@ fn activate(bin_dir: &Path, stage: &Path, name: &str) -> Result<(), AiSandboxErr
     let mut old = Vec::new();
     for entry in fs::read_dir(&releases)? {
         let file_name = entry?.file_name();
-        if file_name.to_string_lossy().starts_with(RELEASE_PREFIX)
+        if is_release_dir_name(&file_name.to_string_lossy())
             && !keep
                 .iter()
                 .flatten()
@@ -942,7 +1217,7 @@ fn unfinished(bin_dir: &Path) -> Result<Vec<PathBuf>, AiSandboxError> {
     let releases = bin_dir.join(RELEASES_DIR);
     if fs::symlink_metadata(&releases).is_ok_and(|m| m.is_dir()) {
         found.extend(entries_named(&releases, |n| {
-            n.starts_with(RELEASE_PREFIX) && n.ends_with(".tmp")
+            is_release_dir_name(n) && n.ends_with(".tmp")
         })?);
     }
     Ok(found)
@@ -1046,7 +1321,7 @@ pub fn uninstall_runtime(bin_dir: &Path) -> Result<(), AiSandboxError> {
     }
     let releases = bin_dir.join(RELEASES_DIR);
     if fs::symlink_metadata(&releases).is_ok_and(|m| m.is_dir()) {
-        for path in entries_named(&releases, |n| n.starts_with(RELEASE_PREFIX))? {
+        for path in entries_named(&releases, is_release_dir_name)? {
             remove(&path, &mut failures);
         }
         // Left if someone else put something in it.
@@ -1203,10 +1478,7 @@ pub(crate) mod test_runtime {
         ] {
             set_mode(&path, 0o755).unwrap();
         }
-        Pin {
-            release: "release-test",
-            archive_sha256: hex(&Sha256::digest(archive)),
-        }
+        Pin::linux("release-test", hex(&Sha256::digest(archive)))
     }
 }
 
@@ -1221,7 +1493,7 @@ mod tests {
     fn a_failing_unpack_is_not_a_finding_about_the_runtime() {
         let garbage = b"not an archive";
         let sha = hex(&Sha256::digest(garbage));
-        let result = pinned_hashes(garbage, &sha, &std::env::temp_dir());
+        let result = pinned_hashes(garbage, &sha, RuntimeSpec::LINUX, &std::env::temp_dir());
         assert!(
             matches!(result, Err(AiSandboxError::Unavailable(_))),
             "{result:?}"
@@ -1233,17 +1505,21 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         fs::create_dir(dir.path().join("gvisor")).unwrap();
         fs::write(dir.path().join("gvisor/runsc"), "x").unwrap();
-        assert!(extracted_files(dir.path()).is_err());
+        assert!(extracted_files(dir.path(), "runsc", true).is_err());
         fs::write(dir.path().join("runsc"), "x").unwrap();
-        assert!(extracted_files(dir.path()).is_ok());
+        assert!(extracted_files(dir.path(), "runsc", true).is_ok());
     }
 
     #[test]
     fn unpacking_takes_no_owner_or_mode_from_the_archive() {
-        let command = unpack_command(Path::new("/d"));
-        let args: Vec<_> = command.get_args().collect();
-        for flag in ["--no-same-owner", "--no-same-permissions"] {
-            assert!(args.iter().any(|a| *a == flag), "{args:?}");
+        for gzip in [false, true] {
+            let command = unpack_command(Path::new("/d"), gzip);
+            let args: Vec<_> = command.get_args().collect();
+            for flag in ["--no-same-owner", "--no-same-permissions"] {
+                assert!(args.iter().any(|a| *a == flag), "{args:?}");
+            }
+            let expected = if gzip { "-xzf" } else { "-xjf" };
+            assert!(args.iter().any(|a| *a == expected), "{args:?}");
         }
     }
 
@@ -1273,23 +1549,77 @@ mod tests {
 
     #[test]
     fn resolves_linux_macos_mrene_and_windows_wsl_recommendation() {
-        match runtime_target_for("linux", "x86_64").unwrap() {
-            RuntimeTarget::Linux { sha256, url, .. } => {
-                assert_eq!(sha256, SHA256_GVISOR_LINUX_AMD64);
-                assert!(url.ends_with("/x86_64/gvisor.tar.bz2"));
+        let pin_sha = "0123456789abcdef".repeat(4);
+        let pin_url = "https://example.invalid/sentrydarwin-darwin-arm64.tar.gz";
+
+        for (arch, expected_sha, suffix) in [
+            (
+                "x86_64",
+                SHA256_GVISOR_LINUX_AMD64,
+                "/x86_64/gvisor.tar.bz2",
+            ),
+            (
+                "aarch64",
+                SHA256_GVISOR_LINUX_ARM64,
+                "/aarch64/gvisor.tar.bz2",
+            ),
+        ] {
+            match runtime_target_for_config("linux", arch, None, None).unwrap() {
+                RuntimeTarget::Linux { sha256, url, .. } => {
+                    assert_eq!(sha256, expected_sha);
+                    assert!(url.ends_with(suffix));
+                }
+                other => panic!("unexpected target for linux/{arch}: {other:?}"),
             }
-            other => panic!("unexpected target: {other:?}"),
         }
 
-        // macOS has no pinned binary hash, so it is refused (not a target).
+        // macOS arm64 succeeds only when both HTTPS URL and 64-hex SHA-256 are pinned.
+        match runtime_target_for_config("macos", "aarch64", Some(pin_url), Some(&pin_sha)).unwrap()
+        {
+            RuntimeTarget::MacOs {
+                repo,
+                commit,
+                url,
+                sha256,
+                filename,
+            } => {
+                assert_eq!(repo, SENTRYDARWIN_REPO);
+                assert_eq!(commit, SENTRYDARWIN_COMMIT);
+                assert_eq!(url, pin_url);
+                assert_eq!(sha256, pin_sha);
+                assert_eq!(filename, MACOS_ARCHIVE_NAME);
+            }
+            other => panic!("unexpected target for pinned macos/aarch64: {other:?}"),
+        }
+        // Unpinned macOS arm64 is refused; macOS x86_64 is explicitly unsupported even with a pin.
         assert!(runtime_target_for("macos", "aarch64").is_err());
+        assert!(runtime_target_for_config("macos", "aarch64", Some(pin_url), None).is_err());
+        assert!(runtime_target_for_config("macos", "aarch64", None, Some(&pin_sha)).is_err());
+        let x86_err = runtime_target_for_config("macos", "x86_64", Some(pin_url), Some(&pin_sha))
+            .unwrap_err()
+            .to_string();
+        assert!(x86_err.contains("unsupported"), "{x86_err}");
         assert!(runtime_target_for("macos", "x86_64").is_err());
 
-        match runtime_target_for("windows", "x86_64").unwrap() {
-            RuntimeTarget::WindowsUnsupported { recommendation } => {
-                assert!(recommendation.contains("Ubuntu on WSL2"));
+        for arch in ["x86_64", "aarch64"] {
+            match runtime_target_for_config("windows", arch, None, None).unwrap() {
+                RuntimeTarget::WindowsUnsupported { recommendation } => {
+                    assert!(recommendation.contains("Ubuntu on WSL2"));
+                }
+                other => panic!("unexpected target for windows/{arch}: {other:?}"),
             }
-            other => panic!("unexpected target: {other:?}"),
+        }
+        assert!(runtime_target_for("freebsd", "x86_64").is_err());
+    }
+
+    #[test]
+    fn darwin_kernel_release_check_enforces_major_25() {
+        for ok in ["25.0.0", "25.1.0\n", "26.0.0", "30.4.1"] {
+            assert!(check_darwin_kernel_release(ok).is_ok(), "{ok:?}");
+        }
+        for bad in ["24.6.0", "23.0.0", "0.0.0", "", "invalid", "25x.0.0"] {
+            let err = check_darwin_kernel_release(bad).unwrap_err().to_string();
+            assert!(err.contains("Darwin 25+"), "{bad:?}: {err}");
         }
     }
 
@@ -1321,14 +1651,21 @@ mod tests {
         )
         .unwrap();
 
-        for arch in ["aarch64", "x86_64"] {
-            let err = runtime_target_for("macos", arch).unwrap_err().to_string();
-            assert!(err.contains("no pinned binary hash"), "{arch}: {err}");
-        }
+        let arm_err = runtime_target_for("macos", "aarch64")
+            .unwrap_err()
+            .to_string();
+        assert!(arm_err.contains("no pinned binary hash"), "{arm_err}");
+        let x86_err = runtime_target_for("macos", "x86_64")
+            .unwrap_err()
+            .to_string();
+        assert!(x86_err.contains("unsupported"), "{x86_err}");
 
         let target = RuntimeTarget::MacOs {
             repo: SENTRYDARWIN_REPO,
             commit: SENTRYDARWIN_COMMIT,
+            url: String::new(),
+            sha256: String::new(),
+            filename: MACOS_ARCHIVE_NAME,
         };
         let err = install_gvisor_runtime(&bin_dir, &target, Some(&asset_dir), true)
             .await
@@ -1340,6 +1677,106 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn macos_tar_gz_installs_verifies_activates_cleans_and_uninstalls() {
+        let tmp = TempDir::new().unwrap();
+        let [src_old, src_new, assets_old, assets_new, bin_dir] =
+            ["src_old", "src_new", "assets_old", "assets_new", "bin"].map(|n| tmp.path().join(n));
+        for dir in [&src_old, &src_new, &assets_old, &assets_new] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let pack_gz = |src: &Path, assets: &Path, bytes: &[u8]| -> String {
+            fs::write(src.join("sentrydarwin"), bytes).unwrap();
+            let archive = assets.join(MACOS_ARCHIVE_NAME);
+            let status = Command::new("tar")
+                .arg("-czf")
+                .arg(&archive)
+                .arg("-C")
+                .arg(src)
+                .arg("sentrydarwin")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            file_sha256(&archive).unwrap()
+        };
+
+        let old_sha = pack_gz(&src_old, &assets_old, b"#!/bin/sh\necho old\n");
+        let new_sha = pack_gz(&src_new, &assets_new, b"#!/bin/sh\necho new\n");
+        let url = "https://example.invalid/sentrydarwin-darwin-arm64.tar.gz".to_string();
+        let release = sentrydarwin_release(SENTRYDARWIN_COMMIT);
+
+        let old_target = RuntimeTarget::MacOs {
+            repo: SENTRYDARWIN_REPO,
+            commit: SENTRYDARWIN_COMMIT,
+            url: url.clone(),
+            sha256: old_sha.clone(),
+            filename: MACOS_ARCHIVE_NAME,
+        };
+        let installed = install_gvisor_runtime(&bin_dir, &old_target, Some(&assets_old), false)
+            .await
+            .unwrap();
+        assert!(installed.installed);
+        assert_eq!(installed.binary_name, "sentrydarwin");
+        assert_eq!(
+            current_runtime_path(&bin_dir, "sentrydarwin"),
+            Some(bin_dir.join(CURRENT_LINK).join("sentrydarwin"))
+        );
+        assert!(inspect_macos_runtime(&bin_dir, &release, &old_sha).installed);
+        assert!(!inspect_macos_runtime(&bin_dir, &release, &new_sha).installed);
+
+        // Leave a crashed sentrydarwin-*.tmp entry; next install must remove it.
+        let partial = bin_dir.join(RELEASES_DIR).join("sentrydarwin-dead.tmp");
+        fs::create_dir(&partial).unwrap();
+        let first_release = current_release(&bin_dir).unwrap();
+
+        let new_target = RuntimeTarget::MacOs {
+            repo: SENTRYDARWIN_REPO,
+            commit: SENTRYDARWIN_COMMIT,
+            url,
+            sha256: new_sha.clone(),
+            filename: MACOS_ARCHIVE_NAME,
+        };
+        install_gvisor_runtime(&bin_dir, &new_target, Some(&assets_new), false)
+            .await
+            .unwrap();
+        assert!(!partial.exists());
+        assert!(inspect_macos_runtime(&bin_dir, &release, &new_sha).installed);
+        assert!(bin_dir.join(&first_release).join("sentrydarwin").is_file());
+
+        // Unexpected helper directory is rejected under macOS spec.
+        let active_dir = bin_dir.join(current_release(&bin_dir).unwrap());
+        fs::create_dir(active_dir.join(HELPER_DIR)).unwrap();
+        assert!(!inspect_macos_runtime(&bin_dir, &release, &new_sha).installed);
+        fs::remove_dir(active_dir.join(HELPER_DIR)).unwrap();
+
+        // A third install prunes the oldest sentrydarwin-* release.
+        install_gvisor_runtime(&bin_dir, &new_target, Some(&assets_new), true)
+            .await
+            .unwrap();
+        assert!(!bin_dir.join(&first_release).exists());
+
+        // Wrong checksum fails loud and keeps existing release intact.
+        let bad_target = RuntimeTarget::MacOs {
+            repo: SENTRYDARWIN_REPO,
+            commit: SENTRYDARWIN_COMMIT,
+            url: "https://example.invalid/bad.tar.gz".to_string(),
+            sha256: "00".repeat(32),
+            filename: MACOS_ARCHIVE_NAME,
+        };
+        assert!(
+            install_gvisor_runtime(&bin_dir, &bad_target, Some(&assets_new), true)
+                .await
+                .is_err()
+        );
+        assert!(inspect_macos_runtime(&bin_dir, &release, &new_sha).installed);
+
+        // Uninstall clears sentrydarwin-* releases and current symlink.
+        uninstall_runtime(&bin_dir).unwrap();
+        assert!(!bin_dir.join(CURRENT_LINK).exists());
+        assert!(names(&bin_dir).is_empty());
+    }
+
+    #[cfg(unix)]
     fn local<'a>(sha256: &'a str, assets: &'a Path) -> Source<'a> {
         Source {
             release: "release-test",
@@ -1347,7 +1784,18 @@ mod tests {
             sha256,
             filename: ARCHIVE_NAME,
             asset_dir: Some(assets),
+            spec: RuntimeSpec::LINUX,
         }
+    }
+
+    #[cfg(unix)]
+    async fn install_linux(
+        bin_dir: &Path,
+        source: &Source<'_>,
+        held: Held,
+        copy: fn(&Path, &Path) -> std::io::Result<u64>,
+    ) -> Result<(), AiSandboxError> {
+        install_archive(bin_dir, source, held, copy).await
     }
 
     fn names(dir: &Path) -> Vec<String> {

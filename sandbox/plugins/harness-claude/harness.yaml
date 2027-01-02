@@ -1,0 +1,34 @@
+version: 1
+name: claude
+display_name: Claude Code
+binary: claude
+dot_dir: .claude
+windows_dot_dir:
+  base: userprofile
+  rel_path: .claude
+enable_keyring: true
+keychain_keys:
+- ANTHROPIC_API_KEY
+- GITHUB_TOKEN
+credential_providers:
+- anthropic
+- github
+network_rule_keys:
+- claude_auth
+allowed_model_families:
+- anthropic
+staged_binary_paths:
+- /opt/gshell-agent/bin/claude
+- /opt/gshell-agent/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
+legacy_binary_paths:
+- /usr/local/bin/claude
+- /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
+mcp_config:
+  format: json_mcp_servers
+  rel_path: .claude.json
+  windows_rel_path:
+    base: userprofile
+    rel_path: .claude.json
+  top_key: mcpServers
+  include_type_stdio: true
+  chmod_0600: true

@@ -1,0 +1,35 @@
+{
+  "name": "kubernetes-nonprod-only",
+  "version": "1.0.0",
+  "description": "Hardened host-side Kubernetes API proxy policy permitting read/write on local/alpha/beta contexts and denying gamma, prod, and DigitalOcean contexts completely.",
+  "kind": "config",
+  "author": {
+    "name": "PenguinTech",
+    "url": "https://penguintech.io"
+  },
+  "category": "security",
+  "tags": [
+    "linux-amd64",
+    "linux-arm64",
+    "windows-amd64",
+    "windows-arm64",
+    "macos-arm64",
+    "kubernetes",
+    "kubectl",
+    "nonprod-only",
+    "security"
+  ],
+  "targets": {
+    "linux": [
+      "amd64",
+      "arm64"
+    ],
+    "windows": [
+      "amd64",
+      "arm64"
+    ],
+    "macos": [
+      "arm64"
+    ]
+  }
+}

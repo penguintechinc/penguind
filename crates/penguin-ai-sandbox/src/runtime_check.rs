@@ -11,8 +11,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::error::AiSandboxError;
 use crate::installer::{
-    CURRENT_LINK, FileHashes, GVISOR_LINUX_RELEASE, RELEASES_DIR, RuntimeInstallStatus,
-    current_linux_pin, current_release, inspect_runtime, linux_status, verify_linux_runtime,
+    ARCHIVE_NAME, CURRENT_LINK, FileHashes, GVISOR_LINUX_RELEASE, MACOS_ARCHIVE_NAME, RELEASES_DIR,
+    RuntimeInstallStatus, RuntimeSpec, SENTRYDARWIN_COMMIT, current_darwin_kernel_ok,
+    current_linux_pin_for, current_release, inspect_runtime, runtime_status, sentrydarwin_release,
+    verify_runtime,
 };
 
 /// How long a check may take before it counts as failed.
@@ -25,21 +27,83 @@ const RETRY_FLOOR: Duration = Duration::from_secs(5);
 const UNSETTLED: Duration = Duration::from_secs(1);
 
 /// The release this build accepts.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Pin {
-    pub release: &'static str,
+    pub binary_name: &'static str,
+    pub archive_name: &'static str,
+    pub gzip: bool,
+    pub include_helpers: bool,
+    pub release: String,
     pub archive_sha256: String,
 }
 
+impl Pin {
+    pub(crate) fn linux(release: impl Into<String>, archive_sha256: String) -> Self {
+        Self {
+            binary_name: "runsc",
+            archive_name: ARCHIVE_NAME,
+            gzip: false,
+            include_helpers: true,
+            release: release.into(),
+            archive_sha256,
+        }
+    }
+
+    pub(crate) fn macos(release: impl Into<String>, archive_sha256: String) -> Self {
+        Self {
+            binary_name: "sentrydarwin",
+            archive_name: MACOS_ARCHIVE_NAME,
+            gzip: true,
+            include_helpers: false,
+            release: release.into(),
+            archive_sha256,
+        }
+    }
+
+    pub(crate) fn spec(&self) -> RuntimeSpec<'static> {
+        RuntimeSpec {
+            binary_name: self.binary_name,
+            archive_name: self.archive_name,
+            gzip: self.gzip,
+            include_helpers: self.include_helpers,
+        }
+    }
+}
+
+/// The compiled-in pin (or operator-configured macOS pin), where this platform
+/// has one.
+pub(crate) fn compiled_pin_for(macos_sha256: Option<&str>) -> Option<Pin> {
+    compiled_pin_for_platform(std::env::consts::OS, std::env::consts::ARCH, macos_sha256)
+}
+
+pub(crate) fn compiled_pin_for_platform(
+    os: &str,
+    arch: &str,
+    macos_sha256: Option<&str>,
+) -> Option<Pin> {
+    match (os, arch) {
+        ("linux", _) => {
+            let sha = current_linux_pin_for(arch)?;
+            Some(Pin::linux(GVISOR_LINUX_RELEASE, sha.to_string()))
+        }
+        ("macos", "aarch64") => {
+            let sha = macos_sha256?;
+            if !crate::policy::validate_etag_hex(sha) {
+                return None;
+            }
+            Some(Pin::macos(
+                sentrydarwin_release(SENTRYDARWIN_COMMIT),
+                sha.to_string(),
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// The compiled-in pin, where this platform has one.
+#[allow(dead_code)]
 pub(crate) fn compiled_pin() -> Option<Pin> {
-    let sha = (std::env::consts::OS == "linux")
-        .then(current_linux_pin)
-        .flatten()?;
-    Some(Pin {
-        release: GVISOR_LINUX_RELEASE,
-        archive_sha256: sha.to_string(),
-    })
+    compiled_pin_for(None)
 }
 
 /// What a file looked like, without reading it.
@@ -157,11 +221,12 @@ pub(crate) struct Cache {
 /// Checks the runtime under one directory and remembers the answer.
 pub(crate) struct RuntimeCheck {
     bin_dir: PathBuf,
-    pin: Option<Pin>,
+    /// Lock order: `cache` -> `pin` -> `last`.
+    pin: Mutex<Option<Pin>>,
     /// Held while checking, so that concurrent callers share one hashing.
     pub(crate) cache: Arc<tokio::sync::Mutex<Cache>>,
     /// The latest answer, for readers that must not wait.
-    last: Mutex<RuntimeInstallStatus>,
+    last: Arc<Mutex<RuntimeInstallStatus>>,
     /// Where the archive is unpacked to learn what it holds.
     pub(crate) scratch: PathBuf,
     pub(crate) retry_floor: Duration,
@@ -177,27 +242,39 @@ fn refused(mut status: RuntimeInstallStatus, reason: &str) -> RuntimeInstallStat
     status
 }
 
+fn unchecked_status(bin_dir: &Path, pin: Option<&Pin>) -> RuntimeInstallStatus {
+    let default_bin = if std::env::consts::OS == "macos" {
+        "sentrydarwin"
+    } else {
+        "runsc"
+    };
+    let binary_name = pin.map_or(default_bin, |p| p.binary_name);
+    let version_ref = pin.map_or("unsupported", |p| p.release.as_str());
+    refused(
+        RuntimeInstallStatus {
+            installed: false,
+            binary_name: binary_name.to_string(),
+            binary_path: bin_dir
+                .join(CURRENT_LINK)
+                .join(binary_name)
+                .display()
+                .to_string(),
+            version_ref: version_ref.to_string(),
+            sha256: None,
+            note: None,
+        },
+        "the gVisor runtime has not been checked yet",
+    )
+}
+
 impl RuntimeCheck {
     pub(crate) fn new(bin_dir: PathBuf, pin: Option<Pin>) -> Self {
-        let unchecked = refused(
-            RuntimeInstallStatus {
-                installed: false,
-                binary_name: "runsc".to_string(),
-                binary_path: bin_dir.join("current/runsc").display().to_string(),
-                version_ref: pin
-                    .as_ref()
-                    .map_or("unsupported", |p| p.release)
-                    .to_string(),
-                sha256: None,
-                note: None,
-            },
-            "the gVisor runtime has not been checked yet",
-        );
+        let unchecked = unchecked_status(&bin_dir, pin.as_ref());
         Self {
             bin_dir,
-            pin,
+            pin: Mutex::new(pin),
             cache: Arc::default(),
-            last: Mutex::new(unchecked),
+            last: Arc::new(Mutex::new(unchecked)),
             scratch: std::env::temp_dir(),
             retry_floor: RETRY_FLOOR,
             full_checks: Arc::default(),
@@ -205,9 +282,33 @@ impl RuntimeCheck {
     }
 
     /// The release accepted.
-    #[cfg(test)]
-    pub(crate) fn pin(&self) -> Option<&Pin> {
-        self.pin.as_ref()
+    pub(crate) fn pin(&self) -> Option<Pin> {
+        self.pin
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replaces the active runtime pin and clears cached verification results
+    /// whenever the pin changes so updates take effect immediately.
+    pub(crate) async fn set_pin(&self, pin: Option<Pin>) {
+        let mut cache = self.cache.lock().await;
+        let changed = {
+            let mut current = self.pin.lock().unwrap_or_else(PoisonError::into_inner);
+            if *current == pin {
+                false
+            } else {
+                *current = pin.clone();
+                true
+            }
+        };
+        if changed {
+            cache.answer = None;
+            cache.failed = None;
+            cache.pinned = None;
+            *self.last.lock().unwrap_or_else(PoisonError::into_inner) =
+                unchecked_status(&self.bin_dir, pin.as_ref());
+        }
     }
 
     /// The latest answer.
@@ -238,16 +339,16 @@ impl RuntimeCheck {
     /// The status, and whether it is a finding about the runtime. It is not
     /// when the check could not be carried out: then nothing is known.
     pub(crate) async fn assess(&self, again: bool) -> (RuntimeInstallStatus, bool) {
-        let Some(pin) = self.pin.clone() else {
-            // Nothing to hash: this says why the platform has no runtime.
-            return (self.record(inspect_runtime(&self.bin_dir)), true);
-        };
         let checking = async {
             let mut cache = Arc::clone(&self.cache).lock_owned().await;
+            let Some(pin) = self.pin() else {
+                // Nothing to hash: this says why the platform has no runtime.
+                return Ok((self.record(inspect_runtime(&self.bin_dir)), true));
+            };
             let bin_dir = self.bin_dir.clone();
             let (scratch, floor) = (self.scratch.clone(), self.retry_floor);
             let full_checks = Arc::clone(&self.full_checks);
-            tokio::task::spawn_blocking(move || {
+            let result = tokio::task::spawn_blocking(move || {
                 if again {
                     cache.answer = None;
                     cache.failed = None;
@@ -267,18 +368,32 @@ impl RuntimeCheck {
                 // Twice: an install may switch releases during the first.
                 for _ in 0..2 {
                     full_checks.fetch_add(1, Ordering::SeqCst);
-                    let verified = verify_linux_runtime(
-                        &bin_dir,
-                        pin.release,
-                        &pin.archive_sha256,
-                        &mut cache.pinned,
-                        &scratch,
-                    );
+                    let verified = if pin.binary_name == "sentrydarwin" {
+                        current_darwin_kernel_ok().and_then(|()| {
+                            verify_runtime(
+                                &bin_dir,
+                                &pin.release,
+                                &pin.archive_sha256,
+                                pin.spec(),
+                                &mut cache.pinned,
+                                &scratch,
+                            )
+                        })
+                    } else {
+                        verify_runtime(
+                            &bin_dir,
+                            &pin.release,
+                            &pin.archive_sha256,
+                            pin.spec(),
+                            &mut cache.pinned,
+                            &scratch,
+                        )
+                    };
                     let definite = !matches!(
                         verified,
                         Err(AiSandboxError::Unavailable(_) | AiSandboxError::Storage(_))
                     );
-                    let status = linux_status(&bin_dir, pin.release, verified);
+                    let status = runtime_status(&bin_dir, pin.binary_name, &pin.release, verified);
                     let after = identity(&bin_dir);
                     if after == before {
                         cache.answer = (definite && settled(&before))
@@ -291,25 +406,25 @@ impl RuntimeCheck {
                 }
                 cache.answer = None;
                 let status = refused(
-                    linux_status(&bin_dir, pin.release, Ok(String::new())),
+                    runtime_status(&bin_dir, pin.binary_name, &pin.release, Ok(String::new())),
                     "runtime files changed while being checked",
                 );
                 (status, false)
             })
-            .await
+            .await;
+            result.map(|(status, definite)| (self.record(status), definite))
         };
-        let (status, definite) = match tokio::time::timeout(CHECK_DEADLINE, checking).await {
+        match tokio::time::timeout(CHECK_DEADLINE, checking).await {
             Ok(Ok(answer)) => answer,
             Ok(Err(err)) => {
                 let why = format!("runtime check failed: {err}");
-                (refused(self.last(), &why), false)
+                (self.record(refused(self.last(), &why)), false)
             }
             Err(_) => {
                 let why = "runtime check did not finish in time";
-                (refused(self.last(), why), false)
+                (self.record(refused(self.last(), why)), false)
             }
-        };
-        (self.record(status), definite)
+        }
     }
 }
 
@@ -387,5 +502,47 @@ mod tests {
         let (status, definite) = check.assess(false).await;
         mode(0o755).unwrap();
         assert!(!status.installed && !definite, "{status:?}");
+    }
+
+    #[tokio::test]
+    async fn set_pin_updates_pin_and_clears_cached_result() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let bin = dir.path().join("bin");
+        let pin = seed(&bin);
+        let check = RuntimeCheck::new(bin, Some(pin.clone()));
+        let checks = || check.full_checks.load(Ordering::SeqCst);
+        tokio::time::sleep(UNSETTLED + Duration::from_millis(100)).await;
+
+        assert!(check.check().await.installed);
+        assert_eq!(checks(), 1);
+        // Same pin leaves cache intact.
+        check.set_pin(Some(pin.clone())).await;
+        assert!(check.last().installed);
+        assert!(check.check().await.installed);
+        assert_eq!(checks(), 1);
+
+        // Changing the pin immediately invalidates last() and clears cache.
+        let mut changed = pin;
+        changed.archive_sha256 = "cd".repeat(32);
+        check.set_pin(Some(changed)).await;
+        assert!(!check.last().installed);
+        assert!(!check.check().await.installed);
+        assert_eq!(checks(), 2);
+    }
+
+    #[test]
+    fn compiled_pin_for_platform_covers_five_platforms_and_refusals() {
+        let sha = "ab".repeat(32);
+        assert!(compiled_pin_for_platform("linux", "x86_64", None).is_some());
+        assert!(compiled_pin_for_platform("linux", "aarch64", None).is_some());
+        let mac = compiled_pin_for_platform("macos", "aarch64", Some(&sha)).expect("pinned macos");
+        assert_eq!(mac.binary_name, "sentrydarwin");
+        assert!(mac.gzip);
+        assert!(!mac.include_helpers);
+        assert!(compiled_pin_for_platform("macos", "aarch64", None).is_none());
+        assert!(compiled_pin_for_platform("macos", "aarch64", Some("not-hex")).is_none());
+        assert!(compiled_pin_for_platform("macos", "x86_64", Some(&sha)).is_none());
+        assert!(compiled_pin_for_platform("windows", "x86_64", None).is_none());
+        assert!(compiled_pin_for_platform("windows", "aarch64", None).is_none());
     }
 }

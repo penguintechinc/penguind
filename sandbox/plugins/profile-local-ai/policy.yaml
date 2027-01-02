@@ -1,0 +1,55 @@
+network_policies:
+  huggingface_models:
+    name: huggingface-models
+    endpoints:
+    - host: huggingface.co
+      port: 443
+    - host: '*.huggingface.co'
+      port: 443
+    - host: hf.co
+      port: 443
+    - host: '*.hf.co'
+      port: 443
+    binaries:
+    - path: /usr/bin/curl
+    - path: /usr/bin/python3
+    - path: /usr/local/bin/uv
+  local_llm_loopback:
+    name: local-llm-loopback
+    endpoints:
+    - host: host.gshell.internal
+      port: 11434
+      allow_private: true
+    - host: 127.0.0.1
+      port: 11434
+      allow_private: true
+    - host: host.gshell.internal
+      port: 52625
+      allow_private: true
+    - host: 127.0.0.1
+      port: 52625
+      allow_private: true
+    - host: host.gshell.internal
+      port: 62625
+      allow_private: true
+    - host: 127.0.0.1
+      port: 62625
+      allow_private: true
+    - host: host.gshell.internal
+      port: 8000
+      allow_private: true
+    - host: 127.0.0.1
+      port: 8000
+      allow_private: true
+    - host: host.gshell.internal
+      port: 13305
+      allow_private: true
+    - host: 127.0.0.1
+      port: 13305
+      allow_private: true
+    - host: host.gshell.internal
+      port: 8888
+      allow_private: true
+    - host: 127.0.0.1
+      port: 8888
+      allow_private: true

@@ -1,0 +1,34 @@
+version: 1
+name: opencode
+display_name: OpenCode
+binary: opencode
+dot_dir: .config/opencode
+windows_dot_dir:
+  base: appdata
+  rel_path: opencode
+extra_data_dirs:
+- .local/share/opencode
+enable_keyring: false
+keychain_keys:
+- ANTHROPIC_API_KEY
+- OPENAI_API_KEY
+- GEMINI_API_KEY
+- GITHUB_TOKEN
+credential_providers:
+- '*'
+network_rule_keys:
+- opencode_upstream
+- opencode_local_llm
+allowed_model_families:
+- '*'
+staged_binary_paths:
+- /opt/gshell-agent/bin/opencode
+legacy_binary_paths:
+- /usr/local/bin/opencode
+mcp_config:
+  format: json_opencode
+  rel_path: .config/opencode/opencode.json
+  windows_rel_path:
+    base: appdata
+    rel_path: opencode/opencode.json
+  top_key: mcp

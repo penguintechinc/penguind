@@ -24,8 +24,8 @@ use crate::fd_budget::FdBudget;
 use crate::flags::{FLAG_DISABLE_AUTO_INSTALL, ResolvedFlags};
 use crate::fs_pool::FsPool;
 use crate::installer::{
-    RuntimeInstallStatus, RuntimeTarget, file_sha256, install_agent_wrappers, repair_bin_dir,
-    runtime_target_for, uninstall_runtime, write_runtime,
+    RuntimeInstallStatus, RuntimeTarget, current_runtime_path, file_sha256, install_agent_wrappers,
+    repair_bin_dir, runtime_target_for_config, uninstall_runtime, write_runtime,
 };
 use crate::ipc::PolicySnapshot;
 #[cfg(any(unix, test))]
@@ -41,7 +41,7 @@ use crate::policy::{
 };
 #[cfg(any(unix, test))]
 use crate::policy::{FsAccess, resolve_fs};
-use crate::runtime_check::{RuntimeCheck, compiled_pin};
+use crate::runtime_check::{RuntimeCheck, compiled_pin_for};
 use crate::store::{
     AuditEvent, AuditQueue, CachedPolicyState, SandboxInventory, current_boot_id, inspect_process,
 };
@@ -81,20 +81,37 @@ async fn join_within(tasks: Vec<JoinHandle<()>>, deadline: Duration) {
 }
 
 /// What `setup` installs on this machine.
-fn install_target(rt: &ModuleRuntime) -> Result<RuntimeTarget, AiSandboxError> {
+fn install_target(rt: &ModuleRuntime, cfg: &ModuleConfig) -> Result<RuntimeTarget, AiSandboxError> {
     // A test installs the release its pin names, and never from the network.
     #[cfg(test)]
     if let Some(pin) = rt.runtime.pin() {
+        if pin.binary_name == "sentrydarwin" {
+            return Ok(RuntimeTarget::MacOs {
+                repo: crate::installer::SENTRYDARWIN_REPO,
+                commit: crate::installer::SENTRYDARWIN_COMMIT,
+                url: cfg
+                    .macos_runtime_url
+                    .clone()
+                    .unwrap_or_else(|| "https://127.0.0.1:1/unused".to_string()),
+                sha256: pin.archive_sha256,
+                filename: pin.archive_name,
+            });
+        }
         return Ok(RuntimeTarget::Linux {
-            release: pin.release,
+            release: pin.release.leak(),
             url: "http://127.0.0.1:1/unused".to_string(),
-            sha256: pin.archive_sha256.clone().leak(),
-            filename: "gvisor.tar.bz2",
+            sha256: pin.archive_sha256.leak(),
+            filename: pin.archive_name,
         });
     }
     #[cfg(not(test))]
     let _ = rt;
-    runtime_target_for(std::env::consts::OS, std::env::consts::ARCH)
+    runtime_target_for_config(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        cfg.macos_runtime_url.as_deref(),
+        cfg.macos_runtime_sha256.as_deref(),
+    )
 }
 
 /// Installs the runtime and the agent wrappers, one install at a time. Without
@@ -103,10 +120,11 @@ async fn install_runtime(
     rt: &ModuleRuntime,
     force: bool,
 ) -> Result<RuntimeInstallStatus, AiSandboxError> {
-    repair_default_bin_dir(&rt.config, &rt.data_dir);
-    let bin_dir = runtime_bin_dir(rt);
-    let target = install_target(rt)?;
-    let asset_dir = rt.config.runtime_asset_dir.as_deref().map(PathBuf::from);
+    let cfg = rt.config.read().await.clone();
+    repair_default_bin_dir(&cfg, &rt.data_dir);
+    let bin_dir = bin_dir_of(&cfg, &rt.data_dir);
+    let target = install_target(rt, &cfg)?;
+    let asset_dir = cfg.runtime_asset_dir.as_deref().map(PathBuf::from);
     let held = Arc::new(Arc::clone(&rt.install_lock).lock_owned().await);
     if !force {
         // The same cached check that health and registrations use.
@@ -228,7 +246,13 @@ struct ModuleRuntime {
     /// Lets a test register this process as another user's.
     #[cfg(test)]
     any_pid_owner: std::sync::atomic::AtomicBool,
-    config: ModuleConfig,
+    config: RwLock<ModuleConfig>,
+    /// Raw bytes from the most recently accepted `host.config()`.
+    last_config_bytes: Mutex<Vec<u8>>,
+    /// Set when a hot-reloaded `host.config()` fails to parse/validate;
+    /// last-good config and policy remain live for running sandboxes while new
+    /// sandboxes are refused until valid config arrives.
+    config_error: Mutex<Option<String>>,
     data_dir: PathBuf,
     state: Mutex<CachedPolicyState>,
     /// Shared with the blocking tasks that do its file I/O.
@@ -247,6 +271,9 @@ struct ModuleRuntime {
     install_retry: Duration,
     /// Whether the installed runtime is the pinned one.
     runtime: RuntimeCheck,
+    /// Test-only runtime pin preserved across `sync_host_config` reloads.
+    #[cfg(test)]
+    test_pin: Option<crate::runtime_check::Pin>,
     /// The local policy and overlay files.
     local_files: LocalFiles,
     proxies: Mutex<HashMap<String, SandboxEgressProxy>>,
@@ -262,8 +289,9 @@ struct ModuleRuntime {
     audit_tx: Mutex<Option<mpsc::Sender<AuditEvent>>>,
     metrics: AiSandboxMetrics,
     host: Arc<dyn HostServices>,
-    /// True when this machine is governed by a managed policy.
-    managed: bool,
+    /// True when this machine is governed by a managed policy (monotonic: never
+    /// transitions back to `false`).
+    managed: AtomicBool,
     /// Set when policy state could not be read; new sandboxes are refused.
     state_error: Option<String>,
 }
@@ -337,7 +365,8 @@ impl Module for AiSandboxModule {
     }
 
     async fn init(&self, host: Arc<dyn HostServices>) -> Result<(), ModuleError> {
-        let config = ModuleConfig::from_bytes(&host.config())
+        let raw_config = host.config();
+        let config = ModuleConfig::from_bytes(&raw_config)
             .map_err(|e| ModuleError::new(format!("invalid config: {e}")))?;
         let data_dir = host.data_dir();
         std::fs::create_dir_all(&data_dir).map_err(|e| ModuleError::new(e.to_string()))?;
@@ -422,11 +451,12 @@ impl Module for AiSandboxModule {
             .set(inventory.running_count() as i64);
         metrics.audit_queue_depth.set(audit_queue.len() as i64);
 
-        let pin = compiled_pin();
+        let pin = compiled_pin_for(config.macos_runtime_sha256.as_deref());
         #[cfg(test)]
         let pin = self.test_pin.clone().or(pin);
         repair_default_bin_dir(&config, &data_dir);
-        let runtime = RuntimeCheck::new(bin_dir_of(&config, &data_dir), pin);
+        let runtime = RuntimeCheck::new(bin_dir_of(&config, &data_dir), None);
+        runtime.set_pin(pin).await;
 
         // Raises the descriptor limit now, before anything is served.
         #[cfg(any(unix, test))]
@@ -445,7 +475,11 @@ impl Module for AiSandboxModule {
             #[cfg(test)]
             any_pid_owner: Default::default(),
             runtime,
-            config,
+            #[cfg(test)]
+            test_pin: self.test_pin.clone(),
+            config: RwLock::new(config),
+            last_config_bytes: Mutex::new(raw_config),
+            config_error: Mutex::new(None),
             data_dir,
             state: Mutex::new(state),
             audit_dropped: audit_queue.drop_counter(),
@@ -465,7 +499,7 @@ impl Module for AiSandboxModule {
             audit_tx: Mutex::new(None),
             metrics,
             host,
-            managed,
+            managed: AtomicBool::new(managed),
             state_error,
         });
         let snap = build_policy_snapshot(&rt).await;
@@ -498,7 +532,8 @@ impl Module for AiSandboxModule {
         });
         self.tasks.lock().await.push(sink);
 
-        if rt.config.auto_install_runtime {
+        let cfg_snapshot = rt.config.read().await.clone();
+        if cfg_snapshot.auto_install_runtime {
             let install_rt = Arc::clone(&rt);
             let install_cancel = cancel.clone();
             let task = tokio::spawn(async move {
@@ -523,7 +558,7 @@ impl Module for AiSandboxModule {
         #[cfg(unix)]
         {
             set_ipc_error(&rt, None);
-            match bind_ipc_socket(&rt.config) {
+            match bind_ipc_socket(&cfg_snapshot) {
                 Ok(mut server) => {
                     server.limit_descriptors(Arc::clone(&rt.budget));
                     let ipc_rt = Arc::clone(&rt);
@@ -578,6 +613,7 @@ impl Module for AiSandboxModule {
         let rt = self.rt()?;
         // Built before the locks below: it takes the same ones.
         let snap = build_policy_snapshot(rt).await;
+        let cfg = rt.config.read().await.clone();
         // Read and release the queue first: it may be waiting on the disk.
         let depth = rt.audit_queue.lock().await.len();
         let dropped = rt.audit_dropped.load(Ordering::Relaxed);
@@ -592,7 +628,7 @@ impl Module for AiSandboxModule {
         }
         detail.insert(
             "plugins_enabled".to_string(),
-            (rt.config.plugins_enabled && flags.plugins).to_string(),
+            (cfg.plugins_enabled && flags.plugins).to_string(),
         );
         let plugin_warnings = rt.plugins.lock().await.warnings();
         if !plugin_warnings.is_empty() {
@@ -600,7 +636,7 @@ impl Module for AiSandboxModule {
         }
         detail.insert(
             "mcp_isolation_mode".to_string(),
-            format!("{:?}", rt.config.mcp_isolation_mode).to_lowercase(),
+            format!("{:?}", cfg.mcp_isolation_mode).to_lowercase(),
         );
         detail.insert(
             "gvisor_installed".to_string(),
@@ -632,7 +668,7 @@ impl Module for AiSandboxModule {
         if rt.audit_loss_unknown {
             detail.insert("audit_loss_unknown".to_string(), "true".to_string());
         }
-        if let Some(etag) = rt.config.policy_etag.as_ref().or(st.policy_etag.as_ref()) {
+        if let Some(etag) = cfg.policy_etag.as_ref().or(st.policy_etag.as_ref()) {
             detail.insert("applied_policy_etag".to_string(), etag.clone());
         }
 
@@ -913,7 +949,7 @@ impl Module for AiSandboxModule {
                     }
                     "check" => {
                         let mut issues = Vec::new();
-                        let paths = rt.config.local_overlays.clone();
+                        let paths = rt.config.read().await.local_overlays.clone();
                         let contents = rt.local_files.read(paths.clone()).await;
                         for (path_str, content) in paths.iter().zip(contents) {
                             match content {
@@ -1009,7 +1045,7 @@ impl Module for AiSandboxModule {
                 // uninstall outright rather than trusting any daemon-group
                 // member. Lifting this needs the SDK to pass the peer uid.
                 // Unreadable state may be hiding a managed machine.
-                if rt.managed || rt.state_error.is_some() {
+                if rt.managed.load(Ordering::SeqCst) || rt.state_error.is_some() {
                     return Err(ModuleError::new(
                         "uninstall is refused on a managed machine: an administrator must \
                          remove the managed policy first (dispatch has no caller identity)",
@@ -1026,7 +1062,8 @@ impl Module for AiSandboxModule {
                 };
                 // Removed while the module still runs, so that a failure does
                 // not cost the sandboxes their proxies.
-                let removed = remove_runtime(rt);
+                let cfg = rt.config.read().await.clone();
+                let removed = remove_runtime(&cfg, &rt.data_dir);
                 if removed.is_ok() {
                     let _ = self.stop().await;
                 }
@@ -1041,7 +1078,8 @@ impl Module for AiSandboxModule {
             "plugin" => {
                 let sub = path.get(1).map(String::as_str).unwrap_or("list");
                 let flags = current_flags(rt);
-                let plugins_allowed = rt.config.plugins_enabled && flags.plugins;
+                let cfg = rt.config.read().await.clone();
+                let plugins_allowed = cfg.plugins_enabled && flags.plugins;
                 match sub {
                     "list" => {
                         let reg = rt.plugins.lock().await;
@@ -1074,7 +1112,7 @@ impl Module for AiSandboxModule {
                                 manifest.name
                             )));
                         }
-                        if let Some(allowlist) = &rt.config.allowed_plugins
+                        if let Some(allowlist) = &cfg.allowed_plugins
                             && !allowlist.iter().any(|a| a == &manifest.name)
                         {
                             return Err(ModuleError::new(format!(
@@ -1107,7 +1145,7 @@ impl Module for AiSandboxModule {
                             ));
                         }
                         if enable
-                            && let Some(allowlist) = &rt.config.allowed_plugins
+                            && let Some(allowlist) = &cfg.allowed_plugins
                             && !allowlist.iter().any(|a| a == name)
                         {
                             return Err(ModuleError::new(format!(
@@ -1166,17 +1204,17 @@ impl Module for AiSandboxModule {
             "harness" => {
                 let sub = path.get(1).map(String::as_str).unwrap_or("list");
                 let flags = current_flags(rt);
+                let cfg = rt.config.read().await.clone();
                 match sub {
                     "list" => {
                         let snap = build_policy_snapshot(rt).await;
                         let reg = rt.plugins.lock().await;
                         // A managed machine runs no harness whose origin
                         // cannot be verified, and none can be yet.
-                        let base = if rt.config.plugins_enabled && flags.plugins && !snap.managed {
+                        let base = if cfg.plugins_enabled && flags.plugins && !snap.managed {
                             reg.build_harness_registry(|plugin| {
                                 managed_allows(&snap, &snap.policy.plugins, plugin)
-                                    && rt
-                                        .config
+                                    && cfg
                                         .allowed_plugins
                                         .as_ref()
                                         .is_none_or(|l| l.iter().any(|a| a == plugin))
@@ -1187,7 +1225,7 @@ impl Module for AiSandboxModule {
                         let harnesses: Vec<_> = base
                             .list()
                             .into_iter()
-                            .filter(|h| !rt.config.disabled_harnesses.contains(&h.name))
+                            .filter(|h| !cfg.disabled_harnesses.contains(&h.name))
                             .filter(|h| managed_allows(&snap, &snap.policy.harnesses, &h.name))
                             .collect();
                         let json = serde_json::to_vec_pretty(&harnesses)
@@ -1205,15 +1243,16 @@ impl Module for AiSandboxModule {
             }
             "flags" => {
                 let flags = current_flags(rt);
+                let cfg = rt.config.read().await.clone();
                 let payload = serde_json::json!({
                     "flags": flags,
                     "kill_switches": flags.as_map(),
                     "hub_config": {
-                        "plugins_enabled": rt.config.plugins_enabled,
-                        "allowed_plugins": rt.config.allowed_plugins,
-                        "disabled_harnesses": rt.config.disabled_harnesses,
-                        "mcp_isolation_mode": rt.config.mcp_isolation_mode,
-                        "auto_install_runtime": rt.config.auto_install_runtime,
+                        "plugins_enabled": cfg.plugins_enabled,
+                        "allowed_plugins": cfg.allowed_plugins,
+                        "disabled_harnesses": cfg.disabled_harnesses,
+                        "mcp_isolation_mode": cfg.mcp_isolation_mode,
+                        "auto_install_runtime": cfg.auto_install_runtime,
                     }
                 });
                 let json = serde_json::to_vec_pretty(&payload)
@@ -1226,7 +1265,12 @@ impl Module for AiSandboxModule {
             }
             "broker" => {
                 let snap = build_policy_snapshot(rt).await;
-                let broker = CoreSystemBroker::with_default_grants(snap.policy);
+                let macos_pinned = {
+                    let cfg = rt.config.read().await;
+                    cfg.macos_runtime_sha256.is_some() && cfg.macos_runtime_url.is_some()
+                };
+                let broker =
+                    CoreSystemBroker::with_default_grants_and_pin(snap.policy, macos_pinned);
                 let caps = broker.capabilities();
                 let json = serde_json::to_vec_pretty(&caps)
                     .map_err(|e| ModuleError::new(e.to_string()))?;
@@ -1303,6 +1347,67 @@ async fn reap_ended(rt: &ModuleRuntime) {
     rt.metrics.running_sandboxes.set(inv.running_count() as i64);
 }
 
+/// Re-reads `host.config()` and hot-reloads valid changes without dropping
+/// managed mode or disrupting running sandboxes.
+///
+/// On parse/validation failure, keeps the last-good config and policy covering
+/// running sandboxes and sets `config_error` so new sandboxes are refused until
+/// valid config arrives.
+async fn sync_host_config(rt: &ModuleRuntime) {
+    let raw = rt.host.config();
+    let mut last = rt.last_config_bytes.lock().await;
+    if *last == raw && rt.config_error.lock().await.is_none() {
+        return;
+    }
+    match ModuleConfig::from_bytes(&raw) {
+        Ok(new_cfg) => {
+            let becomes_managed = new_cfg.policy.is_some() || new_cfg.mode == SandboxMode::Managed;
+            let already_managed = rt.managed.load(Ordering::SeqCst);
+            let now_managed = already_managed || becomes_managed;
+            if becomes_managed && !already_managed {
+                if let Err(e) = rt.host.secrets().set(MANAGED_MARKER_KEY, b"1").await {
+                    *rt.config_error.lock().await =
+                        Some(format!("failed to store managed marker: {e}"));
+                    return;
+                }
+                rt.managed.store(true, Ordering::SeqCst);
+            }
+            if now_managed && rt.state_error.is_none() {
+                let mut st = rt.state.lock().await;
+                if let Some(input) = new_cfg.policy.clone()
+                    && let Ok(policy) = compile_policy_input(input)
+                {
+                    st.policy = Some(policy);
+                    st.policy_etag = new_cfg.policy_etag.clone();
+                }
+                st.managed = true;
+                if let Err(e) = st.save(&rt.data_dir) {
+                    *rt.config_error.lock().await =
+                        Some(format!("failed to persist managed policy state: {e}"));
+                    return;
+                }
+            }
+            let new_pin = compiled_pin_for(new_cfg.macos_runtime_sha256.as_deref());
+            #[cfg(test)]
+            let new_pin = rt.test_pin.clone().or(new_pin);
+            *rt.config.write().await = new_cfg;
+            *rt.config_error.lock().await = None;
+            *last = raw;
+            drop(last);
+            rt.runtime.set_pin(new_pin).await;
+            let snap = build_policy_snapshot(rt).await;
+            *rt.shared_policy.write().await = snap.policy;
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "reloaded module config invalid; keeping last-good policy for running sandboxes"
+            );
+            *rt.config_error.lock().await = Some(format!("reloaded config invalid: {e}"));
+        }
+    }
+}
+
 /// Keeps the live proxies' policy current until `cancel`.
 async fn refresh_policy(rt: Arc<ModuleRuntime>, cancel: CancellationToken) {
     loop {
@@ -1311,6 +1416,7 @@ async fn refresh_policy(rt: Arc<ModuleRuntime>, cancel: CancellationToken) {
             _ = tokio::time::sleep(POLICY_REFRESH_INTERVAL) => {}
         }
         reap_ended(&rt).await;
+        sync_host_config(&rt).await;
         // Also with no proxy, so that a broken file's grace runs from when it
         // broke and not from when a sandbox next starts.
         let snapshot = build_policy_snapshot(&rt).await;
@@ -1362,7 +1468,21 @@ impl IpcHandler for RuntimeIpcHandler {
 
     async fn handle(&self, peer_uid: u32, req: IpcRequest) -> IpcResponse {
         match req {
-            IpcRequest::GetPolicy => {
+            IpcRequest::Ping => {
+                let active_sandboxes = self.rt.inventory.lock().await.active_count(peer_uid);
+                let cfg_etag = self.rt.config.read().await.policy_etag.clone();
+                let st_etag = self.rt.state.lock().await.policy_etag.clone();
+                IpcResponse::Pong {
+                    version: MODULE_VERSION.to_string(),
+                    pid: std::process::id(),
+                    active_sandboxes,
+                    managed: self.rt.managed.load(Ordering::SeqCst),
+                    runtime_installed: self.rt.runtime.last().installed,
+                    policy_etag: cfg_etag.or(st_etag),
+                }
+            }
+            IpcRequest::GetPolicy | IpcRequest::ReloadPolicy => {
+                sync_host_config(&self.rt).await;
                 let mut snapshot = build_policy_snapshot(&self.rt).await;
                 *self.rt.shared_policy.write().await = snapshot.policy.clone();
                 {
@@ -1375,11 +1495,93 @@ impl IpcHandler for RuntimeIpcHandler {
                     snapshot: Box::new(snapshot),
                 }
             }
+            IpcRequest::ListSandboxes => {
+                reap_ended(&self.rt).await;
+                let sandboxes = self.rt.inventory.lock().await.list_for_uid(peer_uid);
+                IpcResponse::SandboxList { sandboxes }
+            }
+            IpcRequest::StopSandbox { sandbox_id } => {
+                if !crate::policy::validate_sandbox_id(&sandbox_id) {
+                    return IpcResponse::Error {
+                        message: "invalid sandbox_id".to_string(),
+                    };
+                }
+                let mut proxies = self.rt.proxies.lock().await;
+                let mut inv = self.rt.inventory.lock().await;
+                if !inv.is_owned_by(&sandbox_id, peer_uid) {
+                    return IpcResponse::Error {
+                        message: "sandbox is not owned by this peer".to_string(),
+                    };
+                }
+                if !inv.begin_stop(&sandbox_id) {
+                    if let Some(proxy) = proxies.remove(&sandbox_id) {
+                        proxy.stop();
+                    }
+                    return IpcResponse::Error {
+                        message: format!("sandbox {sandbox_id} is not running"),
+                    };
+                }
+                if let Err(e) = inv.save(&self.rt.data_dir) {
+                    return IpcResponse::Error {
+                        message: format!("failed to persist sandbox record: {e}"),
+                    };
+                }
+                if let Some(proxy) = proxies.remove(&sandbox_id) {
+                    proxy.stop();
+                }
+                self.rt
+                    .metrics
+                    .running_sandboxes
+                    .set(inv.running_count() as i64);
+                IpcResponse::OK
+            }
+            IpcRequest::CleanSandboxes { all, max_age_secs } => {
+                reap_ended(&self.rt).await;
+                let now_secs = SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs() as i64);
+                let mut inv = self.rt.inventory.lock().await;
+                let (examined, cleaned, skipped) =
+                    inv.clean_for_uid(peer_uid, all, max_age_secs, now_secs);
+                if cleaned > 0
+                    && let Err(e) = inv.save(&self.rt.data_dir)
+                {
+                    return IpcResponse::Error {
+                        message: format!("failed to persist sandbox record: {e}"),
+                    };
+                }
+                IpcResponse::CleanReport {
+                    examined,
+                    cleaned,
+                    skipped,
+                }
+            }
+            IpcRequest::GetAuditEvents { sandbox_id, limit } => {
+                if let Some(ref sid) = sandbox_id
+                    && !crate::policy::validate_sandbox_id(sid)
+                {
+                    return IpcResponse::Error {
+                        message: "invalid sandbox_id".to_string(),
+                    };
+                }
+                let events = self.rt.audit_queue.lock().await.recent_for_uid(
+                    peer_uid,
+                    sandbox_id.as_deref(),
+                    limit,
+                );
+                IpcResponse::AuditList { events }
+            }
             IpcRequest::RegisterSandbox {
                 sandbox_id,
                 agent,
                 started_at,
                 pid,
+                name,
+                workdir,
+                orca,
+                gshell_version,
+                guest_fingerprint,
+                features,
             } => {
                 // The reserved id labels failed-login events.
                 if !crate::policy::validate_sandbox_id(&sandbox_id)
@@ -1436,6 +1638,7 @@ impl IpcHandler for RuntimeIpcHandler {
                 {
                     return IpcResponse::Error { message };
                 }
+                sync_host_config(&self.rt).await;
                 let snap = build_policy_snapshot(&self.rt).await;
                 if !snap.allow_new_sandboxes {
                     return IpcResponse::Error {
@@ -1447,6 +1650,8 @@ impl IpcHandler for RuntimeIpcHandler {
                 let disabled = self
                     .rt
                     .config
+                    .read()
+                    .await
                     .disabled_harnesses
                     .iter()
                     .any(|d| d.eq_ignore_ascii_case(&agent));
@@ -1526,6 +1731,12 @@ impl IpcHandler for RuntimeIpcHandler {
                         boot_id: current_boot_id(),
                         pid_seen: true,
                         pid_started,
+                        name,
+                        workdir,
+                        orca,
+                        gshell_version,
+                        guest_fingerprint,
+                        features,
                     });
                     if let Err(e) = inv.save(&self.rt.data_dir) {
                         proxy.stop();
@@ -1653,7 +1864,12 @@ impl IpcHandler for RuntimeIpcHandler {
             }
             IpcRequest::BrokerCall { request } => {
                 let snap = build_policy_snapshot(&self.rt).await;
-                let broker = CoreSystemBroker::with_default_grants(snap.policy);
+                let macos_pinned = {
+                    let cfg = self.rt.config.read().await;
+                    cfg.macos_runtime_sha256.is_some() && cfg.macos_runtime_url.is_some()
+                };
+                let broker =
+                    CoreSystemBroker::with_default_grants_and_pin(snap.policy, macos_pinned);
                 // Never trust a caller-supplied module name over the user UDS.
                 match broker.execute(MODULE_NAME, request).await {
                     Ok(response) => IpcResponse::Broker { response },
@@ -1699,11 +1915,11 @@ impl IpcHandler for RuntimeIpcHandler {
                             .unwrap_or_else(|| "new sandboxes refused".to_string()),
                     };
                 }
+                let cfg_mode = self.rt.config.read().await.mcp_isolation_mode;
                 // The kill switch never weakens a managed machine.
                 let effective_mode = if !flags.mcp_isolation && !managed {
                     crate::plugins::McpIsolationMode::Host
-                } else if self.rt.config.mcp_isolation_mode == crate::plugins::McpIsolationMode::Os
-                {
+                } else if cfg_mode == crate::plugins::McpIsolationMode::Os {
                     crate::plugins::McpIsolationMode::Os
                 } else {
                     mode
@@ -1888,7 +2104,11 @@ fn managed_allows(snap: &PolicySnapshot, allowed: &[String], name: &str) -> bool
 }
 
 async fn build_policy_snapshot(rt: &ModuleRuntime) -> PolicySnapshot {
-    // Acquire state and inventory sequentially (never nested) to prevent deadlocks.
+    // Acquire config, config_error, state, and inventory sequentially (never nested)
+    // to prevent deadlocks.
+    let cfg = rt.config.read().await.clone();
+    let config_error = rt.config_error.lock().await.clone();
+    let managed = rt.managed.load(Ordering::SeqCst);
     let st_snap = {
         let st = rt.state.lock().await;
         st.clone()
@@ -1897,6 +2117,16 @@ async fn build_policy_snapshot(rt: &ModuleRuntime) -> PolicySnapshot {
         let inv = rt.inventory.lock().await;
         inv.list()
     };
+    let flags = current_flags(rt);
+    let rt_status = rt.runtime.last();
+    let runtime_path = if rt_status.installed {
+        current_runtime_path(&bin_dir_of(&cfg, &rt.data_dir), &rt_status.binary_name)
+            .map(|p| p.display().to_string())
+    } else {
+        None
+    };
+    let daemon_version = MODULE_VERSION.to_string();
+    let daemon_pid = std::process::id();
 
     let mut stop_ids = std::collections::BTreeSet::new();
     for rec in inv_items {
@@ -1905,34 +2135,55 @@ async fn build_policy_snapshot(rt: &ModuleRuntime) -> PolicySnapshot {
         }
     }
 
-    if let Some(err) = &rt.state_error {
-        return PolicySnapshot {
-            policy: EffectivePolicy::default(),
-            etag: None,
-            managed: true,
-            allow_new_sandboxes: false,
-            deny_reason: Some(format!("{err}; refusing new sandboxes")),
-            stop_sandbox_ids: stop_ids.into_iter().collect(),
-        };
+    let make_snap = |policy, etag, is_managed, allow_new_sandboxes, deny_reason| PolicySnapshot {
+        policy,
+        etag,
+        managed: is_managed,
+        allow_new_sandboxes,
+        deny_reason,
+        stop_sandbox_ids: stop_ids.into_iter().collect(),
+        flags: flags.clone(),
+        runtime_path,
+        daemon_version,
+        daemon_pid,
+    };
+
+    if let Some(err) = config_error {
+        let last_good = rt.shared_policy.read().await.clone();
+        return make_snap(
+            last_good,
+            cfg.policy_etag.clone().or(st_snap.policy_etag.clone()),
+            managed,
+            false,
+            Some(format!("{err}; refusing new sandboxes")),
+        );
     }
-    if rt.managed && rt.config.mode == SandboxMode::Unmanaged {
+
+    if let Some(err) = &rt.state_error {
+        return make_snap(
+            EffectivePolicy::default(),
+            None,
+            true,
+            false,
+            Some(format!("{err}; refusing new sandboxes")),
+        );
+    }
+    if managed && cfg.mode == SandboxMode::Unmanaged {
         // Deny all: the persisted policy predates the local overlays.
-        return PolicySnapshot {
-            policy: EffectivePolicy::default(),
-            etag: None,
-            managed: true,
-            allow_new_sandboxes: false,
-            deny_reason: Some(
+        return make_snap(
+            EffectivePolicy::default(),
+            None,
+            true,
+            false,
+            Some(
                 "mode is unmanaged but this machine is under a managed policy; refusing new sandboxes"
                     .to_string(),
             ),
-            stop_sandbox_ids: stop_ids.into_iter().collect(),
-        };
+        );
     }
-    if !rt.managed {
-        let flags = current_flags(rt);
-        let local = rt.config.local_policy_path.as_ref();
-        let paths = local.into_iter().chain(&rt.config.local_overlays);
+    if !managed {
+        let local = cfg.local_policy_path.as_ref();
+        let paths = local.into_iter().chain(&cfg.local_overlays);
         let mut contents = rt.local_files.read(paths.clone().cloned().collect()).await;
         // Unmanaged only: a managed machine fails closed at once.
         for (path, content) in paths.zip(&mut contents) {
@@ -1951,14 +2202,13 @@ async fn build_policy_snapshot(rt: &ModuleRuntime) -> PolicySnapshot {
             match next().and_then(|raw| compile_unmanaged_policy(&raw)) {
                 Ok(p) => p,
                 Err(err) => {
-                    return PolicySnapshot {
-                        policy: EffectivePolicy::default(),
-                        etag: None,
-                        managed: false,
-                        allow_new_sandboxes: false,
-                        deny_reason: Some(format!("local policy '{path}' invalid: {err}")),
-                        stop_sandbox_ids: stop_ids.into_iter().collect(),
-                    };
+                    return make_snap(
+                        EffectivePolicy::default(),
+                        None,
+                        false,
+                        false,
+                        Some(format!("local policy '{path}' invalid: {err}")),
+                    );
                 }
             }
         } else {
@@ -1967,45 +2217,34 @@ async fn build_policy_snapshot(rt: &ModuleRuntime) -> PolicySnapshot {
         policy.gvisor.enforce_tls_sni = flags.sni_check;
         policy.gvisor.enforce_binary_identity = flags.binary_check;
         policy.gvisor.guest_landlock = flags.guest_landlock;
-        for ov in &rt.config.local_overlays {
+        for ov in &cfg.local_overlays {
             match next().and_then(|raw| apply_managed_overlay(&policy, &raw)) {
                 Ok(merged) => policy = merged,
                 Err(err) => {
-                    return PolicySnapshot {
-                        policy: EffectivePolicy::default(),
-                        etag: None,
-                        managed: false,
-                        allow_new_sandboxes: false,
-                        deny_reason: Some(format!("overlay '{ov}' rejected: {err}")),
-                        stop_sandbox_ids: stop_ids.into_iter().collect(),
-                    };
+                    return make_snap(
+                        EffectivePolicy::default(),
+                        None,
+                        false,
+                        false,
+                        Some(format!("overlay '{ov}' rejected: {err}")),
+                    );
                 }
             }
         }
-        return PolicySnapshot {
-            policy,
-            etag: None,
-            managed: false,
-            allow_new_sandboxes: true,
-            deny_reason: None,
-            stop_sandbox_ids: stop_ids.into_iter().collect(),
-        };
+        return make_snap(policy, None, false, true, None);
     }
 
     // Managed: the config policy is authoritative. With none, deny all: the
     // persisted policy predates overlays that an emptied config no longer
     // lists, so serving it could widen access.
-    let Some(input) = &rt.config.policy else {
-        return PolicySnapshot {
-            policy: EffectivePolicy::default(),
-            etag: None,
-            managed: true,
-            allow_new_sandboxes: false,
-            deny_reason: Some(
-                "managed policy missing from module config; refusing new sandboxes".to_string(),
-            ),
-            stop_sandbox_ids: stop_ids.into_iter().collect(),
-        };
+    let Some(input) = &cfg.policy else {
+        return make_snap(
+            EffectivePolicy::default(),
+            None,
+            true,
+            false,
+            Some("managed policy missing from module config; refusing new sandboxes".to_string()),
+        );
     };
     // An unusable policy keeps the last good one (plus the configured
     // overlays) covering sandboxes that are already running.
@@ -2018,8 +2257,8 @@ async fn build_policy_snapshot(rt: &ModuleRuntime) -> PolicySnapshot {
         ),
     };
 
-    let overlays = rt.local_files.read(rt.config.local_overlays.clone()).await;
-    for (ov, content) in rt.config.local_overlays.iter().zip(overlays) {
+    let overlays = rt.local_files.read(cfg.local_overlays.clone()).await;
+    for (ov, content) in cfg.local_overlays.iter().zip(overlays) {
         match content
             .map_err(AiSandboxError::Policy)
             .and_then(|raw| apply_managed_overlay(&policy, &raw))
@@ -2038,18 +2277,8 @@ async fn build_policy_snapshot(rt: &ModuleRuntime) -> PolicySnapshot {
         }
     }
 
-    PolicySnapshot {
-        policy,
-        etag: rt
-            .config
-            .policy_etag
-            .clone()
-            .or(st_snap.policy_etag.clone()),
-        managed: true,
-        allow_new_sandboxes: allow_new,
-        deny_reason,
-        stop_sandbox_ids: stop_ids.into_iter().collect(),
-    }
+    let etag = cfg.policy_etag.clone().or(st_snap.policy_etag.clone());
+    make_snap(policy, etag, true, allow_new, deny_reason)
 }
 
 fn current_flags(rt: &ModuleRuntime) -> ResolvedFlags {
@@ -2058,10 +2287,10 @@ fn current_flags(rt: &ModuleRuntime) -> ResolvedFlags {
 
 /// Removes the runtime, and the directory if it was this module that chose it
 /// and nothing else is in it. Callers hold the install lock.
-fn remove_runtime(rt: &ModuleRuntime) -> Result<(), ModuleError> {
-    let dir = runtime_bin_dir(rt);
+fn remove_runtime(cfg: &ModuleConfig, data_dir: &std::path::Path) -> Result<(), ModuleError> {
+    let dir = bin_dir_of(cfg, data_dir);
     uninstall_runtime(&dir).map_err(|e| ModuleError::new(e.to_string()))?;
-    if rt.config.runtime_bin_dir.is_none()
+    if cfg.runtime_bin_dir.is_none()
         && let Err(e) = std::fs::remove_dir(&dir)
         && !matches!(
             e.kind(),
@@ -2085,10 +2314,6 @@ fn repair_default_bin_dir(config: &ModuleConfig, data_dir: &std::path::Path) {
         // The runtime check refuses the directory and says why.
         tracing::warn!(error = %err, "cannot repair the runtime directory");
     }
-}
-
-fn runtime_bin_dir(rt: &ModuleRuntime) -> PathBuf {
-    bin_dir_of(&rt.config, &rt.data_dir)
 }
 
 fn bin_dir_of(config: &ModuleConfig, data_dir: &std::path::Path) -> PathBuf {
@@ -2411,6 +2636,12 @@ policy:
                     agent: "claude".to_string(),
                     started_at: "2026-12-26T10:00:00Z".to_string(),
                     pid: Some(std::process::id()),
+                    name: None,
+                    workdir: None,
+                    orca: None,
+                    gshell_version: None,
+                    guest_fingerprint: None,
+                    features: Vec::new(),
                 },
             )
             .await;
@@ -2457,6 +2688,12 @@ policy:
                     agent: "claude".to_string(),
                     started_at: "2026-12-26T10:00:00Z".to_string(),
                     pid: Some(std::process::id()),
+                    name: None,
+                    workdir: None,
+                    orca: None,
+                    gshell_version: None,
+                    guest_fingerprint: None,
+                    features: Vec::new(),
                 },
             )
         };
@@ -2562,6 +2799,12 @@ policy:
                     agent: "claude".to_string(),
                     started_at: "2026-12-26T10:00:00Z".to_string(),
                     pid: Some(std::process::id()),
+                    name: None,
+                    workdir: None,
+                    orca: None,
+                    gshell_version: None,
+                    guest_fingerprint: None,
+                    features: Vec::new(),
                 },
             )
             .await;
@@ -2827,6 +3070,12 @@ policy:
                     agent: "claude".to_string(),
                     started_at: "2026-12-26T10:00:00Z".to_string(),
                     pid: Some(std::process::id()),
+                    name: None,
+                    workdir: None,
+                    orca: None,
+                    gshell_version: None,
+                    guest_fingerprint: None,
+                    features: Vec::new(),
                 },
             )
             .await;
@@ -3120,6 +3369,12 @@ policy:
             agent: agent.to_string(),
             started_at: "2026-12-26T10:00:00Z".to_string(),
             pid: Some(std::process::id()),
+            name: None,
+            workdir: None,
+            orca: None,
+            gshell_version: None,
+            guest_fingerprint: None,
+            features: Vec::new(),
         }
     }
 
@@ -4113,6 +4368,12 @@ policy:
             agent: "claude".to_string(),
             started_at: "2026-12-26T10:00:00Z".to_string(),
             pid: Some(pid),
+            name: None,
+            workdir: None,
+            orca: None,
+            gshell_version: None,
+            guest_fingerprint: None,
+            features: Vec::new(),
         }
     }
 
@@ -4198,6 +4459,12 @@ policy:
             agent: "claude".to_string(),
             started_at: "2026-12-26T10:00:00Z".to_string(),
             pid,
+            name: None,
+            workdir: None,
+            orca: None,
+            gshell_version: None,
+            guest_fingerprint: None,
+            features: Vec::new(),
         };
         proxy_of(ipc(&module, register("s-alive", "claude")).await);
         for n in 1..MAX_SANDBOXES_PER_UID {
@@ -4267,6 +4534,12 @@ policy:
                     agent: "claude".to_string(),
                     started_at: "2026-12-26T10:00:00Z".to_string(),
                     pid,
+                    name: None,
+                    workdir: None,
+                    orca: None,
+                    gshell_version: None,
+                    guest_fingerprint: None,
+                    features: Vec::new(),
                 },
             )
             .await;
@@ -4430,10 +4703,10 @@ policy:
         let archive = pack(RUNSC);
         std::fs::write(assets.join("gvisor.tar.bz2"), &archive).unwrap();
         let mut module = AiSandboxModule::new();
-        module.test_pin = Some(crate::runtime_check::Pin {
-            release: "release-test",
-            archive_sha256: file_sha256(&assets.join("gvisor.tar.bz2")).unwrap(),
-        });
+        module.test_pin = Some(crate::runtime_check::Pin::linux(
+            "release-test",
+            file_sha256(&assets.join("gvisor.tar.bz2")).unwrap(),
+        ));
         let config = format!(
             "runtime_asset_dir: {}\nauto_install_runtime: false\n",
             yaml_path(&assets)
@@ -4551,10 +4824,10 @@ policy:
         let at = assets.join("gvisor.tar.bz2");
         std::fs::write(&at, &archive).unwrap();
         let mut module = AiSandboxModule::new();
-        module.test_pin = Some(crate::runtime_check::Pin {
-            release: "release-test",
-            archive_sha256: file_sha256(&at).unwrap(),
-        });
+        module.test_pin = Some(crate::runtime_check::Pin::linux(
+            "release-test",
+            file_sha256(&at).unwrap(),
+        ));
         module.test_retry = Some(Duration::from_millis(50));
         std::fs::remove_file(&at).unwrap();
         let config = format!(
@@ -4706,6 +4979,12 @@ policy:
                     agent: "claude".to_string(),
                     started_at: started_at.to_string(),
                     pid: Some(std::process::id()),
+                    name: None,
+                    workdir: None,
+                    orca: None,
+                    gshell_version: None,
+                    guest_fingerprint: None,
+                    features: Vec::new(),
                 },
             )
             .await;
@@ -5248,5 +5527,305 @@ policy:
             module.stop().await.unwrap();
         }
         assert!(dir.path().join("audit_meta.json.corrupt").exists());
+    }
+
+    struct DynamicConfigHost {
+        inner: Arc<TestHost>,
+        config: StdMutex<Vec<u8>>,
+    }
+
+    impl HostServices for DynamicConfigHost {
+        fn logger(&self) -> Arc<dyn Logger> {
+            self.inner.logger()
+        }
+        fn secrets(&self) -> Arc<dyn SecretStore> {
+            self.inner.secrets()
+        }
+        fn license(&self) -> Arc<dyn penguin_sdk::LicenseChecker> {
+            self.inner.license()
+        }
+        fn metrics(&self) -> Arc<dyn Metrics> {
+            self.inner.metrics()
+        }
+        fn config(&self) -> Vec<u8> {
+            self.config.lock().unwrap().clone()
+        }
+        fn data_dir(&self) -> PathBuf {
+            self.inner.data_dir()
+        }
+        fn events(&self) -> Arc<dyn EventSink> {
+            self.inner.events()
+        }
+    }
+
+    #[tokio::test]
+    async fn live_config_hot_reload_updates_policy_and_fails_safe_on_bad_config() {
+        let dir = TempDir::new().unwrap();
+        let secrets = Arc::new(TestSecrets::default());
+        let host = Arc::new(DynamicConfigHost {
+            inner: host_with(&dir, &secrets, ""),
+            config: StdMutex::new(
+                "policy:\n  version: 1\n  network:\n    endpoints:\n      - host: first.example\n        port: 443\n  harnesses: [claude, hermes]\n"
+                    .as_bytes()
+                    .to_vec(),
+            ),
+        });
+        let module = test_module(&dir);
+        module
+            .init(Arc::clone(&host) as Arc<dyn HostServices>)
+            .await
+            .unwrap();
+        // Verify runtime check populates snapshot runtime_path.
+        assert!(module.rt().unwrap().runtime.check().await.installed);
+
+        let IpcResponse::Policy { snapshot } = ipc(&module, IpcRequest::GetPolicy).await else {
+            panic!("expected policy");
+        };
+        assert!(snapshot.managed);
+        assert!(snapshot.allow_new_sandboxes);
+        assert_eq!(snapshot.daemon_version, MODULE_VERSION);
+        assert_eq!(snapshot.daemon_pid, std::process::id());
+        assert_eq!(
+            snapshot.runtime_path.as_deref(),
+            Some(
+                dir.path()
+                    .join("bin/current/runsc")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+        assert_eq!(snapshot.policy.network.endpoints[0].host, "first.example");
+
+        // 1. Valid hot-reload updates policy and etag.
+        let etag = "cd".repeat(32);
+        let second_cfg = format!(
+            "policy_etag: {etag}\npolicy:\n  version: 1\n  network:\n    endpoints:\n      - host: second.example\n        port: 443\n  harnesses: [claude]\n"
+        );
+        *host.config.lock().unwrap() = second_cfg.as_bytes().to_vec();
+        let IpcResponse::Policy { snapshot: snap2 } = ipc(&module, IpcRequest::ReloadPolicy).await
+        else {
+            panic!("expected policy");
+        };
+        assert!(snap2.allow_new_sandboxes);
+        assert_eq!(snap2.etag.as_deref(), Some(etag.as_str()));
+        assert_eq!(snap2.policy.network.endpoints[0].host, "second.example");
+
+        // 2. Invalid reload keeps last-good policy for running sandboxes and refuses new ones.
+        *host.config.lock().unwrap() = b"policy:\n  version: 99\n".to_vec();
+        let IpcResponse::Policy { snapshot: snap_bad } =
+            ipc(&module, IpcRequest::ReloadPolicy).await
+        else {
+            panic!("expected policy");
+        };
+        assert!(!snap_bad.allow_new_sandboxes);
+        assert!(
+            snap_bad
+                .deny_reason
+                .unwrap()
+                .contains("reloaded config invalid")
+        );
+        assert_eq!(snap_bad.policy.network.endpoints[0].host, "second.example");
+        assert!(matches!(
+            ipc(&module, register("s-refused", "claude")).await,
+            IpcResponse::Error { .. }
+        ));
+
+        // 3. Reverting to valid config clears config_error.
+        *host.config.lock().unwrap() = second_cfg.as_bytes().to_vec();
+        let IpcResponse::Policy {
+            snapshot: snap_recovered,
+        } = ipc(&module, IpcRequest::ReloadPolicy).await
+        else {
+            panic!("expected policy");
+        };
+        assert!(snap_recovered.allow_new_sandboxes);
+        assert!(snap_recovered.deny_reason.is_none());
+
+        // 4. Clearing policy never un-manages the machine.
+        host.config.lock().unwrap().clear();
+        let IpcResponse::Policy {
+            snapshot: snap_empty,
+        } = ipc(&module, IpcRequest::ReloadPolicy).await
+        else {
+            panic!("expected policy");
+        };
+        assert!(snap_empty.managed);
+        assert!(!snap_empty.allow_new_sandboxes);
+    }
+
+    #[tokio::test]
+    async fn ipc_ping_list_stop_clean_and_audit_enforce_uid_isolation() {
+        let dir = TempDir::new().unwrap();
+        let module = module_with(&dir, &Arc::default(), "").await;
+        allow_any_pid_owner(&module);
+        let owner = test_owner_uid();
+        let other = owner + 1;
+
+        let IpcResponse::Pong {
+            version,
+            pid,
+            active_sandboxes,
+            managed,
+            runtime_installed,
+            policy_etag,
+        } = ipc_as(&module, owner, IpcRequest::Ping).await
+        else {
+            panic!("expected pong");
+        };
+        assert_eq!(version, MODULE_VERSION);
+        assert_eq!(pid, std::process::id());
+        assert_eq!(active_sandboxes, 0);
+        assert!(!managed);
+        assert!(!runtime_installed);
+        assert!(policy_etag.is_none());
+
+        let (owner_addr, _) = proxy_of(
+            ipc_as(
+                &module,
+                owner,
+                IpcRequest::RegisterSandbox {
+                    sandbox_id: "sbx-owner-1".to_string(),
+                    agent: "hermes".to_string(),
+                    started_at: "2026-12-26T10:00:00Z".to_string(),
+                    pid: Some(std::process::id()),
+                    name: Some("my-session".to_string()),
+                    workdir: Some("/work".to_string()),
+                    orca: Some(crate::policy::OrcaMetadata {
+                        pane_key: Some("p-1".to_string()),
+                        workspace_id: None,
+                        worktree_id: None,
+                        tab_id: None,
+                    }),
+                    gshell_version: Some("1.2.3".to_string()),
+                    guest_fingerprint: Some("fp-abc".to_string()),
+                    features: vec!["persist".to_string()],
+                },
+            )
+            .await,
+        );
+        proxy_of(ipc_as(&module, other, register("sbx-other-1", "claude")).await);
+
+        // Record one audit event for each owner.
+        assert!(matches!(
+            ipc_as(&module, owner, audit("sbx-owner-1", 1)).await,
+            IpcResponse::Ok { .. }
+        ));
+        assert!(matches!(
+            ipc_as(&module, other, audit("sbx-other-1", 1)).await,
+            IpcResponse::Ok { .. }
+        ));
+
+        // ListSandboxes returns strictly peer's own.
+        let IpcResponse::SandboxList { sandboxes } =
+            ipc_as(&module, owner, IpcRequest::ListSandboxes).await
+        else {
+            panic!("expected sandbox list");
+        };
+        assert_eq!(sandboxes.len(), 1);
+        assert_eq!(sandboxes[0].sandbox_id, "sbx-owner-1");
+        assert_eq!(sandboxes[0].name.as_deref(), Some("my-session"));
+        assert_eq!(
+            sandboxes[0].orca.as_ref().unwrap().pane_key.as_deref(),
+            Some("p-1")
+        );
+
+        // GetAuditEvents returns strictly peer's own.
+        let IpcResponse::AuditList { events } = ipc_as(
+            &module,
+            owner,
+            IpcRequest::GetAuditEvents {
+                sandbox_id: None,
+                limit: 10,
+            },
+        )
+        .await
+        else {
+            panic!("expected audit list");
+        };
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].sandbox_id, "sbx-owner-1");
+
+        // StopSandbox enforces UID ownership and closes the proxy.
+        assert!(matches!(
+            ipc_as(
+                &module,
+                other,
+                IpcRequest::StopSandbox {
+                    sandbox_id: "sbx-owner-1".to_string(),
+                },
+            )
+            .await,
+            IpcResponse::Error { .. }
+        ));
+        assert!(matches!(
+            ipc_as(
+                &module,
+                owner,
+                IpcRequest::StopSandbox {
+                    sandbox_id: "sbx-owner-1".to_string(),
+                },
+            )
+            .await,
+            IpcResponse::Ok { audit: None }
+        ));
+        assert!(refuses_connections(&owner_addr).await);
+
+        // CleanSandboxes never removes running/stopping records or other UID's records.
+        let IpcResponse::CleanReport {
+            examined,
+            cleaned,
+            skipped,
+        } = ipc_as(
+            &module,
+            owner,
+            IpcRequest::CleanSandboxes {
+                all: true,
+                max_age_secs: 0,
+            },
+        )
+        .await
+        else {
+            panic!("expected clean report");
+        };
+        assert_eq!((examined, cleaned, skipped), (1, 0, 1));
+
+        // Once owner confirms stopped, CleanSandboxes removes only owner's record.
+        assert!(matches!(
+            ipc_as(
+                &module,
+                owner,
+                IpcRequest::UpdateSandboxState {
+                    sandbox_id: "sbx-owner-1".to_string(),
+                    state: "stopped".to_string(),
+                },
+            )
+            .await,
+            IpcResponse::Ok { audit: None }
+        ));
+        let IpcResponse::CleanReport {
+            examined,
+            cleaned,
+            skipped,
+        } = ipc_as(
+            &module,
+            owner,
+            IpcRequest::CleanSandboxes {
+                all: true,
+                max_age_secs: 0,
+            },
+        )
+        .await
+        else {
+            panic!("expected clean report");
+        };
+        assert_eq!((examined, cleaned, skipped), (1, 1, 0));
+        // Other UID's sandbox is completely untouched.
+        let IpcResponse::SandboxList { sandboxes: others } =
+            ipc_as(&module, other, IpcRequest::ListSandboxes).await
+        else {
+            panic!("expected sandbox list");
+        };
+        assert_eq!(others.len(), 1);
+        assert_eq!(others[0].sandbox_id, "sbx-other-1");
     }
 }

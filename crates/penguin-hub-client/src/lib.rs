@@ -23,18 +23,22 @@ pub mod limits;
 pub mod metrics;
 pub mod model;
 pub mod runner;
+pub mod settings;
 pub mod sink;
 mod tls;
 pub mod tokens;
 
 pub use cache::{CacheLoad, CachedState, HubCache};
-pub use clamp::{ClampedLicense, EffectiveLimits, LocalCeiling, clamp_policy};
+pub use clamp::{
+    ClampedLicense, EffectiveLimits, LocalCeiling, clamp_policy, is_disable_kill_switch,
+};
 pub use client::{HubClient, HubClientConfig, SyncOutcome};
 pub use creds::{CredentialStore, Credentials};
 pub use error::HubError;
 pub use limits::{DnsAllowlist, ModuleLimits};
 pub use metrics::HubMetrics;
 pub use runner::{compute_delay, run_loop};
+pub use settings::HubSettingsStore;
 pub use sink::{DesiredModule, ModuleLoadError, ModuleSink};
 pub use tokens::{
     K8sSecretTokenStore, K8sSecretWriter, RunMode, SecretTokenStore, SelectedTokenStore,

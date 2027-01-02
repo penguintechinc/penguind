@@ -1,0 +1,157 @@
+mcp_servers:
+  google-gmail:
+    transport: http
+    enabled: true
+    url: https://gmailmcp.googleapis.com/mcp/v1
+    auth:
+      mode: google_oauth2
+      secret_key: GOOGLE_WORKSPACE_OAUTH_TOKEN
+      scopes:
+        - https://www.googleapis.com/auth/gmail.modify
+        - https://www.googleapis.com/auth/gmail.compose
+    isolation:
+      mode: host
+  google-chat:
+    transport: http
+    enabled: true
+    url: https://chatmcp.googleapis.com/mcp/v1
+    auth:
+      mode: google_oauth2
+      secret_key: GOOGLE_WORKSPACE_OAUTH_TOKEN
+      scopes:
+        - https://www.googleapis.com/auth/chat.spaces.readonly
+        - https://www.googleapis.com/auth/chat.messages
+    isolation:
+      mode: host
+  google-calendar:
+    transport: http
+    enabled: true
+    url: https://calendarmcp.googleapis.com/mcp/v1
+    auth:
+      mode: google_oauth2
+      secret_key: GOOGLE_WORKSPACE_OAUTH_TOKEN
+      scopes:
+        - https://www.googleapis.com/auth/calendar
+    isolation:
+      mode: host
+  google-drive:
+    transport: http
+    enabled: true
+    url: https://drivemcp.googleapis.com/mcp/v1
+    auth:
+      mode: google_oauth2
+      secret_key: GOOGLE_WORKSPACE_OAUTH_TOKEN
+      scopes:
+        - https://www.googleapis.com/auth/drive
+    isolation:
+      mode: host
+  google-docs:
+    transport: http
+    enabled: true
+    url: https://docsmcp.googleapis.com/mcp/v1
+    auth:
+      mode: google_oauth2
+      secret_key: GOOGLE_WORKSPACE_OAUTH_TOKEN
+      scopes:
+        - https://www.googleapis.com/auth/documents
+    isolation:
+      mode: host
+  google-sheets:
+    transport: http
+    enabled: true
+    url: https://sheetsmcp.googleapis.com/mcp/v1
+    auth:
+      mode: google_oauth2
+      secret_key: GOOGLE_WORKSPACE_OAUTH_TOKEN
+      scopes:
+        - https://www.googleapis.com/auth/spreadsheets
+    isolation:
+      mode: host
+  google-slides:
+    transport: http
+    enabled: true
+    url: https://slidesmcp.googleapis.com/mcp/v1
+    auth:
+      mode: google_oauth2
+      secret_key: GOOGLE_WORKSPACE_OAUTH_TOKEN
+      scopes:
+        - https://www.googleapis.com/auth/presentations
+    isolation:
+      mode: host
+  google-tasks:
+    transport: http
+    enabled: true
+    url: https://tasksmcp.googleapis.com/mcp/v1
+    auth:
+      mode: google_oauth2
+      secret_key: GOOGLE_WORKSPACE_OAUTH_TOKEN
+      scopes:
+        - https://www.googleapis.com/auth/tasks
+    isolation:
+      mode: host
+  google-people:
+    transport: http
+    enabled: true
+    url: https://people.googleapis.com/mcp/v1
+    auth:
+      mode: google_oauth2
+      secret_key: GOOGLE_WORKSPACE_OAUTH_TOKEN
+      scopes:
+        - https://www.googleapis.com/auth/contacts.readonly
+    isolation:
+      mode: host
+  google-workspace-search:
+    transport: http
+    enabled: true
+    url: https://workspacemcp.googleapis.com/mcp/v1
+    auth:
+      mode: google_oauth2
+      secret_key: GOOGLE_WORKSPACE_OAUTH_TOKEN
+      scopes:
+        - https://www.googleapis.com/auth/drive.readonly
+        - https://www.googleapis.com/auth/gmail.readonly
+        - https://www.googleapis.com/auth/chat.messages.readonly
+    isolation:
+      mode: host
+
+network_policies:
+  google_workspace_mcp:
+    name: google-workspace-mcp
+    endpoints:
+      - host: gmailmcp.googleapis.com
+        port: 443
+      - host: chatmcp.googleapis.com
+        port: 443
+      - host: calendarmcp.googleapis.com
+        port: 443
+      - host: drivemcp.googleapis.com
+        port: 443
+      - host: docsmcp.googleapis.com
+        port: 443
+      - host: sheetsmcp.googleapis.com
+        port: 443
+      - host: slidesmcp.googleapis.com
+        port: 443
+      - host: tasksmcp.googleapis.com
+        port: 443
+      - host: people.googleapis.com
+        port: 443
+      - host: workspacemcp.googleapis.com
+        port: 443
+      - host: oauth2.googleapis.com
+        port: 443
+      - host: accounts.google.com
+        port: 443
+    binaries:
+      - path: /usr/local/bin/agy
+      - path: /usr/local/bin/claude
+      - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
+      - path: /usr/local/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex
+      - path: /usr/local/bin/opencode
+      - path: /usr/local/bin/hermes
+      - path: /opt/gshell-agent/bin/hermes
+      - path: /usr/bin/node
+      - path: /usr/bin/curl
+      - path: /usr/bin/python3

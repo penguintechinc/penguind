@@ -1,0 +1,159 @@
+# PenguinTech Organization Tools Overlay for gshell (Schema v1 Fragment)
+# Merged on top of config/gshell/tools.yaml via:
+#   scripts/setup-gshell.sh --profile penguintech
+# or:
+#   gshell rootfs build --overlay config/gshell/profiles/penguintech/tools.yaml
+#
+# All standalone binaries are pinned by SHA256 digest.
+# Run `scripts/verify-tools-digests.sh --update` to verify/refresh digests.
+
+apt:
+  - cargo
+  - dbus
+  - gcc
+  - gh
+  - gnome-keyring
+  - libc6-dev
+  - libsecret-tools
+  - python3-pip
+  - python3-venv
+  - python3-yaml
+  - rustc
+  - rustfmt
+  - shellcheck
+
+pip:
+  - uv
+  - ruff
+  - checkov
+
+binaries:
+  - name: hadolint
+    version: v2.16.1
+    install_path: /usr/local/bin/hadolint
+    archive: raw
+    platforms:
+      amd64:
+        url: https://github.com/hadolint/hadolint/releases/download/v2.16.1/hadolint-Linux-x86_64
+        sha256: a61d39d96e6567f80066a978f37374116392ebae7024f1e09130eb1c96402244
+      arm64:
+        url: https://github.com/hadolint/hadolint/releases/download/v2.16.1/hadolint-Linux-arm64
+        sha256: 1456de767eff1cdd566a4a2f73d600f98d9f7af7e010212de98b40a02e02802e
+
+  - name: trivy
+    version: v0.69.3
+    install_path: /usr/local/bin/trivy
+    archive: tar.gz
+    binary_subpath: trivy
+    platforms:
+      amd64:
+        url: https://github.com/aquasecurity/trivy/releases/download/v0.69.3/trivy_0.69.3_Linux-64bit.tar.gz
+        sha256: 1816b632dfe529869c740c0913e36bd1629cb7688bd5634f4a858c1d57c88b75
+      arm64:
+        url: https://github.com/aquasecurity/trivy/releases/download/v0.69.3/trivy_0.69.3_Linux-ARM64.tar.gz
+        sha256: 7e3924a974e912e57b4a99f65ece7931f8079584dae12eb7845024f97087bdfd
+
+  - name: gitleaks
+    version: v8.30.1
+    install_path: /usr/local/bin/gitleaks
+    archive: tar.gz
+    binary_subpath: gitleaks
+    platforms:
+      amd64:
+        url: https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+        sha256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+      arm64:
+        url: https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_arm64.tar.gz
+        sha256: e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080
+
+  - name: doctl
+    version: v2.20.0
+    install_path: /usr/local/bin/doctl
+    archive: tar.gz
+    binary_subpath: doctl
+    platforms:
+      amd64:
+        url: https://github.com/digitalocean/doctl/releases/download/v2.20.0/doctl-2.20.0-linux-amd64.tar.gz
+        sha256: 02dead5a1aa0322ab2404530d8ec1288c37b95bf88376b27cfe5d0981143b415
+      arm64:
+        url: https://github.com/digitalocean/doctl/releases/download/v2.20.0/doctl-2.20.0-linux-arm64.tar.gz
+        sha256: 08addff99fa25677b3ea5a88e08da3d67e8f2dfc690bd95997cb5f762b06d85d
+
+  - name: docker-buildx
+    version: v0.39.1
+    install_path: /usr/local/bin/docker-buildx
+    archive: raw
+    platforms:
+      amd64:
+        url: https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.linux-amd64
+        sha256: 903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4
+      arm64:
+        url: https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.linux-arm64
+        sha256: 05c88e0f9152825e609a1cdb391faf14d5f94d23d071eaecb87bae69d98da8b8
+
+wrapper_scripts:
+  - name: docker
+    install_path: /usr/local/bin/docker
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      set -eu
+      sub="${1:-}"
+      case "$sub" in
+        buildx)
+          shift
+          exec /usr/local/bin/docker-buildx "$@"
+          ;;
+        build|version)
+          exec /usr/local/bin/docker-buildx "$@"
+          ;;
+        *)
+          printf 'docker: daemon subcommand %s is disabled inside gshell; only build, buildx, and version via BuildKit are allowed\n' "${sub:-<none>}" >&2
+          exit 1
+          ;;
+      esac
+
+  - name: buildctl
+    install_path: /usr/local/bin/buildctl
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      set -eu
+      tls_dir="${BUILDKIT_TLS_DIR:-/sandbox/.buildkit}"
+      real_bin="${BUILDCTL_BIN:-/usr/local/libexec/buildctl}"
+      if [ ! -x "$real_bin" ]; then
+        printf 'buildctl: underlying binary not found at %s\n' "$real_bin" >&2
+        exit 127
+      fi
+      uses_tcp=0
+      has_tlsdir=0
+      case "${BUILDKIT_HOST:-}" in
+        tcp://*) uses_tcp=1 ;;
+      esac
+      for arg in "$@"; do
+        case "$arg" in
+          tcp://*|*tcp://*) uses_tcp=1 ;;
+          --tlsdir|--tlsdir=*) has_tlsdir=1 ;;
+        esac
+      done
+      if [ "$uses_tcp" = "1" ] && [ "$has_tlsdir" = "0" ] && [ -r "${tls_dir}/ca.pem" ]; then
+        exec "$real_bin" --tlsdir "$tls_dir" "$@"
+      fi
+      exec "$real_bin" "$@"
+
+host_overlays:
+  - name: aia
+    target_path: /usr/local/bin/aia
+    required: false
+  - name: penguin
+    target_path: /usr/local/bin/penguin
+    required: false
+  - name: kubectl
+    target_path: /usr/local/bin/kubectl
+    required: false
+  - name: helm
+    target_path: /usr/local/bin/helm
+    required: false
+  - name: buildctl
+    target_path: /usr/local/libexec/buildctl
+    required: false

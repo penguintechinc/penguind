@@ -58,6 +58,8 @@ const LOG_QUEUE: usize = 256;
 const LOG_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest one flag request may take.
 const FLAG_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest one config refresh request may take.
+const CONFIG_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maps a `SecretsGet` wire error message back to a typed [`SecretError`].
 /// The host sends the exact string `"not found"` for a missing key — see
@@ -96,7 +98,7 @@ pub struct RemoteHostServices {
     license: Arc<RemoteLicenseChecker>,
     metrics: Arc<LocalMetrics>,
     events: Arc<RemoteEventSink>,
-    config: Vec<u8>,
+    config: Arc<Mutex<Vec<u8>>>,
     data_dir: PathBuf,
 }
 
@@ -110,7 +112,7 @@ impl RemoteHostServices {
     pub async fn connect(channel: Channel) -> Result<RemoteHostServices, PluginError> {
         let client = HostServiceClient::new(channel);
 
-        let config = fetch_config(client.clone()).await?;
+        let config = Arc::new(Mutex::new(fetch_config(client.clone()).await?));
         let data_dir = fetch_data_dir(client.clone()).await?;
         let tier = fetch_license_tier(client.clone()).await;
 
@@ -123,6 +125,7 @@ impl RemoteHostServices {
                 client: client.clone(),
                 tier: Mutex::new(tier),
                 flags: Arc::new(Mutex::new(HashMap::new())),
+                config: Arc::clone(&config),
             }),
             metrics: Arc::new(LocalMetrics),
             events: Arc::new(RemoteEventSink { client }),
@@ -155,7 +158,10 @@ impl HostServices for RemoteHostServices {
         self.metrics.clone()
     }
     fn config(&self) -> Vec<u8> {
-        self.config.clone()
+        self.config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
     fn data_dir(&self) -> PathBuf {
         self.data_dir.clone()
@@ -354,30 +360,36 @@ struct RemoteLicenseChecker {
     client: HostServiceClient<Channel>,
     tier: Mutex<String>,
     flags: Arc<Mutex<HashMap<String, bool>>>,
+    config: Arc<Mutex<Vec<u8>>>,
 }
 
 impl RemoteLicenseChecker {
     async fn prefetch(&self, keys: &'static [&'static str], deadline: Instant, every: Duration) {
-        if keys.is_empty() {
-            return;
+        if !keys.is_empty() {
+            let mut first = JoinSet::new();
+            for key in keys {
+                let (client, flags) = (self.client.clone(), Arc::clone(&self.flags));
+                first.spawn(refresh_feature_flag(client, key.to_string(), flags));
+            }
+            let all = async { while first.join_next().await.is_some() {} };
+            if tokio::time::timeout_at(deadline, all).await.is_err() {
+                tracing::warn!(
+                    "feature flags did not all answer in time; they are unknown for now"
+                );
+            }
+            // Late answers still count.
+            first.detach_all();
         }
-        let mut first = JoinSet::new();
-        for key in keys {
-            let (client, flags) = (self.client.clone(), Arc::clone(&self.flags));
-            first.spawn(refresh_feature_flag(client, key.to_string(), flags));
-        }
-        let all = async { while first.join_next().await.is_some() {} };
-        if tokio::time::timeout_at(deadline, all).await.is_err() {
-            tracing::warn!("feature flags did not all answer in time; they are unknown for now");
-        }
-        // Late answers still count.
-        first.detach_all();
 
-        let (client, flags) = (self.client.clone(), Arc::downgrade(&self.flags));
+        let (client, flags, config) = (
+            self.client.clone(),
+            Arc::downgrade(&self.flags),
+            Arc::downgrade(&self.config),
+        );
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(every).await;
-                let Some(flags) = flags.upgrade() else {
+                let (Some(flags), Some(config)) = (flags.upgrade(), config.upgrade()) else {
                     return;
                 };
                 let mut stale: BTreeSet<String> = keys.iter().map(|k| k.to_string()).collect();
@@ -385,6 +397,7 @@ impl RemoteLicenseChecker {
                 for key in stale {
                     refresh_feature_flag(client.clone(), key, Arc::clone(&flags)).await;
                 }
+                refresh_config(client.clone(), config).await;
             }
         });
     }
@@ -438,6 +451,26 @@ async fn refresh_feature_flag(
             tracing::debug!(error = %status, "HostService.LicenseFeatureEnabled failed");
         }
         Err(_) => tracing::debug!("HostService.LicenseFeatureEnabled timed out"),
+    }
+}
+
+/// Fetches the latest module config from the host and updates the shared cache.
+/// A failed or timed-out request leaves the last known config intact.
+async fn refresh_config(mut client: HostServiceClient<Channel>, config: Arc<Mutex<Vec<u8>>>) {
+    let request = pb::ConfigRequest {
+        api_version: API_VERSION.to_string(),
+    };
+    let reply = client.config(request);
+    match tokio::time::timeout(CONFIG_TIMEOUT, reply).await {
+        Ok(Ok(response)) => {
+            let bytes = response.into_inner().config;
+            let mut guard = config.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = bytes;
+        }
+        Ok(Err(status)) => {
+            tracing::debug!(error = %status, "HostService.Config failed");
+        }
+        Err(_) => tracing::debug!("HostService.Config timed out"),
     }
 }
 
@@ -500,6 +533,10 @@ pub(crate) mod fake_host {
         pub(crate) delay: Duration,
         /// The messages sent to the host's log.
         pub(crate) logged: Arc<std::sync::Mutex<Vec<String>>>,
+        /// The config bytes returned by `HostService.Config`.
+        pub(crate) config: Arc<std::sync::Mutex<Vec<u8>>>,
+        /// When true, `HostService.Config` fails with `unavailable`.
+        pub(crate) config_fail: Arc<AtomicBool>,
     }
 
     /// Serves `flags` on a loopback port and connects to it.
@@ -535,7 +572,11 @@ pub(crate) mod fake_host {
             Ok(Response::new(pb::DataDirResponse { path }))
         }
         async fn config(&self, _: Request<pb::ConfigRequest>) -> Reply<pb::ConfigResponse> {
-            Ok(Response::new(pb::ConfigResponse::default()))
+            if self.config_fail.load(Ordering::SeqCst) {
+                return Err(Status::unavailable("daemon gone"));
+            }
+            let config = self.config.lock().unwrap().clone();
+            Ok(Response::new(pb::ConfigResponse { config }))
         }
         async fn log(&self, request: Request<pb::LogRequest>) -> Reply<pb::LogResponse> {
             let message = request.into_inner().message;
@@ -627,6 +668,37 @@ mod flag_tests {
     async fn an_unnamed_flag_is_unknown_on_first_read() {
         let flags = Flags::default();
         assert_eq!(checker(&flags).await.cached_feature("other"), None);
+    }
+
+    #[tokio::test]
+    async fn config_refreshes_on_background_tick_and_preserves_last_known_on_error() {
+        let host = Flags::default();
+        *host.config.lock().unwrap() = b"v1: true\n".to_vec();
+        let channel = serve(host.clone()).await;
+        let remote = RemoteHostServices::connect(channel).await.unwrap();
+        assert_eq!(remote.config(), b"v1: true\n");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        remote
+            .license
+            .prefetch(&[], deadline, Duration::from_millis(20))
+            .await;
+
+        *host.config.lock().unwrap() = b"v2: true\n".to_vec();
+        let mut updated = false;
+        for _ in 0..200 {
+            if remote.config() == b"v2: true\n" {
+                updated = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(updated, "config was never refreshed");
+
+        // Errors must leave the last known config intact.
+        host.config_fail.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(remote.config(), b"v2: true\n");
     }
 }
 

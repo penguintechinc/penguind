@@ -26,7 +26,7 @@ use penguin_daemon::lock::{self, LockError};
 use penguin_daemon::logring::LogRing;
 use penguin_daemon::service::{DaemonService, UpdateClient};
 use penguin_daemon::supervisor::{Supervisor, SupervisorConfig};
-use penguin_hub_client::ClampedLicense;
+use penguin_hub_client::{ClampedLicense, HubSettingsStore};
 use penguin_ipc::groups_unix::SystemGroups;
 use penguin_ipc::listen_unix::{self, ListenerConfig, PeerAuthInterceptor};
 use penguin_ipc::{GroupResolver, IpcError};
@@ -380,14 +380,18 @@ async fn run_daemon() -> Result<(), DaemonBinError> {
     let metrics_registry = telemetry.registry().clone();
     let secrets_provider: Arc<dyn SecretStoreProvider> =
         Arc::new(SecretsStoreProvider::new(secrets_root));
-    let daemon_factory = Arc::new(DaemonHostFactory::new(
-        telemetry,
-        Arc::new(config_store),
-        secrets_provider,
-        license,
-        events,
-        args.state_dir.clone(),
-    ));
+    let hub_settings = Arc::new(HubSettingsStore::new());
+    let daemon_factory = Arc::new(
+        DaemonHostFactory::new(
+            telemetry,
+            Arc::new(config_store),
+            secrets_provider,
+            license,
+            events,
+            args.state_dir.clone(),
+        )
+        .with_hub_settings(hub_settings.clone()),
+    );
     let host_factory: Arc<dyn HostFactory> = daemon_factory.clone();
 
     // Hub client: OFF unless PostHog flag `penguind.hub-client` is on and a local
@@ -399,6 +403,7 @@ async fn run_daemon() -> Result<(), DaemonBinError> {
         factory: daemon_factory,
         tokens: hub_tokens,
         license: clamped_license,
+        hub_settings: Some(hub_settings),
         registry: metrics_registry,
     })
     .await;

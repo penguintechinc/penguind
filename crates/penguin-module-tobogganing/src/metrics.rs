@@ -30,6 +30,12 @@ pub struct TobogganingMetrics {
     pub tx_bytes: Counter,
     pub token_refreshes: Counter,
     pub connection_errors: Counter,
+    /// `1.0` when the active tunnel negotiated hybrid ML-KEM-1024 + X25519;
+    /// `0.0` when disconnected or running classical X25519 fallback.
+    pub pq_active: Gauge,
+    /// Number of times `pq_mode: preferred` fell back to classical X25519
+    /// because the manager omitted PQ fields.
+    pub pq_fallbacks: Counter,
     /// The device's own cumulative rx counter as of the last
     /// [`record_bytes`](Self::record_bytes) call, so repeated reads of the
     /// same absolute value (a `Counter` only ever moves forward) turn into
@@ -74,6 +80,18 @@ impl TobogganingMetrics {
         )?;
         registerer.register(Box::new(connection_errors.clone()))?;
 
+        let pq_active = new_gauge(
+            "pq_active",
+            "Whether hybrid ML-KEM-1024 + X25519 is active (1=pq, 0=classical/down)",
+        )?;
+        registerer.register(Box::new(pq_active.clone()))?;
+
+        let pq_fallbacks = new_counter(
+            "pq_fallbacks_total",
+            "Total number of WireGuard fallbacks from ML-KEM-1024 to classical X25519",
+        )?;
+        registerer.register(Box::new(pq_fallbacks.clone()))?;
+
         Ok(TobogganingMetrics {
             tunnel_up,
             handshake_age,
@@ -81,6 +99,8 @@ impl TobogganingMetrics {
             tx_bytes,
             token_refreshes,
             connection_errors,
+            pq_active,
+            pq_fallbacks,
             last_rx_bytes: AtomicU64::new(0),
             last_tx_bytes: AtomicU64::new(0),
         })
@@ -172,6 +192,8 @@ mod tests {
             "penguin_module_tobogganing_tx_bytes_total",
             "penguin_module_tobogganing_token_refreshes_total",
             "penguin_module_tobogganing_connection_errors_total",
+            "penguin_module_tobogganing_pq_active",
+            "penguin_module_tobogganing_pq_fallbacks_total",
         ];
         for name in expected {
             assert!(names.contains(&name.to_string()), "missing {name}");

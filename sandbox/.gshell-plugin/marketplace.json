@@ -1,0 +1,792 @@
+{
+  "name": "gshell-official",
+  "owner": {
+    "name": "PenguinTech",
+    "url": "https://penguintech.io"
+  },
+  "description": "Official cross-platform gshell plugin marketplace (MCP servers, sandbox configs, profiles, and coding-agent harnesses).",
+  "version": "1.0.0",
+  "plugins": [
+    {
+      "name": "profile-penguintech",
+      "source": "./plugins/profile-penguintech",
+      "description": "PenguinTech organization policy and tooling profile (cloud egress, aa-edge, security scanners, MCPs).",
+      "version": "1.0.0",
+      "kind": "profile",
+      "category": "profiles",
+      "tags": [
+        "linux-amd64",
+        "linux-arm64",
+        "windows-amd64",
+        "windows-arm64",
+        "macos-arm64",
+        "penguintech",
+        "organization"
+      ],
+      "targets": {
+        "linux": [
+          "amd64",
+          "arm64"
+        ],
+        "windows": [
+          "amd64",
+          "arm64"
+        ],
+        "macos": [
+          "arm64"
+        ]
+      }
+    },
+    {
+      "name": "profile-local-ai",
+      "source": "./plugins/profile-local-ai",
+      "description": "Local AI developer profile enabling read-only Hugging Face model pulls and local LLM loopback ports.",
+      "version": "1.0.0",
+      "kind": "profile",
+      "category": "profiles",
+      "tags": [
+        "linux-amd64",
+        "linux-arm64",
+        "windows-amd64",
+        "windows-arm64",
+        "macos-arm64",
+        "local-ai",
+        "llm",
+        "huggingface"
+      ],
+      "targets": {
+        "linux": [
+          "amd64",
+          "arm64"
+        ],
+        "windows": [
+          "amd64",
+          "arm64"
+        ],
+        "macos": [
+          "arm64"
+        ]
+      }
+    },
+    {
+      "name": "harness-claude",
+      "source": "./plugins/harness-claude",
+      "description": "Anthropic Claude Code harness definition, auth egress, and npm package.",
+      "version": "1.0.0",
+      "kind": "harness",
+      "category": "harnesses",
+      "tags": [
+        "linux-amd64",
+        "linux-arm64",
+        "windows-amd64",
+        "windows-arm64",
+        "macos-arm64",
+        "claude",
+        "anthropic",
+        "agent"
+      ],
+      "targets": {
+        "linux": [
+          "amd64",
+          "arm64"
+        ],
+        "windows": [
+          "amd64",
+          "arm64"
+        ],
+        "macos": [
+          "arm64"
+        ]
+      }
+    },
+    {
+      "name": "harness-codex",
+      "source": "./plugins/harness-codex",
+      "description": "OpenAI Codex CLI harness definition, auth egress, and npm package.",
+      "version": "1.0.0",
+      "kind": "harness",
+      "category": "harnesses",
+      "tags": [
+        "linux-amd64",
+        "linux-arm64",
+        "windows-amd64",
+        "windows-arm64",
+        "macos-arm64",
+        "codex",
+        "openai",
+        "agent"
+      ],
+      "targets": {
+        "linux": [
+          "amd64",
+          "arm64"
+        ],
+        "windows": [
+          "amd64",
+          "arm64"
+        ],
+        "macos": [
+          "arm64"
+        ]
+      }
+    },
+    {
+      "name": "harness-agy",
+      "source": "./plugins/harness-agy",
+      "description": "Google Antigravity (agy) harness definition and Google AI egress.",
+      "version": "1.0.0",
+      "kind": "harness",
+      "category": "harnesses",
+      "tags": [
+        "linux-amd64",
+        "linux-arm64",
+        "windows-amd64",
+        "windows-arm64",
+        "macos-arm64",
+        "agy",
+        "antigravity",
+        "gemini",
+        "agent"
+      ],
+      "targets": {
+        "linux": [
+          "amd64",
+          "arm64"
+        ],
+        "windows": [
+          "amd64",
+          "arm64"
+        ],
+        "macos": [
+          "arm64"
+        ]
+      }
+    },
+    {
+      "name": "harness-opencode",
+      "source": "./plugins/harness-opencode",
+      "description": "OpenCode multi-provider harness definition with local LLM support.",
+      "version": "1.0.0",
+      "kind": "harness",
+      "category": "harnesses",
+      "tags": [
+        "linux-amd64",
+        "linux-arm64",
+        "windows-amd64",
+        "windows-arm64",
+        "macos-arm64",
+        "opencode",
+        "multi-provider",
+        "agent"
+      ],
+      "targets": {
+        "linux": [
+          "amd64",
+          "arm64"
+        ],
+        "windows": [
+          "amd64",
+          "arm64"
+        ],
+        "macos": [
+          "arm64"
+        ]
+      }
+    },
+    {
+      "name": "harness-aider",
+      "source": "./plugins/harness-aider",
+      "description": "Aider AI pair programming harness (multi-provider vault access, .aider state dir).",
+      "version": "1.0.0",
+      "kind": "harness",
+      "category": "harnesses",
+      "tags": [
+        "linux-amd64",
+        "linux-arm64",
+        "windows-amd64",
+        "windows-arm64",
+        "macos-arm64",
+        "aider",
+        "pair-programming",
+        "agent"
+      ],
+      "targets": {
+        "linux": [
+          "amd64",
+          "arm64"
+        ],
+        "windows": [
+          "amd64",
+          "arm64"
+        ],
+        "macos": [
+          "arm64"
+        ]
+      }
+    },
+    {
+      "name": "harness-goose",
+      "source": "./plugins/harness-goose",
+      "description": "Block Goose developer agent harness with .config/goose/mcp.json sync and local Ollama egress.",
+      "version": "1.0.0",
+      "kind": "harness",
+      "category": "harnesses",
+      "tags": [
+        "linux-amd64",
+        "linux-arm64",
+        "windows-amd64",
+        "windows-arm64",
+        "macos-arm64",
+        "goose",
+        "mcp",
+        "agent"
+      ],
+      "targets": {
+        "linux": [
+          "amd64",
+          "arm64"
+        ],
+        "windows": [
+          "amd64",
+          "arm64"
+        ],
+        "macos": [
+          "arm64"
+        ]
+      }
+    },
+    {
+      "name": "harness-hermes",
+      "source": "./plugins/harness-hermes",
+      "description": "Nous Research Hermes Agent harness (.hermes state mirror, YAML mcp_servers sync, OpenRouter/Nous/local LLM egress).",
+      "version": "1.0.0",
+      "kind": "harness",
+      "category": "harnesses",
+      "tags": [
+        "linux-amd64",
+        "linux-arm64",
+        "windows-amd64",
+        "windows-arm64",
+        "macos-arm64",
+        "hermes",
+        "hermes-agent",
+        "nous",
+        "mcp",
+        "agent"
+      ],
+      "targets": {
+        "linux": [
+          "amd64",
+          "arm64"
+        ],
+        "windows": [
+          "amd64",
+          "arm64"
+        ],
+        "macos": [
+          "arm64"
+        ]
+      }
+    },
+    {
+      "name": "github-mcp",
+      "source": "./plugins/github-mcp",
+      "description": "GitHub Copilot Streamable HTTP MCP server bridged with host-side OAuth2.",
+      "version": "1.0.0",
+      "kind": "mcp",
+      "category": "mcp",
+      "tags": [
+        "linux-amd64",
+        "linux-arm64",
+        "windows-amd64",
+        "windows-arm64",
+        "macos-arm64",
+        "github",
+        "oauth2",
+        "http-mcp",
+        "mcp-isolation-host"
+      ],
+      "targets": {
+        "linux": [
+          "amd64",
+          "arm64"
+        ],
+        "windows": [
+          "amd64",
+          "arm64"
+        ],
+        "macos": [
+          "arm64"
+        ]
+      }
+    },
+    {
+      "name": "google-workspace-mcp",
+      "source": "./plugins/google-workspace-mcp",
+      "description": "Official Google-hosted Workspace Streamable HTTP MCP servers (Gmail, Chat, Calendar, Drive, Docs, Sheets, Slides, Tasks, People, Search) with host-side Google OAuth2 / gcloud ADC.",
+      "version": "1.0.0",
+      "kind": "mcp",
+      "category": "mcp",
+      "tags": [
+        "linux-amd64",
+        "linux-arm64",
+        "windows-amd64",
+        "windows-arm64",
+        "macos-arm64",
+        "google",
+        "google-workspace",
+        "gmail",
+        "google-chat",
+        "google-drive",
+        "google-calendar",
+        "oauth2",
+        "http-mcp",
+        "mcp-isolation-host"
+      ],
+      "targets": {
+        "linux": [
+          "amd64",
+          "arm64"
+        ],
+        "windows": [
+          "amd64",
+          "arm64"
+        ],
+        "macos": [
+          "arm64"
+        ]
+      }
+    },
+    {
+      "name": "penguin-phone-a-friend",
+      "source": "./plugins/penguin-phone-a-friend",
+      "description": "PenguinTech Phone-a-Friend cross-harness second-opinion host stdio MCP.",
+      "version": "1.0.0",
+      "kind": "mcp",
+      "category": "mcp",
+      "tags": [
+        "linux-amd64",
+        "linux-arm64",
+        "windows-amd64",
+        "windows-arm64",
+        "macos-arm64",
+        "phone-a-friend",
+        "review",
+        "stdio-mcp",
+        "mcp-isolation-host"
+      ],
+      "targets": {
+        "linux": [
+          "amd64",
+          "arm64"
+        ],
+        "windows": [
+          "amd64",
+          "arm64"
+        ],
+        "macos": [
+          "arm64"
+        ]
+      }
+    },
+    {
+      "name": "penguin-ollama",
+      "source": "./plugins/penguin-ollama",
+      "description": "PenguinTech local Ollama host stdio MCP bridge.",
+      "version": "1.0.0",
+      "kind": "mcp",
+      "category": "mcp",
+      "tags": [
+        "linux-amd64",
+        "linux-arm64",
+        "windows-amd64",
+        "windows-arm64",
+        "macos-arm64",
+        "ollama",
+        "local-llm",
+        "stdio-mcp",
+        "mcp-isolation-os"
+      ],
+      "targets": {
+        "linux": [
+          "amd64",
+          "arm64"
+        ],
+        "windows": [
+          "amd64",
+          "arm64"
+        ],
+        "macos": [
+          "arm64"
+        ]
+      }
+    },
+    {
+      "name": "penguin-gemini",
+      "source": "./plugins/penguin-gemini",
+      "description": "PenguinTech Gemini media generation host stdio MCP bridge.",
+      "version": "1.0.0",
+      "kind": "mcp",
+      "category": "mcp",
+      "tags": [
+        "linux-amd64",
+        "linux-arm64",
+        "windows-amd64",
+        "windows-arm64",
+        "macos-arm64",
+        "gemini",
+        "media",
+        "stdio-mcp",
+        "mcp-isolation-os"
+      ],
+      "targets": {
+        "linux": [
+          "amd64",
+          "arm64"
+        ],
+        "windows": [
+          "amd64",
+          "arm64"
+        ],
+        "macos": [
+          "arm64"
+        ]
+      }
+    },
+    {
+      "name": "penguin-coderag",
+      "source": "./plugins/penguin-coderag",
+      "description": "PenguinTech CodeRAG code-graph host stdio MCP bridge.",
+      "version": "1.0.0",
+      "kind": "mcp",
+      "category": "mcp",
+      "tags": [
+        "linux-amd64",
+        "linux-arm64",
+        "windows-amd64",
+        "windows-arm64",
+        "macos-arm64",
+        "coderag",
+        "code-intelligence",
+        "stdio-mcp",
+        "mcp-isolation-os"
+      ],
+      "targets": {
+        "linux": [
+          "amd64",
+          "arm64"
+        ],
+        "windows": [
+          "amd64",
+          "arm64"
+        ],
+        "macos": [
+          "arm64"
+        ]
+      }
+    },
+    {
+      "name": "huggingface",
+      "source": "./plugins/huggingface",
+      "description": "Read-only Hugging Face Hub egress for downloading embeddings and local models.",
+      "version": "1.0.0",
+      "kind": "config",
+      "category": "models",
+      "tags": [
+        "linux-amd64",
+        "linux-arm64",
+        "windows-amd64",
+        "windows-arm64",
+        "macos-arm64",
+        "huggingface",
+        "nomic",
+        "embeddings"
+      ],
+      "targets": {
+        "linux": [
+          "amd64",
+          "arm64"
+        ],
+        "windows": [
+          "amd64",
+          "arm64"
+        ],
+        "macos": [
+          "arm64"
+        ]
+      }
+    },
+    {
+      "name": "local-llm",
+      "source": "./plugins/local-llm",
+      "description": "Host loopback egress rules for Ollama, FastFlowLM, Lemonade Server, and Unsloth Studio.",
+      "version": "1.0.0",
+      "kind": "config",
+      "category": "models",
+      "tags": [
+        "linux-amd64",
+        "linux-arm64",
+        "windows-amd64",
+        "windows-arm64",
+        "macos-arm64",
+        "ollama",
+        "fastflowlm",
+        "lemonade",
+        "unsloth"
+      ],
+      "targets": {
+        "linux": [
+          "amd64",
+          "arm64"
+        ],
+        "windows": [
+          "amd64",
+          "arm64"
+        ],
+        "macos": [
+          "arm64"
+        ]
+      }
+    },
+    {
+      "name": "docker-buildkit",
+      "source": "./plugins/docker-buildkit",
+      "description": "SHA-256 pinned docker-buildx binary plus safe docker/buildctl BuildKit wrapper scripts.",
+      "version": "1.0.0",
+      "kind": "config",
+      "category": "tooling",
+      "tags": [
+        "linux-amd64",
+        "linux-arm64",
+        "windows-amd64",
+        "windows-arm64",
+        "macos-arm64",
+        "docker",
+        "buildkit",
+        "containers"
+      ],
+      "targets": {
+        "linux": [
+          "amd64",
+          "arm64"
+        ],
+        "windows": [
+          "amd64",
+          "arm64"
+        ],
+        "macos": [
+          "arm64"
+        ]
+      }
+    },
+    {
+      "name": "security-scanners",
+      "source": "./plugins/security-scanners",
+      "description": "SHA-256 pinned hadolint, trivy, and gitleaks binaries plus shellcheck, ruff, and checkov.",
+      "version": "1.0.0",
+      "kind": "config",
+      "category": "security",
+      "tags": [
+        "linux-amd64",
+        "linux-arm64",
+        "windows-amd64",
+        "windows-arm64",
+        "macos-arm64",
+        "hadolint",
+        "trivy",
+        "gitleaks",
+        "checkov",
+        "ruff",
+        "shellcheck"
+      ],
+      "targets": {
+        "linux": [
+          "amd64",
+          "arm64"
+        ],
+        "windows": [
+          "amd64",
+          "arm64"
+        ],
+        "macos": [
+          "arm64"
+        ]
+      }
+    },
+    {
+      "name": "kubernetes-nonprod-only",
+      "source": "./plugins/kubernetes-nonprod-only",
+      "description": "Hardened host-side Kubernetes API proxy policy permitting read/write on local/alpha/beta contexts and denying gamma, prod, and DigitalOcean contexts completely.",
+      "version": "1.0.0",
+      "kind": "config",
+      "category": "security",
+      "tags": [
+        "linux-amd64",
+        "linux-arm64",
+        "windows-amd64",
+        "windows-arm64",
+        "macos-arm64",
+        "kubernetes",
+        "kubectl",
+        "nonprod-only",
+        "security"
+      ],
+      "targets": {
+        "linux": [
+          "amd64",
+          "arm64"
+        ],
+        "windows": [
+          "amd64",
+          "arm64"
+        ],
+        "macos": [
+          "arm64"
+        ]
+      }
+    },
+    {
+      "name": "windows-host",
+      "source": "./plugins/windows-host",
+      "description": "Windows 11 + WSL2/WSL3 host overlay declaring /run/gwshell/winapp and wine/box64 allowlists.",
+      "version": "1.0.0",
+      "kind": "config",
+      "category": "platform",
+      "tags": [
+        "linux-amd64",
+        "linux-arm64",
+        "windows-amd64",
+        "windows-arm64",
+        "wsl",
+        "wine",
+        "box64",
+        "windows-host"
+      ],
+      "targets": {
+        "linux": [
+          "amd64",
+          "arm64"
+        ],
+        "windows": [
+          "amd64",
+          "arm64"
+        ]
+      }
+    },
+    {
+      "name": "macos-homebrew",
+      "source": "./plugins/macos-homebrew",
+      "description": "Optional read-only /opt/homebrew host mount for Apple Silicon macOS sandboxes.",
+      "version": "1.0.0",
+      "kind": "config",
+      "category": "platform",
+      "tags": [
+        "macos-arm64",
+        "homebrew",
+        "apple-silicon",
+        "macos"
+      ],
+      "targets": {
+        "macos": [
+          "arm64"
+        ]
+      }
+    },
+    {
+      "name": "penguin-agentic-assistant",
+      "source": "./plugins/penguin-agentic-assistant",
+      "description": "Agentic Assistant (aa_edge :8785) loopback egress and aia host overlay.",
+      "version": "1.0.0",
+      "kind": "config",
+      "category": "penguintech",
+      "tags": [
+        "linux-amd64",
+        "linux-arm64",
+        "windows-amd64",
+        "windows-arm64",
+        "macos-arm64",
+        "agentic-assistant",
+        "aia",
+        "aa-edge"
+      ],
+      "targets": {
+        "linux": [
+          "amd64",
+          "arm64"
+        ],
+        "windows": [
+          "amd64",
+          "arm64"
+        ],
+        "macos": [
+          "arm64"
+        ]
+      }
+    },
+    {
+      "name": "playwright",
+      "source": "./plugins/playwright",
+      "description": "Playwright browser automation and headless Chromium testing tools, browser CDN egress, and Playwright MCP server.",
+      "version": "1.0.0",
+      "kind": "config",
+      "category": "testing",
+      "tags": [
+        "linux-amd64",
+        "linux-arm64",
+        "windows-amd64",
+        "windows-arm64",
+        "macos-arm64",
+        "playwright",
+        "chromium",
+        "browser",
+        "testing",
+        "e2e",
+        "mcp"
+      ],
+      "targets": {
+        "linux": [
+          "amd64",
+          "arm64"
+        ],
+        "windows": [
+          "amd64",
+          "arm64"
+        ],
+        "macos": [
+          "arm64"
+        ]
+      }
+    },
+    {
+      "name": "penguintech-suite",
+      "source": "./plugins/penguintech-suite",
+      "description": "Complete PenguinTech developer suite installing MCPs, Agentic Assistant, BuildKit, and security scanners.",
+      "version": "1.0.0",
+      "kind": "suite",
+      "category": "suites",
+      "tags": [
+        "linux-amd64",
+        "linux-arm64",
+        "windows-amd64",
+        "windows-arm64",
+        "macos-arm64",
+        "penguintech",
+        "suite",
+        "bundle"
+      ],
+      "targets": {
+        "linux": [
+          "amd64",
+          "arm64"
+        ],
+        "windows": [
+          "amd64",
+          "arm64"
+        ],
+        "macos": [
+          "arm64"
+        ]
+      }
+    }
+  ]
+}

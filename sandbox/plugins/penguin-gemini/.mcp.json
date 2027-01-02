@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "gemini": {
+      "command": "${HOME}/.claude/mcp/gemini/.venv/bin/python",
+      "args": [
+        "${HOME}/.claude/mcp/gemini/mcp-server.py"
+      ]
+    }
+  }
+}

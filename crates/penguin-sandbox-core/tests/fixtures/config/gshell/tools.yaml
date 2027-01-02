@@ -1,0 +1,59 @@
+# Minimal Org-Neutral gshell Sandbox Rootfs Manifest (Schema v1)
+# Consumed by `gshell rootfs build --manifest config/gshell/tools.yaml`
+#
+# Customize per organization or user without editing this base manifest:
+#   - Org profile:   scripts/setup-gshell.sh --profile penguintech
+#                    or drop fragments in /etc/gshell/tools.d/*.yaml
+#   - User drop-ins: ~/.config/gshell/tools.d/*.yaml
+#   - User local:    ~/.config/gshell/tools.local.yaml
+#   - Ad-hoc:        --overlay <path> (repeatable), or --no-overlays
+
+version: 1
+
+base_image:
+  registry: nvcr.io
+  repository: nvidia/base/ubuntu
+  tag: "24.04"
+  digest: sha256:83f1b064a50512287718d82b40a56aa22f8bf79d3031aa966cc82ae863bfa01d
+
+apt:
+  - bubblewrap
+  - ca-certificates
+  - curl
+  - git
+  - jq
+  - nodejs
+  - npm
+  - openssh-client
+  - python3
+  - ripgrep
+  - shellcheck
+  - socat
+
+pip: []
+
+npm:
+  - "@anthropic-ai/claude-code"
+  - "@openai/codex"
+
+binaries: []
+
+wrapper_scripts: []
+
+host_overlays:
+  - name: gshell-guest
+    target_path: /usr/local/bin/gshell-guest
+    required: true
+  - name: gshell-safe-fetch-mcp
+    target_path: /usr/local/bin/gshell-safe-fetch-mcp
+    required: false
+  - name: agy
+    target_path: /usr/local/bin/agy
+    required: false
+  - name: opencode
+    target_path: /usr/local/bin/opencode
+    required: false
+
+# All 4 agents are bundled into the singular rootfs by default.
+# Per-agent staging via `agents:` remains supported for custom overlays.
+agents: {}

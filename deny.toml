@@ -12,9 +12,6 @@ yanked = "deny"
 #     tao -> instant), gated via `cfg(any(target_os = "macos", target_os = "windows"))` in
 #     bins/penguin-tray/Cargo.toml. Linux tray uses ksni (D-Bus StatusNotifierItem, GTK-free) and
 #     never pulls this chain — only visible with `--target all`, which unions every platform.
-#   - RUSTSEC-2024-0436 (paste) — cross-platform, via netlink-packet-core ->
-#     defguard_wireguard_rs -> penguin-module-tobogganing (WireGuard networking module);
-#     unrelated to the tray/GTK chain above.
 #   - RUSTSEC-2026-0370 (zvariant) + RUSTSEC-2026-0371 (zbus_names) + RUSTSEC-2026-0372
 #     (zvariant_derive) — standalone crates merged into zbus 6.0; still pulled transitively
 #     by zbus 5.x (ksni, secret-service/keyring, penguin-module-squawk) with no safe upgrade yet.
@@ -29,7 +26,6 @@ yanked = "deny"
 ignore = [
     "RUSTSEC-2024-0370",
     "RUSTSEC-2024-0384",
-    "RUSTSEC-2024-0436",
     "RUSTSEC-2026-0370",
     "RUSTSEC-2026-0371",
     "RUSTSEC-2026-0372",

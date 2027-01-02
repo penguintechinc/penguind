@@ -1,0 +1,67 @@
+binaries:
+  - name: docker-buildx
+    version: v0.39.1
+    install_path: /usr/local/bin/docker-buildx
+    archive: raw
+    platforms:
+      amd64:
+        url: https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.linux-amd64
+        sha256: 903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4
+      arm64:
+        url: https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.linux-arm64
+        sha256: 05c88e0f9152825e609a1cdb391faf14d5f94d23d071eaecb87bae69d98da8b8
+
+wrapper_scripts:
+  - name: docker
+    install_path: /usr/local/bin/docker
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      set -eu
+      sub="${1:-}"
+      case "$sub" in
+        buildx)
+          shift
+          exec /usr/local/bin/docker-buildx "$@"
+          ;;
+        build|version)
+          exec /usr/local/bin/docker-buildx "$@"
+          ;;
+        *)
+          printf 'docker: daemon subcommand %s is disabled inside gshell; only build, buildx, and version via BuildKit are allowed\n' "${sub:-<none>}" >&2
+          exit 1
+          ;;
+      esac
+
+  - name: buildctl
+    install_path: /usr/local/bin/buildctl
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      set -eu
+      tls_dir="${BUILDKIT_TLS_DIR:-/sandbox/.buildkit}"
+      real_bin="${BUILDCTL_BIN:-/usr/local/libexec/buildctl}"
+      if [ ! -x "$real_bin" ]; then
+        printf 'buildctl: underlying binary not found at %s\n' "$real_bin" >&2
+        exit 127
+      fi
+      uses_tcp=0
+      has_tlsdir=0
+      case "${BUILDKIT_HOST:-}" in
+        tcp://*) uses_tcp=1 ;;
+      esac
+      for arg in "$@"; do
+        case "$arg" in
+          tcp://*|*tcp://*) uses_tcp=1 ;;
+          --tlsdir|--tlsdir=*) has_tlsdir=1 ;;
+        esac
+      done
+      if [ "$uses_tcp" = "1" ] && [ "$has_tlsdir" = "0" ] && [ -r "${tls_dir}/ca.pem" ]; then
+        exec "$real_bin" --tlsdir "$tls_dir" "$@"
+      fi
+      exec "$real_bin" "$@"
+
+host_overlays:
+  - name: buildctl
+    target_path: /usr/local/libexec/buildctl
+    required: false

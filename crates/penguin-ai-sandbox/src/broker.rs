@@ -2,9 +2,15 @@
 //! core and `penguin-ai-sandbox`.
 //!
 //! Ensures sandboxed modules only invoke the narrow host capabilities granted
-//! to their module identity (no cross-module privilege escalation). No host
-//! operation is performed by this build: requests are checked and refused, and
-//! only a Linux `runsc` or Windows WSL2 launch plan is returned.
+//! to their module identity (no cross-module privilege escalation). Only
+//! `SandboxExec` `"plan"` succeeds (on Linux via `runsc`, on Windows via
+//! `wsl.exe` / `gwshell`, and on macOS 26+ `arm64` via `sentrydarwin` when
+//! pinned). `GitSign` validates payloads
+//! and probes host signer readiness via `penguin_sandbox_core::git_sign` on
+//! Unix, and `McpGateway` validates policy, method, and JSON params; both fail
+//! loud because one-shot broker execution is not exposed (per-sandbox
+//! `GSHELL_ENC_V1` bridges handle live sessions). `HostConfigPatch`,
+//! `DnsForward`, and `TunnelNet` remain refused as not supported.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
@@ -30,6 +36,8 @@ const ALLOWED_HOOK_CONFIG_SUFFIXES: &[&str] = &[
 pub struct CoreSystemBroker {
     grants: BTreeMap<String, BTreeSet<SystemCapability>>,
     effective_policy: EffectivePolicy,
+    /// Whether a pinned macOS 26+ `arm64` `sentrydarwin` runtime is configured.
+    pub macos_pinned: bool,
 }
 
 impl Default for CoreSystemBroker {
@@ -68,7 +76,19 @@ impl CoreSystemBroker {
         Self {
             grants,
             effective_policy,
+            macos_pinned: false,
         }
+    }
+
+    /// Builds a broker with default grants, `effective_policy`, and whether a
+    /// pinned macOS `sentrydarwin` runtime is configured.
+    pub fn with_default_grants_and_pin(
+        effective_policy: EffectivePolicy,
+        macos_pinned: bool,
+    ) -> Self {
+        let mut broker = Self::with_default_grants(effective_policy);
+        broker.macos_pinned = macos_pinned;
+        broker
     }
 
     /// Returns `true` if `module` is authorized to invoke `cap`.
@@ -158,10 +178,15 @@ impl SystemBroker for CoreSystemBroker {
     /// Only what a request can succeed at: the launch plan, where there is
     /// one. Every other operation is refused as not supported.
     fn capabilities(&self) -> Vec<SystemCapability> {
-        build_platform_launch_plan(std::env::consts::OS, "probe", "Ubuntu")
-            .map(|_| SystemCapability::SandboxExec)
-            .into_iter()
-            .collect()
+        build_platform_launch_plan_with_pin(
+            std::env::consts::OS,
+            "probe",
+            "Ubuntu",
+            self.macos_pinned,
+        )
+        .map(|_| SystemCapability::SandboxExec)
+        .into_iter()
+        .collect()
     }
 
     async fn execute(
@@ -180,21 +205,59 @@ impl SystemBroker for CoreSystemBroker {
             BrokerRequest::GitSign { payload } => {
                 Self::validate_git_sign_payload(&payload)
                     .map_err(|e| ModuleError::new(e.to_string()))?;
-                Err(not_supported("git sign"))
+                #[cfg(unix)]
+                {
+                    let status = penguin_sandbox_core::git_sign::probe_host_git_sign_status();
+                    let object_note =
+                        match penguin_sandbox_core::git_sign::validate_git_sign_payload(&payload) {
+                            Ok(_) => String::new(),
+                            Err(reason) => format!("; payload note: {reason}"),
+                        };
+                    if !status.ready {
+                        return Err(ModuleError::new(format!(
+                            "git sign is not supported directly by this broker build (host signer not configured for format={}, binary_available={}, signing_key_configured={}{object_note}); use the per-sandbox GSHELL_ENC_V1 git-sign bridge",
+                            status.format, status.binary_available, status.signing_key_configured
+                        )));
+                    }
+                    Err(ModuleError::new(format!(
+                        "git sign is not supported directly by this broker build (host signer ready for format={}{object_note}; penguin_sandbox_core::git_sign exposes only the per-sandbox GSHELL_ENC_V1 bridge, not a one-shot broker signing call)",
+                        status.format
+                    )))
+                }
+                #[cfg(not(unix))]
+                {
+                    Err(not_supported("git sign"))
+                }
             }
             // Refused outright: the path is not examined for work that
             // will not be done.
             BrokerRequest::HostConfigPatch { action, .. } => {
                 Err(not_supported(&format!("host config {action}")))
             }
-            BrokerRequest::McpGateway { server, method, .. } => {
+            BrokerRequest::McpGateway {
+                server,
+                method,
+                params_json,
+            } => {
                 if !self.effective_policy.mcp_servers.contains(&server) {
                     return Err(ModuleError::new(format!(
                         "mcp server '{server}' is not permitted by effective policy"
                     )));
                 }
-                Err(not_supported(&format!(
-                    "mcp gateway call {server}:{method}"
+                if method.trim().is_empty() || method.chars().any(char::is_control) {
+                    return Err(ModuleError::new(format!(
+                        "invalid mcp gateway method for server '{server}'"
+                    )));
+                }
+                if !params_json.trim().is_empty()
+                    && serde_json::from_str::<serde_json::Value>(&params_json).is_err()
+                {
+                    return Err(ModuleError::new(format!(
+                        "invalid mcp gateway params JSON for server '{server}'"
+                    )));
+                }
+                Err(ModuleError::new(format!(
+                    "mcp gateway call {server}:{method} is not configured/supported on this host; use the per-sandbox GSHELL_ENC_V1 mcp-gateway bridge"
                 )))
             }
             BrokerRequest::DnsForward { query_bytes } => {
@@ -215,12 +278,22 @@ impl SystemBroker for CoreSystemBroker {
                 if !crate::policy::validate_sandbox_id(&sandbox_id) {
                     return Err(ModuleError::new("invalid sandbox id"));
                 }
-                let plan = build_platform_launch_plan(std::env::consts::OS, &sandbox_id, "Ubuntu")
-                    .ok_or_else(|| not_supported("a sandbox launch plan on macOS"))?;
+                let plan = build_platform_launch_plan_with_pin(
+                    std::env::consts::OS,
+                    &sandbox_id,
+                    "Ubuntu",
+                    self.macos_pinned,
+                )
+                .ok_or_else(|| not_supported("a sandbox launch plan on macOS"))?;
+                let via = if std::env::consts::OS == "windows" {
+                    " (via gwshell)"
+                } else {
+                    ""
+                };
                 Ok(BrokerResponse {
                     ok: true,
                     data: Vec::new(),
-                    message: format!("sandbox {action} plan: {}", plan.join(" ")),
+                    message: format!("sandbox {action} plan{via}: {}", plan.join(" ")),
                 })
             }
         }
@@ -234,15 +307,22 @@ fn not_supported(operation: &str) -> ModuleError {
 }
 
 /// Builds the platform-native gVisor launch command prefix:
-/// - Linux: `runsc --rootless ...`
-/// - Windows: `wsl.exe -d <distro> -- gshell run --sandbox-id <id>`
-/// - macOS: none, because no runtime is accepted there
-pub fn build_platform_launch_plan(
+/// - Linux: `runsc --rootless --platform=systrap run <id>`
+/// - Windows: `wsl.exe -d <distro> --exec gshell run --sandbox-id <id>` (invoked via `gwshell`)
+/// - macOS: `sentrydarwin --platform=hvf --name <id>` when `macos_pinned` is true;
+///   otherwise `None` (refused until a macOS runtime archive is pinned)
+pub fn build_platform_launch_plan_with_pin(
     os: &str,
     sandbox_id: &str,
     wsl_distro: &str,
+    macos_pinned: bool,
 ) -> Option<Vec<String>> {
     match os {
+        "macos" if macos_pinned => Some(
+            ["sentrydarwin", "--platform=hvf", "--name", sandbox_id]
+                .map(str::to_string)
+                .to_vec(),
+        ),
         "macos" => None,
         "windows" => Some(
             [
@@ -270,6 +350,16 @@ pub fn build_platform_launch_plan(
             .to_vec(),
         ),
     }
+}
+
+/// Builds the platform-native gVisor launch command prefix assuming no macOS
+/// runtime pin is configured.
+pub fn build_platform_launch_plan(
+    os: &str,
+    sandbox_id: &str,
+    wsl_distro: &str,
+) -> Option<Vec<String>> {
+    build_platform_launch_plan_with_pin(os, sandbox_id, wsl_distro, false)
 }
 
 #[cfg(test)]
@@ -380,11 +470,142 @@ mod tests {
         ];
         for (module, req) in requests {
             let label = format!("{req:?}");
+            let expected = if matches!(req, BrokerRequest::McpGateway { .. }) {
+                "not configured/supported on this host"
+            } else {
+                "not supported"
+            };
             match broker.execute(module, req).await {
                 Ok(resp) => panic!("{label} reported ok: {resp:?}"),
-                Err(e) => assert!(e.to_string().contains("not supported"), "{label}: {e}"),
+                Err(e) => assert!(e.to_string().contains(expected), "{label}: {e}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn git_sign_validates_payload_and_fails_loud_without_advertising() {
+        let broker = CoreSystemBroker::default();
+        assert!(!broker.capabilities().contains(&SystemCapability::GitSign));
+
+        let nul_err = broker
+            .execute(
+                "penguin-ai-sandbox",
+                BrokerRequest::GitSign {
+                    payload: b"tree 0000\n\nmsg\0".to_vec(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(nul_err.to_string().contains("NUL"), "{nul_err}");
+
+        let sep_err = broker
+            .execute(
+                "penguin-ai-sandbox",
+                BrokerRequest::GitSign {
+                    payload: b"tree 0000\nno separator".to_vec(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(sep_err.to_string().contains("separator"), "{sep_err}");
+
+        let valid_commit = b"tree 0123456789abcdef0123456789abcdef01234567\nauthor A <a@example.org> 1700000000 +0000\ncommitter A <a@example.org> 1700000000 +0000\n\nmsg\n";
+        let err = broker
+            .execute(
+                "penguin-ai-sandbox",
+                BrokerRequest::GitSign {
+                    payload: valid_commit.to_vec(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not supported"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn mcp_gateway_validates_method_and_params_and_fails_loud() {
+        let policy = EffectivePolicy {
+            mcp_servers: vec!["docs".to_string()],
+            ..Default::default()
+        };
+        let broker = CoreSystemBroker::with_default_grants(policy);
+        assert!(
+            !broker
+                .capabilities()
+                .contains(&SystemCapability::McpGateway)
+        );
+
+        let empty_method = broker
+            .execute(
+                "penguin-ai-sandbox",
+                BrokerRequest::McpGateway {
+                    server: "docs".to_string(),
+                    method: "   ".to_string(),
+                    params_json: "{}".to_string(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            empty_method
+                .to_string()
+                .contains("invalid mcp gateway method"),
+            "{empty_method}"
+        );
+
+        let ctrl_method = broker
+            .execute(
+                "penguin-ai-sandbox",
+                BrokerRequest::McpGateway {
+                    server: "docs".to_string(),
+                    method: "tools/list\n".to_string(),
+                    params_json: "{}".to_string(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            ctrl_method
+                .to_string()
+                .contains("invalid mcp gateway method"),
+            "{ctrl_method}"
+        );
+
+        let bad_params = broker
+            .execute(
+                "penguin-ai-sandbox",
+                BrokerRequest::McpGateway {
+                    server: "docs".to_string(),
+                    method: "tools/list".to_string(),
+                    params_json: "{not-json".to_string(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            bad_params
+                .to_string()
+                .contains("invalid mcp gateway params JSON"),
+            "{bad_params}"
+        );
+
+        let ok_inputs = broker
+            .execute(
+                "penguin-ai-sandbox",
+                BrokerRequest::McpGateway {
+                    server: "docs".to_string(),
+                    method: "tools/list".to_string(),
+                    params_json: "{}".to_string(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            ok_inputs.to_string().contains(
+                "mcp gateway call docs:tools/list is not configured/supported on this host"
+            ),
+            "{ok_inputs}"
+        );
     }
 
     #[test]
@@ -489,6 +710,19 @@ mod tests {
             )
             .await;
         assert_eq!(plan.is_ok(), std::env::consts::OS != "macos");
+        if let Ok(resp) = plan {
+            if std::env::consts::OS == "windows" {
+                assert!(resp.message.contains("wsl.exe"), "{}", resp.message);
+                assert!(resp.message.contains("gwshell"), "{}", resp.message);
+            } else {
+                assert!(
+                    resp.message
+                        .contains("runsc --rootless --platform=systrap run sbx-1"),
+                    "{}",
+                    resp.message
+                );
+            }
+        }
     }
 
     #[test]
@@ -508,6 +742,72 @@ mod tests {
         let win = build_platform_launch_plan("windows", "sbx-1", "Ubuntu").unwrap();
         assert_eq!(win[0], "wsl.exe");
         assert!(win.contains(&"Ubuntu".to_string()));
+    }
+
+    #[test]
+    fn macos_launch_plan_requires_pin() {
+        assert_eq!(
+            build_platform_launch_plan_with_pin("macos", "sbx-1", "Ubuntu", false),
+            None
+        );
+        assert_eq!(
+            build_platform_launch_plan_with_pin("macos", "sbx-1", "Ubuntu", true),
+            Some(vec![
+                "sentrydarwin".to_string(),
+                "--platform=hvf".to_string(),
+                "--name".to_string(),
+                "sbx-1".to_string(),
+            ])
+        );
+        for pinned in [false, true] {
+            assert_eq!(
+                build_platform_launch_plan_with_pin("linux", "sbx-1", "Ubuntu", pinned).unwrap()[0],
+                "runsc"
+            );
+            let win =
+                build_platform_launch_plan_with_pin("windows", "sbx-1", "Ubuntu", pinned).unwrap();
+            assert_eq!(win[0], "wsl.exe");
+            assert!(win.contains(&"--exec".to_string()));
+        }
+    }
+
+    #[tokio::test]
+    async fn broker_capabilities_and_plan_reflect_macos_pin() {
+        let unpinned =
+            CoreSystemBroker::with_default_grants_and_pin(EffectivePolicy::default(), false);
+        let pinned =
+            CoreSystemBroker::with_default_grants_and_pin(EffectivePolicy::default(), true);
+        assert!(!unpinned.macos_pinned);
+        assert!(pinned.macos_pinned);
+        assert!(
+            pinned
+                .capabilities()
+                .contains(&SystemCapability::SandboxExec)
+        );
+        let resp = pinned
+            .execute(
+                "penguin-ai-sandbox",
+                BrokerRequest::SandboxExec {
+                    action: "plan".to_string(),
+                    sandbox_id: "sbx-1".to_string(),
+                },
+            )
+            .await
+            .expect("pinned broker plan");
+        assert!(resp.ok);
+        if cfg!(target_os = "macos") {
+            assert!(unpinned.capabilities().is_empty());
+            assert!(
+                resp.message
+                    .contains("sentrydarwin --platform=hvf --name sbx-1")
+            );
+        } else {
+            assert!(
+                unpinned
+                    .capabilities()
+                    .contains(&SystemCapability::SandboxExec)
+            );
+        }
     }
 
     #[cfg(unix)]

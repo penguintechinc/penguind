@@ -1,0 +1,44 @@
+{
+  "name": "penguintech-suite",
+  "version": "1.0.0",
+  "description": "Complete PenguinTech developer suite installing MCPs, Agentic Assistant, BuildKit, and security scanners.",
+  "kind": "suite",
+  "author": {
+    "name": "PenguinTech",
+    "url": "https://penguintech.io"
+  },
+  "category": "suites",
+  "tags": [
+    "linux-amd64",
+    "linux-arm64",
+    "windows-amd64",
+    "windows-arm64",
+    "macos-arm64",
+    "penguintech",
+    "suite",
+    "bundle"
+  ],
+  "targets": {
+    "linux": [
+      "amd64",
+      "arm64"
+    ],
+    "windows": [
+      "amd64",
+      "arm64"
+    ],
+    "macos": [
+      "arm64"
+    ]
+  },
+  "requires": [
+    "google-workspace-mcp",
+    "penguin-agentic-assistant",
+    "penguin-phone-a-friend",
+    "penguin-ollama",
+    "penguin-gemini",
+    "penguin-coderag",
+    "docker-buildkit",
+    "security-scanners"
+  ]
+}

@@ -1,0 +1,6 @@
+filesystem_policy:
+  mounts:
+  - host: /opt/homebrew
+    guest: /opt/homebrew
+    read_only: true
+    optional: true

@@ -1,0 +1,34 @@
+{
+  "name": "harness-claude",
+  "version": "1.0.0",
+  "description": "Anthropic Claude Code harness definition, auth egress, and npm package.",
+  "kind": "harness",
+  "author": {
+    "name": "PenguinTech",
+    "url": "https://penguintech.io"
+  },
+  "category": "harnesses",
+  "tags": [
+    "linux-amd64",
+    "linux-arm64",
+    "windows-amd64",
+    "windows-arm64",
+    "macos-arm64",
+    "claude",
+    "anthropic",
+    "agent"
+  ],
+  "targets": {
+    "linux": [
+      "amd64",
+      "arm64"
+    ],
+    "windows": [
+      "amd64",
+      "arm64"
+    ],
+    "macos": [
+      "arm64"
+    ]
+  }
+}

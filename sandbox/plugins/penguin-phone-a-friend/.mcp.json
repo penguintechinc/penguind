@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "phone-a-friend": {
+      "command": "${HOME}/.claude/mcp/phone-a-friend/.venv/bin/python3",
+      "args": [
+        "${HOME}/.claude/mcp/phone-a-friend/mcp-server.py"
+      ]
+    }
+  }
+}

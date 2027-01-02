@@ -1,0 +1,34 @@
+{
+  "name": "huggingface",
+  "version": "1.0.0",
+  "description": "Read-only Hugging Face Hub egress for downloading embeddings and local models.",
+  "kind": "config",
+  "author": {
+    "name": "PenguinTech",
+    "url": "https://penguintech.io"
+  },
+  "category": "models",
+  "tags": [
+    "linux-amd64",
+    "linux-arm64",
+    "windows-amd64",
+    "windows-arm64",
+    "macos-arm64",
+    "huggingface",
+    "nomic",
+    "embeddings"
+  ],
+  "targets": {
+    "linux": [
+      "amd64",
+      "arm64"
+    ],
+    "windows": [
+      "amd64",
+      "arm64"
+    ],
+    "macos": [
+      "arm64"
+    ]
+  }
+}

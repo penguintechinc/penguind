@@ -1,0 +1,13 @@
+network_policies:
+  goose_local_ollama:
+    name: goose-local-ollama
+    endpoints:
+    - host: host.gshell.internal
+      port: 11434
+      allow_private: true
+    - host: 127.0.0.1
+      port: 11434
+      allow_private: true
+    binaries:
+    - path: /usr/local/bin/goose
+    - path: /opt/gshell-agent/bin/goose

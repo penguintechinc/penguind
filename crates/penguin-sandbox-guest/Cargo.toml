@@ -1,0 +1,18 @@
+[package]
+name = "penguin-sandbox-guest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Pure-std in-sandbox PID-1 init and /proc-attributing local CONNECT proxy bridge for gshell"
+
+[[bin]]
+name = "gshell-guest"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]

@@ -142,16 +142,40 @@ jobs:
         run: cargo test -p penguin-ipc --locked
 
   ai-sandbox-platforms:
-    # Lints, builds and tests penguin-ai-sandbox on the three platforms it targets:
-    # Linux, macOS (Apple silicon) and Windows. The Linux/macOS/Windows
-    # runtime code paths are cfg-gated, so each leg exercises its own branch.
+    # Lints, builds and tests penguin-ai-sandbox and the companion sandbox
+    # crates/binaries across all 5 supported platforms:
+    #   1. Linux amd64 (dal2alpha on non-main, ubuntu-latest on main/tags/releases)
+    #   2. Linux arm64 (native ubuntu-24.04-arm hosted runner per devops.md exception 1)
+    #   3. macOS 26+ arm64 (macos-26; Intel x86_64 is explicitly unsupported)
+    #   4. Windows 11 amd64 (native windows-latest)
+    #   5. Windows 11 arm64 (cross-checked/built on windows-latest)
     # Toolchain pin matches rust-toolchain.toml; no secrets are used.
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    # Linux uses the same runner choice and container as the `rust` job; an
-    # empty `container` runs the macOS and Windows legs on the hosted runner.
+        include:
+          - name: linux-amd64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            cross: false
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            cross: false
+          - name: macos-26-arm64
+            os: macos-26
+            target: aarch64-apple-darwin
+            cross: false
+          - name: windows-amd64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            cross: false
+          - name: windows-arm64
+            os: windows-latest
+            target: aarch64-pc-windows-msvc
+            cross: true
+    # Linux amd64 uses the same runner choice and container as the `rust` job;
+    # other legs run directly on their hosted runners.
     runs-on: ${{ matrix.os != 'ubuntu-latest' && matrix.os || (((github.event_name == 'pull_request' && (github.base_ref == 'main' || github.event.pull_request.head.repo.full_name != github.repository)) || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))) || github.event_name == 'release') && 'ubuntu-latest' || fromJSON('{"group":"dal2alpha","labels":["dal2-alpha-ci"]}')) }}
     container: ${{ matrix.os == 'ubuntu-latest' && 'rust:1.97-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97' || '' }}
     steps:
@@ -161,6 +185,10 @@ jobs:
         with:
           toolchain: '1.97.0'
           components: clippy
+      - name: Add cross-compilation target
+        if: matrix.cross
+        shell: bash
+        run: rustup target add "${{ matrix.target }}"
       - name: Install protoc (Linux, pinned)
         if: runner.os == 'Linux'
         uses: ./.github/actions/setup-protoc
@@ -195,14 +223,59 @@ jobs:
           mkdir -p "$RUNNER_TEMP/protoc"
           powershell.exe -NoProfile -Command 'Expand-Archive -LiteralPath protoc.zip -DestinationPath "$env:RUNNER_TEMP\protoc" -Force'
           echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
-      - name: clippy penguin-ai-sandbox (warnings = errors)
+      - name: Verify zero ring dependency in workspace (Linux)
+        if: runner.os == 'Linux'
         shell: bash
-        run: bash scripts/ci/annotate-test-failures.sh cargo clippy -p penguin-ai-sandbox --all-targets --locked -- -D warnings
-      - name: build penguin-ai-sandbox
+        run: |
+          set -euo pipefail
+          tree_out="$(cargo tree --workspace --locked)"
+          test -n "$tree_out"
+          if printf '%s\n' "$tree_out" | grep -qE '(^|[^[:alnum:]_-])ring v[0-9]'; then
+            echo "ERROR: unexpected ring dependency found in workspace:" >&2
+            printf '%s\n' "$tree_out" | grep -E '(^|[^[:alnum:]_-])ring v[0-9]' >&2
+            exit 1
+          fi
+          echo "OK: 0 ring dependencies across $(printf '%s\n' "$tree_out" | wc -l) dependency lines in workspace"
+      - name: Verify zero ring dependency in sandbox crates (macOS/Windows)
+        if: runner.os != 'Linux'
         shell: bash
-        run: cargo build -p penguin-ai-sandbox --locked
-      - name: test penguin-ai-sandbox
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            tree_out="$(cargo tree --target "${{ matrix.target }}" -p penguin-ai-sandbox -p penguin-sandbox-core -p penguin-sandbox-guest -p penguin-sandbox-windows-core -p gshell -p gwshell --locked)"
+          else
+            tree_out="$(cargo tree -p penguin-ai-sandbox -p penguin-sandbox-core -p penguin-sandbox-guest -p penguin-sandbox-windows-core -p gshell -p gwshell --locked)"
+          fi
+          test -n "$tree_out"
+          if printf '%s\n' "$tree_out" | grep -qE '(^|[^[:alnum:]_-])ring v[0-9]'; then
+            echo "ERROR: unexpected ring dependency found in sandbox crates:" >&2
+            printf '%s\n' "$tree_out" | grep -E '(^|[^[:alnum:]_-])ring v[0-9]' >&2
+            exit 1
+          fi
+          echo "OK: 0 ring dependencies across $(printf '%s\n' "$tree_out" | wc -l) dependency lines in 6 sandbox crates"
+      - name: clippy sandbox crates (warnings = errors)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            bash scripts/ci/annotate-test-failures.sh cargo clippy --target "${{ matrix.target }}" -p penguin-ai-sandbox -p penguin-sandbox-core -p penguin-sandbox-guest -p penguin-sandbox-windows-core -p gshell -p gwshell --all-targets --locked -- -D warnings
+          else
+            bash scripts/ci/annotate-test-failures.sh cargo clippy -p penguin-ai-sandbox -p penguin-sandbox-core -p penguin-sandbox-guest -p penguin-sandbox-windows-core -p gshell -p gwshell --all-targets --locked -- -D warnings
+          fi
+      - name: build sandbox crates
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            cargo build --target "${{ matrix.target }}" -p penguin-ai-sandbox -p penguin-sandbox-core -p penguin-sandbox-guest -p penguin-sandbox-windows-core -p gshell -p gwshell --locked
+          else
+            cargo build -p penguin-ai-sandbox -p penguin-sandbox-core -p penguin-sandbox-guest -p penguin-sandbox-windows-core -p gshell -p gwshell --locked
+          fi
+      - name: test sandbox crates
+        # Native hosts only; windows-arm64 is cross-checked/built because no
+        # native GitHub-hosted Windows arm64 runner is available.
+        if: ${{ !matrix.cross }}
         shell: bash
         # The wrapper repeats each failed test as a check-run annotation and
         # keeps cargo's exit status.
-        run: bash scripts/ci/annotate-test-failures.sh cargo test -p penguin-ai-sandbox --locked -- --test-threads=2
+        run: bash scripts/ci/annotate-test-failures.sh cargo test -p penguin-ai-sandbox -p penguin-sandbox-core -p penguin-sandbox-guest -p penguin-sandbox-windows-core -p gshell -p gwshell --locked -- --test-threads=2

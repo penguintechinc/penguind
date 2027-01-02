@@ -1,0 +1,4 @@
+host_overlays:
+- name: opencode
+  target_path: /usr/local/bin/opencode
+  required: false

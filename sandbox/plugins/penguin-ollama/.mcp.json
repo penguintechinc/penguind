@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "ollama": {
+      "command": "${HOME}/.claude/mcp/ollama/.venv/bin/python3",
+      "args": [
+        "${HOME}/.claude/mcp/ollama/mcp-server.py"
+      ]
+    }
+  }
+}

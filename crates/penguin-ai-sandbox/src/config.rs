@@ -61,9 +61,18 @@ pub struct ModuleConfig {
     /// (defaults to `<data_dir>/bin`). Neither it nor anything checked inside
     /// may be writable by another user.
     pub runtime_bin_dir: Option<String>,
-    /// Optional directory containing pre-staged `gvisor.tar.bz2` (still
-    /// SHA256-verified before extraction).
+    /// Optional directory containing pre-staged `gvisor.tar.bz2` (Linux) or
+    /// `sentrydarwin.tar.gz` (macOS 26+ `arm64`), still SHA-256-verified before
+    /// extraction.
     pub runtime_asset_dir: Option<String>,
+    /// Optional 64-char lowercase hex SHA-256 digest pinning the macOS 26+
+    /// `arm64` `sentrydarwin.tar.gz` archive (see
+    /// `.github/workflows/build-sentrydarwin.yml`). Both this and
+    /// `macos_runtime_url` must be set to enable macOS runtime installs.
+    pub macos_runtime_sha256: Option<String>,
+    /// Optional HTTPS download URL for the pinned macOS 26+ `arm64`
+    /// `sentrydarwin.tar.gz` archive.
+    pub macos_runtime_url: Option<String>,
     /// Automatically install pinned `runsc` on `start()` if missing.
     pub auto_install_runtime: bool,
     /// Enable the cross-platform plugin marketplace and dynamic harnesses.
@@ -95,6 +104,8 @@ impl Default for ModuleConfig {
             socket_gid: None,
             runtime_bin_dir: None,
             runtime_asset_dir: None,
+            macos_runtime_sha256: None,
+            macos_runtime_url: None,
             auto_install_runtime: true,
             plugins_enabled: true,
             allowed_plugins: None,
@@ -134,6 +145,20 @@ impl ModuleConfig {
         {
             return Err(AiSandboxError::Config(
                 "policy_etag must be 64 lowercase hex characters".to_string(),
+            ));
+        }
+        if let Some(sha) = &self.macos_runtime_sha256
+            && !validate_etag_hex(sha)
+        {
+            return Err(AiSandboxError::Config(
+                "macos_runtime_sha256 must be 64 lowercase hex characters".to_string(),
+            ));
+        }
+        if let Some(url) = &self.macos_runtime_url
+            && !url.starts_with("https://")
+        {
+            return Err(AiSandboxError::Config(
+                "macos_runtime_url must start with https://".to_string(),
             ));
         }
         if let Some(policy) = &self.policy
@@ -196,6 +221,16 @@ pub const CONFIG_SCHEMA: &[u8] = br#"{
     },
     "runtime_asset_dir": {
       "type": ["string", "null"]
+    },
+    "macos_runtime_sha256": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "64 lowercase hex SHA-256 digest pinning the macOS 26+ arm64 sentrydarwin.tar.gz archive."
+    },
+    "macos_runtime_url": {
+      "type": ["string", "null"],
+      "pattern": "^https://",
+      "description": "HTTPS download URL for the pinned macOS 26+ arm64 sentrydarwin.tar.gz archive."
     },
     "auto_install_runtime": {
       "type": "boolean",
@@ -318,5 +353,64 @@ mod tests {
         assert!(ModuleConfig::from_bytes(v2.as_bytes()).is_err());
         let v1 = "policy:\n  version: 1\n";
         assert!(ModuleConfig::from_bytes(v1.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn macos_runtime_sha256_must_be_64_lowercase_hex() {
+        let schema_val: serde_json::Value =
+            serde_json::from_slice(CONFIG_SCHEMA).expect("valid schema json");
+        let validator = jsonschema::validator_for(&schema_val).expect("schema compiles");
+
+        let valid = "0123456789abcdef".repeat(4);
+        let ok_raw = format!("macos_runtime_sha256: {valid}\n");
+        let parsed = ModuleConfig::from_bytes(ok_raw.as_bytes()).expect("valid macos sha256");
+        assert_eq!(parsed.macos_runtime_sha256.as_deref(), Some(valid.as_str()));
+        assert!(validator.is_valid(&serde_json::json!({ "macos_runtime_sha256": valid })));
+        assert!(validator.is_valid(&serde_json::json!({ "macos_runtime_sha256": null })));
+
+        let too_short = "a".repeat(63);
+        let too_long = "a".repeat(65);
+        let uppercase = "AB".repeat(32);
+        let non_hex = "zz".repeat(32);
+        for bad in [&too_short, &too_long, &uppercase, &non_hex] {
+            let raw = format!("macos_runtime_sha256: {bad}\n");
+            let err = ModuleConfig::from_bytes(raw.as_bytes())
+                .expect_err("invalid macos_runtime_sha256 must be refused");
+            assert!(err.to_string().contains("macos_runtime_sha256"), "{err}");
+            assert!(
+                !validator.is_valid(&serde_json::json!({ "macos_runtime_sha256": bad })),
+                "schema must reject macos_runtime_sha256={bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn macos_runtime_url_must_start_with_https() {
+        let schema_val: serde_json::Value =
+            serde_json::from_slice(CONFIG_SCHEMA).expect("valid schema json");
+        let validator = jsonschema::validator_for(&schema_val).expect("schema compiles");
+
+        let ok_url = "https://example.invalid/releases/sentrydarwin-darwin-arm64.tar.gz";
+        let ok_raw = format!("macos_runtime_url: {ok_url}\n");
+        let parsed = ModuleConfig::from_bytes(ok_raw.as_bytes()).expect("valid macos url");
+        assert_eq!(parsed.macos_runtime_url.as_deref(), Some(ok_url));
+        assert!(validator.is_valid(&serde_json::json!({ "macos_runtime_url": ok_url })));
+        assert!(validator.is_valid(&serde_json::json!({ "macos_runtime_url": null })));
+
+        for bad in [
+            "http://example.invalid/sentrydarwin.tar.gz",
+            "file:///tmp/sentrydarwin.tar.gz",
+            "/tmp/sentrydarwin.tar.gz",
+            "",
+        ] {
+            let raw = format!("macos_runtime_url: \"{bad}\"\n");
+            let err = ModuleConfig::from_bytes(raw.as_bytes())
+                .expect_err("non-https macos_runtime_url must be refused");
+            assert!(err.to_string().contains("https://"), "{err}");
+            assert!(
+                !validator.is_valid(&serde_json::json!({ "macos_runtime_url": bad })),
+                "schema must reject macos_runtime_url={bad}"
+            );
+        }
     }
 }

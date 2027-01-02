@@ -1,0 +1,24 @@
+version: 1
+name: aider
+display_name: Aider
+binary: aider
+dot_dir: .aider
+windows_dot_dir:
+  base: userprofile
+  rel_path: .aider
+enable_keyring: false
+keychain_keys:
+- ANTHROPIC_API_KEY
+- OPENAI_API_KEY
+- GEMINI_API_KEY
+- GITHUB_TOKEN
+credential_providers:
+- '*'
+allowed_model_families:
+- '*'
+staged_binary_paths:
+- /opt/gshell-agent/bin/aider
+legacy_binary_paths:
+- /usr/local/bin/aider
+mcp_config:
+  format: none

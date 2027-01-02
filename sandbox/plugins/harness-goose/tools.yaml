@@ -1,0 +1,4 @@
+host_overlays:
+- name: goose
+  target_path: /usr/local/bin/goose
+  required: false

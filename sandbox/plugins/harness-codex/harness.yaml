@@ -1,0 +1,32 @@
+version: 1
+name: codex
+display_name: OpenAI Codex CLI
+binary: codex
+dot_dir: .codex
+windows_dot_dir:
+  base: userprofile
+  rel_path: .codex
+enable_keyring: true
+keychain_keys:
+- OPENAI_API_KEY
+- GITHUB_TOKEN
+credential_providers:
+- openai
+- github
+network_rule_keys:
+- codex_openai
+allowed_model_families:
+- openai
+host_search_dirs:
+- .codex/packages/standalone/releases
+staged_binary_paths:
+- /opt/gshell-agent/bin/codex
+legacy_binary_paths:
+- /usr/local/bin/codex
+mcp_config:
+  format: toml_codex
+  rel_path: .codex/config.toml
+  windows_rel_path:
+    base: userprofile
+    rel_path: .codex/config.toml
+  top_key: mcp_servers

@@ -62,6 +62,9 @@ penguin-module-aa = { path = "crates/penguin-module-aa" }
 # companion to WaddleAI's /api/v1/ai-sandbox/* control plane. Completely
 # independent of penguin-module-waddleai (no crate dependency either way).
 penguin-ai-sandbox = { path = "crates/penguin-ai-sandbox" }
+# Graduated gshell runtime core and Windows/WSL2 bridge core (zero new third-party deps).
+penguin-sandbox-core = { path = "crates/penguin-sandbox-core" }
+penguin-sandbox-windows-core = { path = "crates/penguin-sandbox-windows-core" }
 # The pure tray menu model, consumed by the penguin-tray platform shells (M7.3).
 penguin-tray-model = { path = "crates/penguin-tray-model" }
 # Desktop client (Phase 2a): IPC wrapper + keychain + OAuth glue for the Tauri shell.
@@ -246,12 +249,19 @@ axum = { version = "0.8", default-features = false, features = [
     "tokio",
 ] }
 
-# WireGuard. The kernel path goes through netlink on Linux (and wireguard-nt on
-# Windows); boringtun is the userspace fallback for hosts without kernel
-# WireGuard. Go had both paths stubbed — its Configure was a no-op returning
-# nil — so these are being wired up for the first time, not ported.
-defguard_wireguard_rs = "0.10.0"
-boringtun = "0.7.1"
+# WireGuard. The kernel path goes directly through Linux netlink sockets
+# (netlink-sys + netlink-packet-*); gotatun-noise is the userspace fallback
+# for hosts without kernel WireGuard. Default features are off on gotatun-*
+# so the workspace stays on aws-lc-rs with zero ring dependency on host targets.
+gotatun-noise = { version = "0.1.0", default-features = false, features = ["aws-lc-rs"] }
+gotatun-crypto = { version = "0.1.0", default-features = false, features = ["aws-lc-rs"] }
+gotatun-packet = "0.1.0"
+aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "alloc"] }
+netlink-packet-core = "0.9"
+netlink-packet-generic = "0.5"
+netlink-packet-route = "0.34"
+netlink-packet-wireguard = "0.5"
+netlink-sys = "0.9"
 # Reading a JWT's expiry WITHOUT verifying its signature: the token is issued to
 # us and stored by us, so we are reading our own claim to schedule a refresh,
 # not authenticating anything.
@@ -277,6 +287,7 @@ prometheus = { version = "0.14", features = ["process"] }
 # Logging. tracing replaces zap; the JSON + env-filter features cover the
 # structured-output and level-parsing parity we need.
 tracing = "0.1"
+tracing-core = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "json", "env-filter"] }
 
 # OpenTelemetry (OTLP) emission: logs, metrics, and traces alongside the

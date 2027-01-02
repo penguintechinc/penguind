@@ -172,7 +172,7 @@ impl WireGuardBackend for FakeBackend {
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-    use defguard_wireguard_rs::key::Key;
+    use crate::wireguard::Key;
 
     use super::*;
 
@@ -186,6 +186,7 @@ mod tests {
             dns: Vec::new(),
             mtu: 1420,
             keepalive: None,
+            pq_session_key: None,
         }
     }
 

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "coderag": {
+      "command": "${HOME}/.claude/mcp/coderag/run-mcp.sh",
+      "args": []
+    }
+  }
+}

@@ -15,8 +15,8 @@ use async_trait::async_trait;
 use penguin_hub_client::distribution::{HubFetcher, NetworkPolicy};
 use penguin_hub_client::{
     ClampedLicense, CredentialStore, DesiredModule, HubCache, HubClient, HubClientConfig,
-    HubMetrics, K8sSecretTokenStore, LocalCeiling, ModuleLoadError, ModuleSink, RunMode,
-    TOKEN_FILE_ENV, TokenStore, TokenStoreCandidates, run_loop, select_token_store,
+    HubMetrics, HubSettingsStore, K8sSecretTokenStore, LocalCeiling, ModuleLoadError, ModuleSink,
+    RunMode, TOKEN_FILE_ENV, TokenStore, TokenStoreCandidates, run_loop, select_token_store,
 };
 use penguin_sdk::{LicenseChecker, SecretStore};
 use serde::Deserialize;
@@ -318,6 +318,8 @@ pub struct HubSpawn {
     pub tokens: Arc<dyn TokenStore>,
     /// The flag combiner shared with the factory (licence && hub).
     pub license: Arc<ClampedLicense>,
+    /// Optional shared store receiving per-module `policy.settings` from sync bundles.
+    pub hub_settings: Option<Arc<HubSettingsStore>>,
     /// Registry the hub metrics register into.
     pub registry: prometheus::Registry,
 }
@@ -341,7 +343,7 @@ pub async fn spawn_hub_client(spawn: HubSpawn) -> Option<HubTask> {
         }
     };
     let sink = Arc::new(DaemonModuleSink::new(spawn.factory.clone()));
-    let client = match build_client(
+    let mut client = match build_client(
         &cfg,
         &spawn.state_dir,
         sink,
@@ -349,12 +351,16 @@ pub async fn spawn_hub_client(spawn: HubSpawn) -> Option<HubTask> {
         spawn.license,
         &spawn.registry,
     ) {
-        Ok(c) => Arc::new(c),
+        Ok(c) => c,
         Err(e) => {
             tracing::error!(error = %e, "hub client not started");
             return None;
         }
     };
+    if let Some(store) = spawn.hub_settings {
+        client = client.with_settings_store(store);
+    }
+    let client = Arc::new(client);
     let status = client.start().await;
     tracing::info!(?status, "hub client started");
     let cancel = CancellationToken::new();
@@ -602,6 +608,7 @@ mod tests {
                 TokenStoreKind::EncryptedFile,
             )),
             license,
+            hub_settings: None,
             registry: f.telemetry.registry().clone(),
         };
         // flag OFF (default): nothing starts even with a valid config present.
@@ -672,6 +679,7 @@ mod tests {
                 TokenStoreKind::EncryptedFile,
             )),
             license: clamped(&[HUB_CLIENT_FLAG]),
+            hub_settings: Some(Arc::new(HubSettingsStore::new())),
             registry: f.telemetry.registry().clone(),
         })
         .await

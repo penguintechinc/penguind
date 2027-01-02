@@ -32,6 +32,38 @@ pub const DEFAULT_MTU: u32 = 1420;
 /// exactly.
 pub const DEFAULT_KEEPALIVE_SECS: u64 = 25;
 
+/// Post-quantum key exchange policy for WireGuard tunnels.
+///
+/// Defaults to [`PqMode::Preferred`]: offer an ephemeral ML-KEM-1024 public
+/// key on every `connect`/`rotate` and fall back to classical X25519 only when
+/// the manager omits PQ fields entirely (partial/malformed PQ responses always
+/// fail loud). No static PSK is ever configured.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PqMode {
+    /// Negotiate ML-KEM-1024 when the manager supports it; fall back to
+    /// classical X25519 (with a warning and metric) when the manager omits PQ
+    /// fields.
+    #[default]
+    Preferred,
+    /// Require ML-KEM-1024; fail loud if the manager does not negotiate it.
+    Required,
+    /// Do not offer ML-KEM-1024; use classical X25519 only.
+    Disabled,
+}
+
+impl PqMode {
+    /// Stable lowercase identifier for logs and `status` output.
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PqMode::Preferred => "preferred",
+            PqMode::Required => "required",
+            PqMode::Disabled => "disabled",
+        }
+    }
+}
+
 /// Tobogganing's full on-disk config shape, validated by the daemon against
 /// [`CONFIG_SCHEMA`] before [`crate::module::TobogganingModule::init`] ever
 /// reads it.
@@ -62,6 +94,9 @@ pub struct ModuleConfig {
     /// portable userspace engine, `false` opts into kernel WireGuard. See
     /// [`crate::wireguard::select_backend`].
     pub embedded: bool,
+    /// Post-quantum ML-KEM-1024 key exchange policy (default: `preferred`).
+    /// Never uses a static preshared key.
+    pub pq_mode: PqMode,
 }
 
 impl Default for ModuleConfig {
@@ -89,6 +124,7 @@ impl Default for ModuleConfig {
             // still fails loudly, which is the honest behaviour until that
             // path is finished.
             embedded: false,
+            pq_mode: PqMode::Preferred,
         }
     }
 }
@@ -136,6 +172,12 @@ pub const CONFIG_SCHEMA: &str = r#"{
       "type": "boolean",
       "description": "Use the embedded userspace WireGuard engine instead of kernel WireGuard. The userspace data plane is not implemented yet and returns an explicit error, so this defaults to false.",
       "default": false
+    },
+    "pq_mode": {
+      "type": "string",
+      "enum": ["preferred", "required", "disabled"],
+      "description": "Post-quantum ML-KEM-1024 key exchange policy for WireGuard tunnels (no static PSK). Defaults to preferred (falls back to classical X25519 only when the manager omits PQ fields).",
+      "default": "preferred"
     }
   },
   "required": ["manager_url", "node_id"]
@@ -228,5 +270,33 @@ mod tests {
         });
         let errors: Vec<_> = validator.iter_errors(&instance).collect();
         assert!(errors.is_empty(), "unexpected schema errors: {errors:?}");
+    }
+
+    #[test]
+    fn pq_mode_defaults_to_preferred_and_matches_schema() {
+        assert_eq!(ModuleConfig::default().pq_mode, PqMode::Preferred);
+        let schema: serde_json::Value = serde_json::from_str(CONFIG_SCHEMA).unwrap();
+        assert_eq!(
+            schema["properties"]["pq_mode"]["default"].as_str(),
+            Some(ModuleConfig::default().pq_mode.as_str())
+        );
+
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        let bad = serde_json::json!({
+            "manager_url": "https://manager.example.com",
+            "node_id": "node-1",
+            "pq_mode": "invalid",
+        });
+        assert!(validator.iter_errors(&bad).next().is_some());
+
+        let yaml = "manager_url: https://m.example\nnode_id: n1\npq_mode: required\n";
+        let cfg: ModuleConfig = serde_norway::from_str(yaml).unwrap();
+        assert_eq!(cfg.pq_mode, PqMode::Required);
+        assert!(
+            serde_norway::from_str::<ModuleConfig>(
+                "manager_url: https://m.example\nnode_id: n1\npq_mode: bogus\n"
+            )
+            .is_err()
+        );
     }
 }

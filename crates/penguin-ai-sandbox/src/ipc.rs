@@ -33,9 +33,10 @@ use tokio_util::sync::CancellationToken;
 
 #[cfg(unix)]
 use crate::error::AiSandboxError;
+use crate::flags::ResolvedFlags;
 use crate::plugins::{McpIsolationMode, McpOsIsolationPlan};
-use crate::policy::{EffectivePolicy, FsAccess};
-use crate::store::AuditEvent;
+use crate::policy::{EffectivePolicy, FsAccess, OrcaMetadata};
+use crate::store::{AuditEvent, SandboxRecord};
 use penguin_sdk::{BrokerRequest, BrokerResponse};
 
 /// Maximum single-line IPC message size (1 MiB) to prevent unbounded memory growth.
@@ -84,8 +85,37 @@ const ACCEPT_RECOVERED_AFTER: Duration = Duration::from_millis(200);
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum IpcRequest {
+    /// Lightweight liveness and status ping.
+    Ping,
     /// Fetch the current effective policy and pending stop list.
     GetPolicy,
+    /// Force a reload of host module config and return the updated policy snapshot.
+    ReloadPolicy,
+    /// List sandboxes owned by the calling peer UID.
+    ListSandboxes,
+    /// Request stop for a sandbox owned by the calling peer UID.
+    StopSandbox {
+        /// Sandbox ID.
+        sandbox_id: String,
+    },
+    /// Prune stopped/dead-PID sandbox records owned by the calling peer UID.
+    CleanSandboxes {
+        /// When `true`, prune all stopped records owned by the caller regardless of age.
+        #[serde(default)]
+        all: bool,
+        /// Minimum age in seconds since `started_at` when `all` is `false`.
+        #[serde(default)]
+        max_age_secs: u64,
+    },
+    /// Fetch recent audit events belonging to the calling peer UID.
+    GetAuditEvents {
+        /// Optional sandbox ID filter (must be owned by caller).
+        #[serde(default)]
+        sandbox_id: Option<String>,
+        /// Maximum number of events to return (0 uses default 100; capped at 1000).
+        #[serde(default)]
+        limit: usize,
+    },
     /// Register a newly started sandbox.
     RegisterSandbox {
         /// Sandbox ID.
@@ -102,6 +132,24 @@ pub enum IpcRequest {
         /// the process's start time with the pid (Linux), so a later process
         /// given the same pid is not taken for it.
         pid: Option<u32>,
+        /// Optional human-readable session name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Optional workspace directory path.
+        #[serde(default)]
+        workdir: Option<String>,
+        /// Optional Orca UI metadata (sanitized on ingest).
+        #[serde(default)]
+        orca: Option<OrcaMetadata>,
+        /// Optional `gshell` client version string.
+        #[serde(default)]
+        gshell_version: Option<String>,
+        /// Optional guest rootfs/image fingerprint.
+        #[serde(default)]
+        guest_fingerprint: Option<String>,
+        /// Optional enabled sandbox feature tags.
+        #[serde(default)]
+        features: Vec<String>,
     },
     /// Update a sandbox's state (`"running"` or `"stopped"`).
     UpdateSandboxState {
@@ -157,6 +205,18 @@ pub struct PolicySnapshot {
     pub deny_reason: Option<String>,
     /// Running sandbox IDs that must be stopped.
     pub stop_sandbox_ids: Vec<String>,
+    /// Resolved feature flags / kill-switches.
+    #[serde(default)]
+    pub flags: ResolvedFlags,
+    /// Path to `<bin_dir>/current/runsc` when the runtime is verified installed.
+    #[serde(default)]
+    pub runtime_path: Option<String>,
+    /// Daemon module version.
+    #[serde(default)]
+    pub daemon_version: String,
+    /// Daemon host PID.
+    #[serde(default)]
+    pub daemon_pid: u32,
 }
 
 /// The outcome of a `RecordAudit` of which at least one event was stored.
@@ -175,10 +235,44 @@ pub struct AuditReceipt {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum IpcResponse {
+    /// Liveness and status response for [`IpcRequest::Ping`].
+    Pong {
+        /// Daemon module version.
+        version: String,
+        /// Daemon host PID.
+        pid: u32,
+        /// Active (non-stopped) sandboxes owned by the calling peer UID.
+        active_sandboxes: usize,
+        /// Whether this machine is in managed mode.
+        managed: bool,
+        /// Whether the pinned gVisor runtime is currently verified installed.
+        runtime_installed: bool,
+        /// Current applied policy ETag, if any.
+        policy_etag: Option<String>,
+    },
     /// Policy snapshot response.
     Policy {
         /// Snapshot payload.
         snapshot: Box<PolicySnapshot>,
+    },
+    /// Sandboxes owned by the calling peer UID.
+    SandboxList {
+        /// Owned sandbox records.
+        sandboxes: Vec<SandboxRecord>,
+    },
+    /// Summary of a [`IpcRequest::CleanSandboxes`] sweep.
+    CleanReport {
+        /// Total records owned by the caller that were examined.
+        examined: usize,
+        /// Records removed.
+        cleaned: usize,
+        /// Records retained (running, stopping, or newer than `max_age_secs`).
+        skipped: usize,
+    },
+    /// Recent audit events belonging to the calling peer UID.
+    AuditList {
+        /// Audit events (most recent first).
+        events: Vec<AuditEvent>,
     },
     /// System broker response.
     Broker {
@@ -224,10 +318,43 @@ pub enum IpcResponse {
 impl std::fmt::Debug for IpcResponse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Pong {
+                version,
+                pid,
+                active_sandboxes,
+                managed,
+                runtime_installed,
+                policy_etag,
+            } => f
+                .debug_struct("Pong")
+                .field("version", version)
+                .field("pid", pid)
+                .field("active_sandboxes", active_sandboxes)
+                .field("managed", managed)
+                .field("runtime_installed", runtime_installed)
+                .field("policy_etag", policy_etag)
+                .finish(),
             Self::Policy { snapshot } => f
                 .debug_struct("Policy")
                 .field("snapshot", snapshot)
                 .finish(),
+            Self::SandboxList { sandboxes } => f
+                .debug_struct("SandboxList")
+                .field("sandboxes", sandboxes)
+                .finish(),
+            Self::CleanReport {
+                examined,
+                cleaned,
+                skipped,
+            } => f
+                .debug_struct("CleanReport")
+                .field("examined", examined)
+                .field("cleaned", cleaned)
+                .field("skipped", skipped)
+                .finish(),
+            Self::AuditList { events } => {
+                f.debug_struct("AuditList").field("events", events).finish()
+            }
             Self::Broker { response } => f
                 .debug_struct("Broker")
                 .field("response", response)
@@ -819,6 +946,10 @@ mod tests {
                         allow_new_sandboxes: true,
                         deny_reason: None,
                         stop_sandbox_ids: Vec::new(),
+                        flags: ResolvedFlags::default(),
+                        runtime_path: None,
+                        daemon_version: String::new(),
+                        daemon_pid: 0,
                     }),
                 },
                 _ => IpcResponse::OK,
@@ -1308,6 +1439,12 @@ mod tests {
             agent: "claude".to_string(),
             started_at: "2026-12-26T10:00:00Z".to_string(),
             pid: Some(1),
+            name: None,
+            workdir: None,
+            orca: None,
+            gshell_version: None,
+            guest_fingerprint: None,
+            features: Vec::new(),
         };
         let own = i32::try_from(std::process::id()).unwrap();
         // A pid of 0 or none is a peer the daemon cannot see.
