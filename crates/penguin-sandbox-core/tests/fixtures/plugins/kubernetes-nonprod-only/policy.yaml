@@ -1,0 +1,16 @@
+kubernetes:
+  enabled: true
+  default_access: deny
+  contexts:
+    "local*": read_write
+    "*prealpha*": read_write
+    "*alpha*": read_write
+    "*beta*": read_write
+    "minikube": read_write
+    "kind-*": read_write
+    "docker-desktop": read_write
+    "colima": read_write
+    "microk8s": read_write
+    "*gamma*": deny
+    "*prod*": deny
+    "do-*": deny

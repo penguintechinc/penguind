@@ -75,9 +75,8 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use defguard_wireguard_rs::key::Key;
 use penguin_module_tobogganing::wireguard::kernel::KernelBackend;
-use penguin_module_tobogganing::wireguard::{PeerStats, TunnelSpec, WireGuardBackend};
+use penguin_module_tobogganing::wireguard::{Key, PeerStats, TunnelSpec, WireGuardBackend};
 use tempfile::NamedTempFile;
 
 /// Namespace + interface names, kept short and fixed on purpose: a run that
@@ -387,6 +386,7 @@ fn build_client_tunnel_spec(client_private_key: Key, peer_public_key: Key) -> Tu
         dns: Vec::new(),
         mtu: 1420,
         keepalive: None,
+        pq_session_key: None,
     }
 }
 

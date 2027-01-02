@@ -1,0 +1,40 @@
+{
+  "name": "google-workspace-mcp",
+  "version": "1.0.0",
+  "description": "Official Google-hosted Workspace Streamable HTTP MCP servers (Gmail, Chat, Calendar, Drive, Docs, Sheets, Slides, Tasks, People, Search) with host-side Google OAuth2 / gcloud ADC.",
+  "kind": "mcp",
+  "author": {
+    "name": "PenguinTech",
+    "url": "https://penguintech.io"
+  },
+  "category": "mcp",
+  "tags": [
+    "linux-amd64",
+    "linux-arm64",
+    "windows-amd64",
+    "windows-arm64",
+    "macos-arm64",
+    "google",
+    "google-workspace",
+    "gmail",
+    "google-chat",
+    "google-drive",
+    "google-calendar",
+    "oauth2",
+    "http-mcp",
+    "mcp-isolation-host"
+  ],
+  "targets": {
+    "linux": [
+      "amd64",
+      "arm64"
+    ],
+    "windows": [
+      "amd64",
+      "arm64"
+    ],
+    "macos": [
+      "arm64"
+    ]
+  }
+}

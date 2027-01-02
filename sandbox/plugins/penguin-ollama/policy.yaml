@@ -1,0 +1,27 @@
+mcp_servers:
+  ollama:
+    transport: stdio
+    command: ~/.claude/mcp/ollama/.venv/bin/python3
+    args:
+    - ~/.claude/mcp/ollama/mcp-server.py
+    env_pass_through:
+    - HOME
+    - OLLAMA_HOST
+    - OLLAMA_SECOND_OPINION_MODEL
+    - OLLAMA_TASK_MODEL
+    isolation:
+      mode: os
+      fs_ro:
+      - ~/.claude/mcp/ollama
+      allow_loopback: true
+      allow_network: true
+network_policies:
+  ollama_local:
+    name: ollama-local
+    endpoints:
+    - host: host.gshell.internal
+      port: 11434
+      allow_private: true
+    - host: 127.0.0.1
+      port: 11434
+      allow_private: true

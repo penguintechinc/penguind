@@ -1,0 +1,35 @@
+{
+  "name": "github-mcp",
+  "version": "1.0.0",
+  "description": "GitHub Copilot Streamable HTTP MCP server bridged with host-side OAuth2.",
+  "kind": "mcp",
+  "author": {
+    "name": "PenguinTech",
+    "url": "https://penguintech.io"
+  },
+  "category": "mcp",
+  "tags": [
+    "linux-amd64",
+    "linux-arm64",
+    "windows-amd64",
+    "windows-arm64",
+    "macos-arm64",
+    "github",
+    "oauth2",
+    "http-mcp",
+    "mcp-isolation-host"
+  ],
+  "targets": {
+    "linux": [
+      "amd64",
+      "arm64"
+    ],
+    "windows": [
+      "amd64",
+      "arm64"
+    ],
+    "macos": [
+      "arm64"
+    ]
+  }
+}

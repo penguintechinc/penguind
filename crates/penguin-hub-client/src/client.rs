@@ -27,6 +27,7 @@ use crate::model::{
     EnrollRequest, Envelope, ManifestWire, ModuleStatus, Problem, RefreshRequest, StatusReport,
     SyncBundle, TokenResponse, error_code,
 };
+use crate::settings::HubSettingsStore;
 use crate::sink::{DesiredModule, ModuleSink};
 
 /// Access tokens this close to expiry are refreshed before use.
@@ -165,6 +166,7 @@ pub struct HubClient {
     cache: HubCache,
     sink: Arc<dyn ModuleSink>,
     license: Arc<ClampedLicense>,
+    settings_store: Option<Arc<HubSettingsStore>>,
     metrics: HubMetrics,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
     state: Mutex<State>,
@@ -270,16 +272,36 @@ impl HubClient {
             cache,
             sink,
             license,
+            settings_store: None,
             metrics,
             clock: Arc::new(system_now),
             state: Mutex::new(state),
         }
     }
 
+    /// Attaches a shared store receiving per-module `policy.settings` from sync
+    /// bundles and non-stale cache restores.
+    pub fn with_settings_store(mut self, store: Arc<HubSettingsStore>) -> Self {
+        self.settings_store = Some(store);
+        self
+    }
+
     /// Replaces the clock (tests drive staleness and token expiry with it).
     pub fn with_clock(mut self, clock: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
         self.clock = clock;
         self
+    }
+
+    fn update_settings(&self, settings: &serde_json::Value, etag: Option<String>) {
+        if let Some(store) = &self.settings_store {
+            store.update(settings, etag);
+        }
+    }
+
+    fn clear_settings(&self) {
+        if let Some(store) = &self.settings_store {
+            store.clear();
+        }
     }
 
     fn now(&self) -> i64 {
@@ -321,6 +343,7 @@ impl HubClient {
             CacheLoad::Corrupt(reason) => {
                 tracing::warn!(%reason, "hub cache corrupt; deny-all until the hub answers");
                 self.license.set_deny_all(true);
+                self.clear_settings();
                 return StartStatus::DenyAll;
             }
             CacheLoad::Loaded(s) => *s,
@@ -334,6 +357,7 @@ impl HubClient {
         let age = self.now().saturating_sub(loaded.last_contact);
         if age > i64::try_from(st.max_stale_s).unwrap_or(i64::MAX) {
             st.stale = true;
+            self.clear_settings();
             tracing::warn!(
                 age_s = age,
                 "hub cache older than max_stale_s; no hub modules loaded"
@@ -341,6 +365,8 @@ impl HubClient {
             self.update_gauges(&st);
             return StartStatus::Stale;
         }
+        let cached_etag = (!loaded.etag.is_empty()).then(|| loaded.etag.clone());
+        self.update_settings(&bundle.policy.settings, cached_etag);
         let eff = clamp_policy(&self.cfg.ceiling, &bundle.policy);
         let mut all_ok = true;
         for m in &bundle.modules {
@@ -374,6 +400,7 @@ impl HubClient {
             }
             // Force a full apply when the hub returns, even if its ETag is unchanged.
             st.etag = None;
+            self.clear_settings();
         }
         st.stale = stale;
         self.update_gauges(&st);
@@ -643,6 +670,8 @@ impl HubClient {
     ) -> SyncOutcome {
         self.license.set_deny_all(false);
         self.license.set_hub_flags(bundle.flags.clone());
+        let settings_etag = (!etag.is_empty()).then(|| etag.clone());
+        self.update_settings(&bundle.policy.settings, settings_etag);
         let eff = clamp_policy(&self.cfg.ceiling, &bundle.policy);
         st.poll_s = clamp_poll_interval(bundle.poll_interval_s);
         st.max_stale_s = clamp_max_stale(&self.cfg.ceiling, bundle.max_stale_s);
@@ -916,6 +945,7 @@ impl HubClient {
         self.cache.clear();
         self.persist_high_water(st);
         self.license.set_hub_flags(BTreeMap::new());
+        self.clear_settings();
         SyncOutcome::Revoked
     }
 }

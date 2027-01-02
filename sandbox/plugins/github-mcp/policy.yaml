@@ -1,0 +1,20 @@
+mcp_servers:
+  github:
+    transport: http
+    url: https://api.githubcopilot.com/mcp/
+    headers:
+      X-MCP-Toolsets: default,actions
+    auth:
+      mode: github_oauth2
+    isolation:
+      mode: host
+network_policies:
+  github:
+    name: github
+    endpoints:
+    - host: github.com
+      port: 443
+    - host: api.github.com
+      port: 443
+    - host: api.githubcopilot.com
+      port: 443

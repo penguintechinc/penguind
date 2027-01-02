@@ -1,0 +1,1007 @@
+# Minimal Org-Neutral gVisor Sandbox Agent Policy (OpenShell Policy Schema v1 Superset)
+# Installed to ~/.config/gshell/agent-policy.yaml by setup-gshell.sh.
+# Validated offline with: gshell policy lint config/gshell/agent-policy.yaml
+#
+# Customize per organization or user without editing this base manifest:
+#   - Org profile:   scripts/setup-gshell.sh --profile penguintech
+#                    or drop fragments in /etc/gshell/policy.d/*.yaml
+#   - User drop-ins: ~/.config/gshell/policy.d/*.yaml
+#   - User local:    ~/.config/gshell/agent-policy.local.yaml
+#   - Ad-hoc:        --overlay <path> (repeatable), or --no-overlays
+
+version: 1
+
+filesystem_policy:
+  include_workdir: true
+  read_only_root: false
+  protect_git_hooks: true
+  git_parent_repo_mount: rw
+  mounts: []
+  read_only:
+    - /usr
+    - /lib
+    - /lib64
+    - /bin
+    - /sbin
+    - /etc
+  read_write:
+    - /tmp
+    - /dev/null
+    - /dev/ptmx
+    - /dev/pts
+    - /workspace
+    - /workspace/project
+    - /workspace/.git-common
+    - /sandbox
+    - /home/ubuntu
+    - /home/sandbox
+
+# best_effort skips pre-runsc host Landlock on Linux because kernel hook_sb_mount
+# unconditionally blocks runsc's CLONE_NEWNS/mount/pivot_root with EPERM; hard_requirement fails closed.
+landlock:
+  compatibility: best_effort
+
+resources:
+  cpus: 4
+  mem_mib: 4096
+  pids_max: 1024
+  nofile: 65536
+
+gvisor:
+  rootfs_mode: auto
+  linux_platform: systrap
+  macos_platform: hvf
+  overlay: memory
+  directfs: false
+  allow_userns: true
+  guest_landlock: true
+  enforce_tls_sni: true
+  enforce_binary_identity: true
+
+env:
+  pass_through:
+    - TERM
+    - TERM_PROGRAM
+    - TERM_PROGRAM_VERSION
+    - COLORTERM
+    - LANG
+    - LC_ALL
+    - LC_CTYPE
+    - NO_COLOR
+    - FORCE_COLOR
+    - COLUMNS
+    - LINES
+    - TZ
+    - EDITOR
+    - VISUAL
+    - CLAUDE_CODE_NO_FLICKER
+    - CLAUDE_CODE_FORCE_SYNC_OUTPUT
+    - CLAUDE_CODE_DISABLE_MOUSE
+    - CLAUDE_CODE_ALT_SCREEN_FULL_REPAINT
+  set:
+    DO_NOT_TRACK: "1"
+    DISABLE_TELEMETRY: "1"
+    DISABLE_ERROR_REPORTING: "1"
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+
+network_policies:
+  model_providers:
+    name: model-providers
+    endpoints:
+      - host: api.anthropic.com
+        port: 443
+      - host: "*.anthropic.com"
+        port: 443
+      - host: anthropic.com
+        port: 443
+      - host: claude.ai
+        port: 443
+      - host: "*.claude.ai"
+        port: 443
+      - host: claude.com
+        port: 443
+      - host: "*.claude.com"
+        port: 443
+      - host: api.openai.com
+        port: 443
+      - host: auth.openai.com
+        port: 443
+      - host: "*.openai.com"
+        port: 443
+      - host: openai.com
+        port: 443
+      - host: chatgpt.com
+        port: 443
+      - host: "*.chatgpt.com"
+        port: 443
+      - host: generativelanguage.googleapis.com
+        port: 443
+      - host: oauth2.googleapis.com
+        port: 443
+      - host: accounts.google.com
+        port: 443
+      - host: cloudcode-pa.googleapis.com
+        port: 443
+      - host: "*.googleapis.com"
+        port: 443
+      - host: ai.google.dev
+        port: 443
+      - host: "*.ai.google.dev"
+        port: 443
+      - host: antigravity.google
+        port: 443
+      - host: "*.antigravity.google"
+        port: 443
+      - host: codeassist.google.com
+        port: 443
+      - host: opencode.ai
+        port: 443
+      - host: "*.opencode.ai"
+        port: 443
+      - host: models.dev
+        port: 443
+    binaries:
+      - path: /usr/local/bin/agy
+      - path: /usr/local/bin/claude
+      - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
+      - path: /usr/local/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex
+      - path: /usr/local/bin/opencode
+      - path: /usr/bin/node
+      - path: /usr/bin/curl
+      - path: /usr/bin/python3
+
+  github:
+    name: github
+    endpoints:
+      - host: github.com
+        port: 443
+      - host: api.github.com
+        port: 443
+      - host: api.githubcopilot.com
+        port: 443
+      - host: "*.githubusercontent.com"
+        port: 443
+      - host: ghcr.io
+        port: 443
+    binaries:
+      - path: /usr/local/bin/agy
+      - path: /usr/local/bin/claude
+      - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
+      - path: /usr/local/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex
+      - path: /usr/local/bin/opencode
+      - path: /usr/bin/node
+      - path: /usr/bin/git
+      - path: /usr/lib/git-core/git-remote-http
+      - path: /usr/lib/git-core/git-remote-https
+      - path: /usr/libexec/git-core/git-remote-http
+      - path: /usr/libexec/git-core/git-remote-https
+      - path: /usr/bin/gh
+      - path: /usr/bin/curl
+      - path: /usr/bin/python3
+      - path: /usr/bin/go
+      - path: /usr/local/go/bin/go
+      - path: /usr/local/bin/trivy
+      - path: /usr/local/bin/gitleaks
+      - path: /usr/local/bin/trufflehog
+      - path: /usr/local/bin/cargo-audit
+      - path: /usr/local/cargo/bin/cargo-audit
+      - path: /usr/local/bin/cargo-deny
+      - path: /usr/local/cargo/bin/cargo-deny
+      - path: /usr/local/bin/zizmor
+
+  package_registries:
+    name: package-registries
+    endpoints:
+      - host: pypi.org
+        port: 443
+        access: read-only
+      - host: files.pythonhosted.org
+        port: 443
+        access: read-only
+      - host: registry.npmjs.org
+        port: 443
+        access: read-only
+      - host: registry.yarnpkg.com
+        port: 443
+        access: read-only
+      - host: nodejs.org
+        port: 443
+        access: read-only
+      - host: crates.io
+        port: 443
+        access: read-only
+      - host: index.crates.io
+        port: 443
+        access: read-only
+      - host: static.crates.io
+        port: 443
+        access: read-only
+      - host: proxy.golang.org
+        port: 443
+        access: read-only
+      - host: sum.golang.org
+        port: 443
+        access: read-only
+      - host: dl.rust-lang.org
+        port: 443
+        access: read-only
+      - host: static.rust-lang.org
+        port: 443
+        access: read-only
+      - host: rubygems.org
+        port: 443
+        access: read-only
+      - host: api.osv.dev
+        port: 443
+        access: read-only
+    binaries:
+      - path: /usr/local/bin/agy
+      - path: /usr/local/bin/claude
+      - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
+      - path: /usr/local/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex
+      - path: /usr/local/bin/opencode
+      - path: /usr/local/bin/uv
+      - path: /usr/bin/uv
+      - path: /usr/bin/node
+      - path: /usr/local/bin/node
+      - path: /usr/bin/npm
+      - path: /usr/local/bin/npm
+      - path: /usr/bin/npx
+      - path: /usr/local/bin/npx
+      - path: /usr/local/bin/pnpm
+      - path: /usr/local/bin/yarn
+      - path: /usr/local/bin/bun
+      - path: /usr/bin/cargo
+      - path: /usr/local/bin/cargo
+      - path: /usr/local/cargo/bin/cargo
+      - path: /usr/lib/rust-1.93/bin/cargo
+      - path: /usr/bin/rustup
+      - path: /usr/local/bin/rustup
+      - path: /usr/local/cargo/bin/rustup
+      - path: /usr/bin/go
+      - path: /usr/local/go/bin/go
+      - path: /usr/bin/curl
+      - path: /usr/bin/python3
+      - path: /usr/bin/python3.14
+      - path: /usr/bin/pip
+      - path: /usr/bin/pip3
+      - path: /usr/local/bin/pip
+      - path: /usr/local/bin/pip3
+      - path: /usr/local/bin/osv-scanner
+      - path: /usr/bin/osv-scanner
+      - path: /usr/local/bin/pip-audit
+      - path: /usr/bin/pip-audit
+      - path: /usr/local/bin/cargo-audit
+      - path: /usr/local/cargo/bin/cargo-audit
+      - path: /usr/local/bin/cargo-deny
+      - path: /usr/local/cargo/bin/cargo-deny
+      - path: /usr/bin/ruby
+      - path: /usr/local/bin/ruby
+      - path: /usr/bin/gem
+      - path: /usr/local/bin/gem
+      - path: /usr/bin/bundle
+      - path: /usr/local/bin/bundle
+      - path: /usr/local/bin/bundler
+      - path: /usr/local/bin/rubocop
+      - path: /usr/local/bin/eslint
+      - path: /usr/local/bin/prettier
+      - path: /usr/local/bin/golangci-lint
+
+  model_registries:
+    name: model-registries
+    endpoints:
+      - host: huggingface.co
+        port: 443
+        access: read-only
+      - host: "*.huggingface.co"
+        port: 443
+        access: read-only
+      - host: hf.co
+        port: 443
+        access: read-only
+      - host: "*.hf.co"
+        port: 443
+        access: read-only
+    binaries:
+      - path: /usr/local/bin/agy
+      - path: /usr/local/bin/claude
+      - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
+      - path: /usr/local/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex
+      - path: /usr/local/bin/opencode
+      - path: /usr/local/bin/aia
+      - path: /usr/local/bin/aa
+      - path: /usr/local/bin/aa-server
+      - path: /usr/local/bin/agentic-assistant
+      - path: /usr/local/bin/uv
+      - path: /usr/bin/uv
+      - path: /usr/bin/python3
+      - path: /usr/bin/python3.14
+      - path: /usr/bin/pip
+      - path: /usr/bin/pip3
+      - path: /usr/local/bin/pip
+      - path: /usr/local/bin/pip3
+      - path: /usr/bin/curl
+      - path: /usr/bin/git
+      - path: /usr/lib/git-core/git-remote-http
+      - path: /usr/lib/git-core/git-remote-https
+      - path: /usr/libexec/git-core/git-remote-http
+      - path: /usr/libexec/git-core/git-remote-https
+      - path: /usr/bin/node
+      - path: /usr/local/bin/node
+      - path: /usr/bin/ollama
+      - path: /usr/local/bin/ollama
+
+  security_scanners:
+    name: security-scanners
+    endpoints:
+      - host: api.osv.dev
+        port: 443
+        access: read-only
+      - host: semgrep.dev
+        port: 443
+        access: read-only
+      - host: "*.semgrep.dev"
+        port: 443
+        access: read-only
+      - host: mirror.gcr.io
+        port: 443
+        access: read-only
+      - host: toolbox-data.anchore.com
+        port: 443
+        access: read-only
+      - host: rustsec.org
+        port: 443
+        access: read-only
+      - host: vuln.go.dev
+        port: 443
+        access: read-only
+    binaries:
+      - path: /usr/bin/shellcheck
+      - path: /usr/local/bin/shellcheck
+      - path: /usr/local/bin/hadolint
+      - path: /usr/bin/hadolint
+      - path: /usr/local/bin/trivy
+      - path: /usr/bin/trivy
+      - path: /usr/local/bin/gitleaks
+      - path: /usr/bin/gitleaks
+      - path: /usr/local/bin/trufflehog
+      - path: /usr/bin/trufflehog
+      - path: /usr/local/bin/osv-scanner
+      - path: /usr/bin/osv-scanner
+      - path: /usr/local/bin/semgrep
+      - path: /usr/bin/semgrep
+      - path: /usr/local/bin/bandit
+      - path: /usr/bin/bandit
+      - path: /usr/local/bin/pip-audit
+      - path: /usr/bin/pip-audit
+      - path: /usr/local/bin/checkov
+      - path: /usr/bin/checkov
+      - path: /usr/local/bin/ruff
+      - path: /usr/bin/ruff
+      - path: /usr/local/bin/grype
+      - path: /usr/bin/grype
+      - path: /usr/local/bin/syft
+      - path: /usr/bin/syft
+      - path: /usr/local/bin/govulncheck
+      - path: /usr/local/bin/gosec
+      - path: /usr/local/bin/cargo-audit
+      - path: /usr/local/cargo/bin/cargo-audit
+      - path: /usr/local/bin/cargo-deny
+      - path: /usr/local/cargo/bin/cargo-deny
+      - path: /usr/local/bin/zizmor
+      - path: /usr/bin/zizmor
+      - path: /usr/local/bin/kube-score
+      - path: /usr/local/bin/kubesec
+      - path: /usr/local/bin/kubescape
+      - path: /usr/bin/ruby
+      - path: /usr/local/bin/ruby
+      - path: /usr/local/bin/rubocop
+      - path: /usr/bin/rubocop
+      - path: /usr/local/bin/eslint
+      - path: /usr/local/bin/prettier
+      - path: /usr/local/bin/golangci-lint
+      - path: /usr/local/bin/staticcheck
+      - path: /usr/local/bin/mypy
+      - path: /usr/bin/mypy
+      - path: /usr/bin/yamllint
+      - path: /usr/local/bin/yamllint
+      - path: /usr/local/bin/actionlint
+      - path: /usr/local/bin/tflint
+      - path: /usr/bin/shfmt
+      - path: /usr/local/bin/shfmt
+      - path: /usr/local/bin/clippy-driver
+      - path: /usr/local/bin/cargo-clippy
+      - path: /usr/bin/python3
+      - path: /usr/bin/curl
+
+  cdn_releases:
+    name: cdn-releases
+    endpoints:
+      - host: gvisor.dev
+        port: 443
+      - host: storage.googleapis.com
+        port: 443
+      - host: dl.google.com
+        port: 443
+      - host: objects.githubusercontent.com
+        port: 443
+      - host: release-assets.githubusercontent.com
+        port: 443
+    binaries:
+      - path: /usr/local/bin/agy
+      - path: /usr/local/bin/claude
+      - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
+      - path: /usr/local/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex
+      - path: /usr/local/bin/opencode
+      - path: /usr/bin/gh
+      - path: /usr/bin/curl
+      - path: /usr/bin/python3
+      - path: /usr/bin/go
+      - path: /usr/local/go/bin/go
+
+  public_docs:
+    name: public-docs
+    endpoints:
+      - host: docs.rs
+        port: 443
+      - host: developer.mozilla.org
+        port: 443
+      - host: docs.python.org
+        port: 443
+      - host: nodejs.org
+        port: 443
+    binaries:
+      - path: /usr/local/bin/gshell-safe-fetch-mcp
+      - path: /usr/bin/curl
+      - path: /usr/bin/python3
+
+  cloudflare:
+    name: cloudflare
+    endpoints:
+      - host: cloudflare.com
+        port: 443
+        access: read-only
+      - host: "*.cloudflare.com"
+        port: 443
+        access: read-only
+    binaries:
+      - path: /usr/local/bin/agy
+      - path: /usr/local/bin/claude
+      - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
+      - path: /usr/local/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex
+      - path: /usr/local/bin/opencode
+      - path: /usr/local/bin/gshell-safe-fetch-mcp
+      - path: /usr/local/bin/wrangler
+      - path: /usr/bin/wrangler
+      - path: /usr/local/bin/cloudflared
+      - path: /usr/bin/cloudflared
+      - path: /usr/bin/node
+      - path: /usr/local/bin/node
+      - path: /usr/bin/curl
+      - path: /usr/bin/python3
+
+  searxng_local:
+    name: searxng-local
+    endpoints:
+      - host: host.gshell.internal
+        port: 18888
+        allow_private: true
+      - host: host.openshell.internal
+        port: 18888
+        allow_private: true
+      - host: 127.0.0.1
+        port: 18888
+        allow_private: true
+    binaries:
+      - path: /usr/local/bin/gshell-safe-fetch-mcp
+      - path: /usr/local/bin/agy
+      - path: /usr/local/bin/claude
+      - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
+      - path: /usr/local/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex
+      - path: /usr/local/bin/opencode
+      - path: /usr/bin/curl
+      - path: /usr/bin/python3
+
+  gemini_google:
+    name: gemini-google
+    endpoints:
+      - host: generativelanguage.googleapis.com
+        port: 443
+      - host: oauth2.googleapis.com
+        port: 443
+      - host: accounts.google.com
+        port: 443
+      - host: cloudcode-pa.googleapis.com
+        port: 443
+      - host: "*.googleapis.com"
+        port: 443
+      - host: ai.google.dev
+        port: 443
+      - host: "*.ai.google.dev"
+        port: 443
+      - host: antigravity.google
+        port: 443
+      - host: "*.antigravity.google"
+        port: 443
+      - host: codeassist.google.com
+        port: 443
+      - host: www.gstatic.com
+        port: 443
+      - host: lh3.googleusercontent.com
+        port: 443
+    binaries:
+      - path: /usr/local/bin/agy
+      - path: /usr/bin/node
+      - path: /usr/bin/curl
+      - path: /usr/bin/python3
+
+  google_workspace_mcp:
+    name: google-workspace-mcp
+    endpoints:
+      - host: gmailmcp.googleapis.com
+        port: 443
+      - host: chatmcp.googleapis.com
+        port: 443
+      - host: calendarmcp.googleapis.com
+        port: 443
+      - host: drivemcp.googleapis.com
+        port: 443
+      - host: docsmcp.googleapis.com
+        port: 443
+      - host: sheetsmcp.googleapis.com
+        port: 443
+      - host: slidesmcp.googleapis.com
+        port: 443
+      - host: tasksmcp.googleapis.com
+        port: 443
+      - host: people.googleapis.com
+        port: 443
+      - host: workspacemcp.googleapis.com
+        port: 443
+      - host: oauth2.googleapis.com
+        port: 443
+      - host: accounts.google.com
+        port: 443
+    binaries:
+      - path: /usr/local/bin/agy
+      - path: /usr/local/bin/claude
+      - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
+      - path: /usr/local/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex
+      - path: /usr/local/bin/opencode
+      - path: /usr/local/bin/hermes
+      - path: /opt/gshell-agent/bin/hermes
+      - path: /usr/bin/node
+      - path: /usr/bin/curl
+      - path: /usr/bin/python3
+
+  claude_auth:
+    name: claude-auth
+    endpoints:
+      - host: claude.ai
+        port: 443
+      - host: "*.claude.ai"
+        port: 443
+      - host: claude.com
+        port: 443
+      - host: "*.claude.com"
+        port: 443
+      - host: console.anthropic.com
+        port: 443
+      - host: platform.claude.com
+        port: 443
+      - host: api.anthropic.com
+        port: 443
+      - host: "*.anthropic.com"
+        port: 443
+      - host: anthropic.com
+        port: 443
+    binaries:
+      - path: /usr/local/bin/claude
+      - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
+      - path: /usr/bin/node
+      - path: /usr/bin/curl
+
+  codex_openai:
+    name: codex-openai
+    endpoints:
+      - host: api.openai.com
+        port: 443
+      - host: auth.openai.com
+        port: 443
+      - host: "*.openai.com"
+        port: 443
+      - host: openai.com
+        port: 443
+      - host: chatgpt.com
+        port: 443
+      - host: "*.chatgpt.com"
+        port: 443
+    binaries:
+      - path: /usr/local/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex
+      - path: /usr/bin/node
+      - path: /usr/bin/curl
+
+  opencode_upstream:
+    name: opencode-upstream
+    endpoints:
+      - host: opencode.ai
+        port: 443
+      - host: "*.opencode.ai"
+        port: 443
+      - host: models.dev
+        port: 443
+    binaries:
+      - path: /usr/local/bin/opencode
+      - path: /usr/bin/node
+      - path: /usr/bin/curl
+
+  opencode_local_llm:
+    name: opencode-local-llm
+    endpoints:
+      # FastFlowLM (default 52625, NPU serve 62625)
+      - host: host.gshell.internal
+        port: 52625
+        allow_private: true
+      - host: host.openshell.internal
+        port: 52625
+        allow_private: true
+      - host: 127.0.0.1
+        port: 52625
+        allow_private: true
+      - host: host.gshell.internal
+        port: 62625
+        allow_private: true
+      - host: host.openshell.internal
+        port: 62625
+        allow_private: true
+      - host: 127.0.0.1
+        port: 62625
+        allow_private: true
+      # Lemonade Server (default 8000, snap daemon 13305)
+      - host: host.gshell.internal
+        port: 8000
+        allow_private: true
+      - host: host.openshell.internal
+        port: 8000
+        allow_private: true
+      - host: 127.0.0.1
+        port: 8000
+        allow_private: true
+      - host: host.gshell.internal
+        port: 13305
+        allow_private: true
+      - host: host.openshell.internal
+        port: 13305
+        allow_private: true
+      - host: 127.0.0.1
+        port: 13305
+        allow_private: true
+      # Unsloth Studio (local GPU 8888)
+      - host: host.gshell.internal
+        port: 8888
+        allow_private: true
+      - host: host.openshell.internal
+        port: 8888
+        allow_private: true
+      - host: 127.0.0.1
+        port: 8888
+        allow_private: true
+      # Ollama (local 11434)
+      - host: host.gshell.internal
+        port: 11434
+        allow_private: true
+      - host: host.openshell.internal
+        port: 11434
+        allow_private: true
+      - host: 127.0.0.1
+        port: 11434
+        allow_private: true
+    binaries:
+      - path: /usr/local/bin/opencode
+      - path: /usr/bin/node
+      - path: /usr/bin/curl
+
+credentials:
+  anthropic:
+    secret_key: ANTHROPIC_API_KEY
+    upstream_url: https://api.anthropic.com
+    inject_header: x-api-key
+    inject_prefix: ""
+    env_var: ANTHROPIC_API_KEY
+    base_url_env: ANTHROPIC_BASE_URL
+    base_url_suffix: ""
+    binaries:
+      - path: /usr/local/bin/agy
+      - path: /usr/local/bin/claude
+      - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
+      - path: /usr/local/bin/codex
+      - path: /usr/local/bin/opencode
+      - path: /usr/bin/node
+      - path: /usr/bin/curl
+      - path: /usr/bin/python3
+
+  openai:
+    secret_key: OPENAI_API_KEY
+    upstream_url: https://api.openai.com
+    inject_header: Authorization
+    inject_prefix: "Bearer "
+    env_var: OPENAI_API_KEY
+    base_url_env: OPENAI_BASE_URL
+    base_url_suffix: /v1
+    binaries:
+      - path: /usr/local/bin/agy
+      - path: /usr/local/bin/claude
+      - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
+      - path: /usr/local/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex
+      - path: /usr/local/bin/opencode
+      - path: /usr/bin/node
+      - path: /usr/bin/curl
+      - path: /usr/bin/python3
+
+  gemini:
+    secret_key: GEMINI_API_KEY
+    upstream_url: https://generativelanguage.googleapis.com
+    inject_header: x-goog-api-key
+    inject_prefix: ""
+    env_var: GEMINI_API_KEY
+    base_url_env: GOOGLE_GEMINI_BASE_URL
+    base_url_suffix: ""
+    binaries:
+      - path: /usr/local/bin/agy
+      - path: /usr/local/bin/claude
+      - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
+      - path: /usr/local/bin/codex
+      - path: /usr/local/bin/opencode
+      - path: /usr/bin/node
+      - path: /usr/bin/curl
+      - path: /usr/bin/python3
+
+  github:
+    secret_key: GITHUB_TOKEN
+    upstream_url: https://api.github.com
+    inject_header: Authorization
+    inject_prefix: "Bearer "
+    base_url_env: GITHUB_API_URL
+    base_url_suffix: ""
+    binaries:
+      - path: /usr/local/bin/agy
+      - path: /usr/local/bin/claude
+      - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
+      - path: /usr/local/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex
+      - path: /usr/local/bin/opencode
+      - path: /usr/bin/node
+      - path: /usr/bin/git
+      - path: /usr/lib/git-core/git-remote-http
+      - path: /usr/lib/git-core/git-remote-https
+      - path: /usr/libexec/git-core/git-remote-http
+      - path: /usr/libexec/git-core/git-remote-https
+      - path: /usr/bin/gh
+      - path: /usr/bin/curl
+      - path: /usr/bin/python3
+      - path: /usr/bin/go
+      - path: /usr/local/go/bin/go
+
+mcp_servers:
+  github:
+    transport: http
+    url: https://api.githubcopilot.com/mcp/
+    headers:
+      X-MCP-Toolsets: default,actions
+    auth:
+      mode: github_oauth2
+  google-gmail:
+    transport: http
+    enabled: false
+    url: https://gmailmcp.googleapis.com/mcp/v1
+    auth:
+      mode: google_oauth2
+      secret_key: GOOGLE_WORKSPACE_OAUTH_TOKEN
+      scopes:
+        - https://www.googleapis.com/auth/gmail.modify
+        - https://www.googleapis.com/auth/gmail.compose
+    isolation:
+      mode: host
+  google-chat:
+    transport: http
+    enabled: false
+    url: https://chatmcp.googleapis.com/mcp/v1
+    auth:
+      mode: google_oauth2
+      secret_key: GOOGLE_WORKSPACE_OAUTH_TOKEN
+      scopes:
+        - https://www.googleapis.com/auth/chat.spaces.readonly
+        - https://www.googleapis.com/auth/chat.messages
+    isolation:
+      mode: host
+  google-calendar:
+    transport: http
+    enabled: false
+    url: https://calendarmcp.googleapis.com/mcp/v1
+    auth:
+      mode: google_oauth2
+      secret_key: GOOGLE_WORKSPACE_OAUTH_TOKEN
+      scopes:
+        - https://www.googleapis.com/auth/calendar
+    isolation:
+      mode: host
+  google-drive:
+    transport: http
+    enabled: false
+    url: https://drivemcp.googleapis.com/mcp/v1
+    auth:
+      mode: google_oauth2
+      secret_key: GOOGLE_WORKSPACE_OAUTH_TOKEN
+      scopes:
+        - https://www.googleapis.com/auth/drive
+    isolation:
+      mode: host
+  google-docs:
+    transport: http
+    enabled: false
+    url: https://docsmcp.googleapis.com/mcp/v1
+    auth:
+      mode: google_oauth2
+      secret_key: GOOGLE_WORKSPACE_OAUTH_TOKEN
+      scopes:
+        - https://www.googleapis.com/auth/documents
+    isolation:
+      mode: host
+  google-sheets:
+    transport: http
+    enabled: false
+    url: https://sheetsmcp.googleapis.com/mcp/v1
+    auth:
+      mode: google_oauth2
+      secret_key: GOOGLE_WORKSPACE_OAUTH_TOKEN
+      scopes:
+        - https://www.googleapis.com/auth/spreadsheets
+    isolation:
+      mode: host
+  google-slides:
+    transport: http
+    enabled: false
+    url: https://slidesmcp.googleapis.com/mcp/v1
+    auth:
+      mode: google_oauth2
+      secret_key: GOOGLE_WORKSPACE_OAUTH_TOKEN
+      scopes:
+        - https://www.googleapis.com/auth/presentations
+    isolation:
+      mode: host
+  google-tasks:
+    transport: http
+    enabled: false
+    url: https://tasksmcp.googleapis.com/mcp/v1
+    auth:
+      mode: google_oauth2
+      secret_key: GOOGLE_WORKSPACE_OAUTH_TOKEN
+      scopes:
+        - https://www.googleapis.com/auth/tasks
+    isolation:
+      mode: host
+  google-people:
+    transport: http
+    enabled: false
+    url: https://people.googleapis.com/mcp/v1
+    auth:
+      mode: google_oauth2
+      secret_key: GOOGLE_WORKSPACE_OAUTH_TOKEN
+      scopes:
+        - https://www.googleapis.com/auth/contacts.readonly
+    isolation:
+      mode: host
+  google-workspace-search:
+    transport: http
+    enabled: false
+    url: https://workspacemcp.googleapis.com/mcp/v1
+    auth:
+      mode: google_oauth2
+      secret_key: GOOGLE_WORKSPACE_OAUTH_TOKEN
+      scopes:
+        - https://www.googleapis.com/auth/drive.readonly
+        - https://www.googleapis.com/auth/gmail.readonly
+        - https://www.googleapis.com/auth/chat.messages.readonly
+    isolation:
+      mode: host
+
+kubernetes:
+  enabled: true
+  default_access: deny
+  deny_secrets_on_readonly: false
+  contexts:
+    "local*": read_write
+    "*prealpha*": read_write
+    "*alpha*": read_write
+    "*beta*": read_write
+    "minikube": read_write
+    "kind-*": read_write
+    "docker-desktop": read_write
+    "colima": read_write
+    "microk8s": read_write
+    "*gamma*": read_only
+    "*prod*": read_only
+    "do-*": read_only
+
+# Host-side Orca Bot Bridge (bot sessions ONLY; never active for standard sessions).
+# Keeps host orca-runtime.json (authToken) and ORCA_BOT_TOOLS_TOKEN strictly on the host.
+orca_bot:
+  enabled: true
+  allow_bot_mcps: true
+  allow_methods:
+    - "status.get"
+    - "agentSession.toolCaller"
+    - "bots.*"
+    - "connector.*"
+    - "slack.*"
+    - "google.status"
+    - "google.readDownload"
+    - "google.bot.set"
+    - "gmail.*"
+    - "calendar.*"
+    - "contacts.*"
+    - "drive.*"
+    - "docs.*"
+    - "sheets.*"
+    - "linear.*"
+    - "jira.*"
+    - "discord.*"
+    - "telegram.*"
+    - "lark.*"
+    - "webhooks.call"
+    - "webhooks.calls"
+    - "webhooks.card"
+    - "webhooks.check"
+    - "webhooks.list"
+    - "skills.discover"
+    - "skills.share"
+    - "artifacts.*"
+    - "mcpServers.list"
+  deny_methods:
+    - "terminal.*"
+    - "computer.*"
+    - "plugin.*"
+    - "account.*"
+    - "worktree.*"
+    - "repo.*"
+    - "project.*"
+    - "host.*"
+    - "environment.*"
+    - "agent.*"
+    - "orchestration.*"
+    - "settings.*"
+    - "emulator.*"
+    - "browser.*"
+    - "vm.*"
+    - "mcpServers.connect"
+
+# Host-side Git Credential Proxy (live host token resolution; survives mid-session refreshes).
+# Keeps GH_TOKEN / GITHUB_TOKEN out of guest env and serves HTTPS-only allowlisted hosts.
+git_credentials:
+  enabled: true
+  allow_hosts:
+    - "github.com"
+    - "gist.github.com"
+  deny_hosts: []
+  allow_host_git_credential_fill: false

@@ -1,0 +1,35 @@
+{
+  "name": "penguin-phone-a-friend",
+  "version": "1.0.0",
+  "description": "PenguinTech Phone-a-Friend cross-harness second-opinion host stdio MCP.",
+  "kind": "mcp",
+  "author": {
+    "name": "PenguinTech",
+    "url": "https://penguintech.io"
+  },
+  "category": "mcp",
+  "tags": [
+    "linux-amd64",
+    "linux-arm64",
+    "windows-amd64",
+    "windows-arm64",
+    "macos-arm64",
+    "phone-a-friend",
+    "review",
+    "stdio-mcp",
+    "mcp-isolation-host"
+  ],
+  "targets": {
+    "linux": [
+      "amd64",
+      "arm64"
+    ],
+    "windows": [
+      "amd64",
+      "arm64"
+    ],
+    "macos": [
+      "arm64"
+    ]
+  }
+}

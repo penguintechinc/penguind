@@ -1,0 +1,36 @@
+{
+  "name": "harness-hermes",
+  "version": "1.0.0",
+  "description": "Nous Research Hermes Agent harness (.hermes state mirror, YAML mcp_servers sync, OpenRouter/Nous/local LLM egress).",
+  "kind": "harness",
+  "author": {
+    "name": "PenguinTech",
+    "url": "https://penguintech.io"
+  },
+  "category": "harnesses",
+  "tags": [
+    "linux-amd64",
+    "linux-arm64",
+    "windows-amd64",
+    "windows-arm64",
+    "macos-arm64",
+    "hermes",
+    "hermes-agent",
+    "nous",
+    "mcp",
+    "agent"
+  ],
+  "targets": {
+    "linux": [
+      "amd64",
+      "arm64"
+    ],
+    "windows": [
+      "amd64",
+      "arm64"
+    ],
+    "macos": [
+      "arm64"
+    ]
+  }
+}

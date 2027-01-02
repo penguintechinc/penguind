@@ -32,6 +32,7 @@ serde_json.workspace = true
 # penguin-daemon's ConfigStore and penguin-module-squawk both use, so every
 # engine agrees on the YAML -> JSON bridge.
 serde-norway.workspace = true
+base64.workspace = true
 # Registers the module's six collectors into the shared daemon registry via
 # `penguin_sdk::Metrics`.
 prometheus.workspace = true
@@ -60,15 +61,22 @@ rustls.workspace = true
 # gate.
 jsonwebtoken = { workspace = true, features = ["aws_lc_rs"] }
 
-# WireGuard kernel backend (Linux netlink) and the `Key`/`IpAddrMask` value
-# types shared by both backends. Not platform-gated at the dependency level
-# — only `wireguard/kernel.rs` itself is `#[cfg(target_os = "linux")]`;
-# `Key`/`IpAddrMask` are plain data types usable everywhere.
-defguard_wireguard_rs.workspace = true
-# WireGuard userspace protocol engine (Noise handshake state machine only —
-# no TUN/socket/event loop; see `wireguard/userspace.rs` module doc for
-# exactly what this backend does and does not implement).
-boringtun.workspace = true
+# WireGuard userspace protocol engine (Noise handshake state machine only;
+# default features off to keep crypto on aws-lc-rs, never ring).
+gotatun-noise.workspace = true
+gotatun-crypto.workspace = true
+gotatun-packet.workspace = true
+aws-lc-rs.workspace = true
+zeroize.workspace = true
+
+# Linux kernel WireGuard over netlink (used by `wireguard/kernel.rs`, which is
+# `#[cfg(target_os = "linux")]`).
+[target.'cfg(target_os = "linux")'.dependencies]
+netlink-packet-core.workspace = true
+netlink-packet-generic.workspace = true
+netlink-packet-route.workspace = true
+netlink-packet-wireguard.workspace = true
+netlink-sys.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

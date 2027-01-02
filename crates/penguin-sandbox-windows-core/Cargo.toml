@@ -1,0 +1,22 @@
+[package]
+name = "penguin-sandbox-windows-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Cross-platform Windows/WSL2 path guards, secret staging, and launcher core for gwshell"
+
+[lib]
+name = "penguin_sandbox_windows_core"
+path = "src/lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-core.workspace = true

@@ -544,18 +544,21 @@ fn render_macos_sbpl(rules: &[McpPathRule], ports: &[u16]) -> Result<String, AiS
 /// Dynamic agent harness profile (built-in or plugin-supplied).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessProfile {
-    /// Harness identifier (`claude`, `codex`, `agy`, `opencode`, or custom).
+    /// Harness identifier (`claude`, `codex`, `agy`, `opencode`, `hermes`, or custom).
     pub name: String,
     /// Human-readable display name.
     pub display_name: String,
     /// Primary CLI binary name.
     pub binary: String,
-    /// Agent dot-directory under `$HOME` (e.g. `.claude`, `.codex`).
+    /// Agent dot-directory under `$HOME` (e.g. `.claude`, `.codex`, `.hermes`).
     #[serde(default)]
     pub dot_dirs: Vec<String>,
     /// Whether this harness ships as a built-in profile.
     #[serde(default)]
     pub builtin: bool,
+    /// Whether this harness supports persistent sandbox sessions (`--persist`).
+    #[serde(default)]
+    pub persistent_sessions: bool,
 }
 
 /// Registry of built-in and plugin-supplied agent harnesses.
@@ -565,15 +568,22 @@ pub struct HarnessRegistry {
 }
 
 impl HarnessRegistry {
-    /// Builds a registry pre-populated with the 4 built-in harnesses
-    /// (`claude`, `codex`, `agy`, `opencode`).
+    /// Builds a registry pre-populated with the 5 built-in harnesses
+    /// (`claude`, `codex`, `agy`, `opencode`, `hermes`).
     pub fn with_builtins() -> Self {
         let mut reg = Self::default();
-        for (name, display, bin, dot) in [
-            ("claude", "Claude Code", "claude", ".claude"),
-            ("codex", "OpenAI Codex", "codex", ".codex"),
-            ("agy", "Google Antigravity", "agy", ".gemini"),
-            ("opencode", "OpenCode", "opencode", ".local/share/opencode"),
+        for (name, display, bin, dot, persistent_sessions) in [
+            ("claude", "Claude Code", "claude", ".claude", false),
+            ("codex", "OpenAI Codex", "codex", ".codex", false),
+            ("agy", "Google Antigravity", "agy", ".gemini", false),
+            (
+                "opencode",
+                "OpenCode",
+                "opencode",
+                ".local/share/opencode",
+                false,
+            ),
+            ("hermes", "Hermes Agent", "hermes", ".hermes", true),
         ] {
             reg.register(HarnessProfile {
                 name: name.to_string(),
@@ -581,6 +591,7 @@ impl HarnessRegistry {
                 binary: bin.to_string(),
                 dot_dirs: vec![dot.to_string()],
                 builtin: true,
+                persistent_sessions,
             });
         }
         reg
@@ -1424,6 +1435,7 @@ mod tests {
                 binary: "custom-agent".to_string(),
                 dot_dirs: vec![".custom-agent".to_string()],
                 builtin: false,
+                persistent_sessions: false,
             }),
             mcp_isolation: McpIsolationMode::Host,
         };
@@ -1435,6 +1447,12 @@ mod tests {
         let loaded = PluginRegistry::load(dir.path()).unwrap();
         let harnesses = loaded.build_harness_registry(|_| true);
         assert!(harnesses.get("claude").is_some());
+        assert!(harnesses.get("hermes").is_some());
+        let hermes = harnesses.get("hermes").unwrap();
+        assert_eq!(hermes.binary, "hermes");
+        assert_eq!(hermes.dot_dirs, vec![".hermes".to_string()]);
+        assert!(hermes.builtin);
+        assert!(hermes.persistent_sessions);
         assert!(harnesses.get("custom-agent").is_some());
 
         let mut loaded = loaded;

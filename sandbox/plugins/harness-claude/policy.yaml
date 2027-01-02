@@ -1,0 +1,12 @@
+network_policies:
+  claude_auth:
+    name: claude-auth
+    endpoints:
+    - host: api.anthropic.com
+      port: 443
+    - host: '*.anthropic.com'
+      port: 443
+    - host: claude.ai
+      port: 443
+    - host: '*.claude.ai'
+      port: 443

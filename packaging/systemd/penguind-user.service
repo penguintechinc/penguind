@@ -1,0 +1,28 @@
+# penguind — PenguinTech endpoint agent daemon (desktop user-mode unit).
+# Replaces penguintech-gshelld.service. Install to
+# ~/.config/systemd/user/penguind-user.service (or /etc/systemd/user/penguind-user.service)
+# and enable with `systemctl --user enable --now penguind-user.service`.
+[Unit]
+Description=Penguin endpoint agent daemon (desktop user session)
+Documentation=https://www.penguintech.io
+
+[Service]
+Type=simple
+Environment=PENGUIND_RUN_MODE=desktop
+ExecStart=/usr/bin/penguind --config-dir %h/.config/penguin --state-dir %h/.local/state/penguind --socket %t/penguin/penguind.sock
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+
+# Per-user runtime directory created under $XDG_RUNTIME_DIR (%t/penguin).
+RuntimeDirectory=penguin
+RuntimeDirectoryMode=0700
+
+# Hardening. Do NOT set ProtectHome=true or PrivateTmp=true on the user unit:
+# desktop users run gshell against their home worktrees and user-session sockets.
+NoNewPrivileges=true
+LockPersonality=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=default.target

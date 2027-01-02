@@ -1,0 +1,34 @@
+{
+  "name": "penguin-agentic-assistant",
+  "version": "1.0.0",
+  "description": "Agentic Assistant (aa_edge :8785) loopback egress and aia host overlay.",
+  "kind": "config",
+  "author": {
+    "name": "PenguinTech",
+    "url": "https://penguintech.io"
+  },
+  "category": "penguintech",
+  "tags": [
+    "linux-amd64",
+    "linux-arm64",
+    "windows-amd64",
+    "windows-arm64",
+    "macos-arm64",
+    "agentic-assistant",
+    "aia",
+    "aa-edge"
+  ],
+  "targets": {
+    "linux": [
+      "amd64",
+      "arm64"
+    ],
+    "windows": [
+      "amd64",
+      "arm64"
+    ],
+    "macos": [
+      "arm64"
+    ]
+  }
+}

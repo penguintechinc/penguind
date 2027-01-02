@@ -1,0 +1,54 @@
+{
+  "manifestVersion": 2,
+  "id": "gvisor-sandboxes",
+  "name": "gVisor Sandboxes",
+  "version": "0.1.0",
+  "description": "Monitor, stop and restart gshell/gwshell gVisor sandboxes and the gshelld service on Linux, macOS (arm64), and Windows 11 (amd64/arm64).",
+  "engines": {
+    "orca": ">=1.4.259"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.mjs",
+  "contributes": {
+    "panels": [
+      {
+        "id": "gvisor-sandboxes",
+        "title": "gVisor Sandboxes",
+        "icon": "layers",
+        "entry": "panel/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      { "id": "gvisor", "text": "gVisor", "icon": "layers" }
+    ],
+    "commands": [
+      { "id": "gvisor-sandboxes.refresh", "title": "gVisor Sandboxes: Refresh" },
+      { "id": "gvisor-sandboxes.reload-policy", "title": "gVisor Sandboxes: Reload Policy (Live)" },
+      { "id": "gvisor-sandboxes.upgrade-sandboxes", "title": "gVisor Sandboxes: Upgrade Outdated Sandboxes" },
+      { "id": "gvisor-sandboxes.clean", "title": "gVisor Sandboxes: Clean Up Exited/Stopped Sandboxes" },
+      { "id": "gvisor-sandboxes.service-start", "title": "gVisor Sandboxes: Start Service" },
+      { "id": "gvisor-sandboxes.service-stop", "title": "gVisor Sandboxes: Stop Service" },
+      { "id": "gvisor-sandboxes.service-restart", "title": "gVisor Sandboxes: Restart Service" }
+    ],
+    "events": [
+      { "on": "agent.status.changed" },
+      { "on": "workspace.changed" }
+    ],
+    "settings": [
+      { "key": "gshellPath", "title": "gshell / gwshell.exe path", "type": "string", "default": "" },
+      { "key": "pollSeconds", "title": "Panel refresh seconds", "type": "number", "default": 5 }
+    ]
+  },
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "terminal:send" },
+    { "kind": "notifications:show" },
+    { "kind": "agent:read" },
+    { "kind": "agent:launch" },
+    { "kind": "storage:own" },
+    { "kind": "settings:own" }
+  ]
+}

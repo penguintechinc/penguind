@@ -1,0 +1,37 @@
+{
+  "name": "security-scanners",
+  "version": "1.0.0",
+  "description": "SHA-256 pinned hadolint, trivy, and gitleaks binaries plus shellcheck, ruff, and checkov.",
+  "kind": "config",
+  "author": {
+    "name": "PenguinTech",
+    "url": "https://penguintech.io"
+  },
+  "category": "security",
+  "tags": [
+    "linux-amd64",
+    "linux-arm64",
+    "windows-amd64",
+    "windows-arm64",
+    "macos-arm64",
+    "hadolint",
+    "trivy",
+    "gitleaks",
+    "checkov",
+    "ruff",
+    "shellcheck"
+  ],
+  "targets": {
+    "linux": [
+      "amd64",
+      "arm64"
+    ],
+    "windows": [
+      "amd64",
+      "arm64"
+    ],
+    "macos": [
+      "arm64"
+    ]
+  }
+}

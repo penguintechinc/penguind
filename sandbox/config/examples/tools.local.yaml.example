@@ -1,0 +1,23 @@
+# Example per-user gshell tools overlay (~/.config/gshell/tools.local.yaml)
+# Automatically merged on top of base tools.yaml and /etc/gshell/tools.d/*.yaml.
+# You can also place named fragments in ~/.config/gshell/tools.d/*.yaml.
+
+apt:
+  - tmux
+  - fzf
+
+# Remove an inherited package or tool if you do not want it in your rootfs:
+# remove_apt:
+#   - doctl
+
+# Stage extra host binaries (ELF arch must match guest):
+# host_overlays:
+#   - name: my-helper
+#     target_path: /usr/local/bin/my-helper
+#     required: false
+
+# Customize per-agent npm packages or overlays:
+# agents:
+#   claude:
+#     npm:
+#       - "@example/claude-plugin"

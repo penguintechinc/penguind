@@ -1,0 +1,21 @@
+mcp_servers:
+  gemini:
+    transport: stdio
+    command: ~/.claude/mcp/gemini/.venv/bin/python
+    args:
+    - ~/.claude/mcp/gemini/mcp-server.py
+    env_pass_through:
+    - HOME
+    - GEMINI_OUTPUT_DIR
+    - GEMINI_IMAGE_MODEL
+    - IMAGEN_MODEL
+    - VEO_MODEL
+    - MUSIC_MODEL
+    isolation:
+      mode: os
+      fs_ro:
+      - ~/.claude/mcp/gemini
+      fs_rw:
+      - ~/Downloads/gemini-output
+      allow_loopback: false
+      allow_network: true

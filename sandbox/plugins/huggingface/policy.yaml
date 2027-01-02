@@ -1,0 +1,12 @@
+network_policies:
+  model_registries:
+    name: model-registries
+    endpoints:
+    - host: huggingface.co
+      port: 443
+    - host: '*.huggingface.co'
+      port: 443
+    - host: hf.co
+      port: 443
+    - host: '*.hf.co'
+      port: 443

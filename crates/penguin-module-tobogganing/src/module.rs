@@ -26,8 +26,12 @@ use crate::auth::AuthManager;
 use crate::commands;
 use crate::config::ModuleConfig;
 use crate::metrics::TobogganingMetrics;
-use crate::vpn::VpnManager;
+use crate::vpn::{ActiveCrypto, VpnManager};
 use crate::wireguard::{WireGuardBackend, select_backend};
+
+/// Opt-out PostHog kill-switch disabling ML-KEM-1024 hybrid key exchange.
+/// Unseen or `false` keeps ML-KEM-1024 active per `pq_mode`.
+pub const FLAG_DISABLE_PQ_KEM: &str = "tobogganing.disable-pq-kem";
 
 /// Matches Go's `time.NewTicker(1 * time.Minute)` in `authRefreshLoop`.
 const AUTH_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
@@ -333,6 +337,7 @@ impl Module for TobogganingModule {
         }
 
         self.metrics().tunnel_up.set(0.0);
+        self.metrics().pq_active.set(0.0);
         self.host().logger().info("tobogganing module stopped", &[]);
 
         if errors.is_empty() {
@@ -365,6 +370,11 @@ impl Module for TobogganingModule {
             let cfg = vpn.config();
             detail.insert("endpoint".to_string(), cfg.manager_url.clone());
             detail.insert("node_id".to_string(), cfg.node_id.clone());
+            detail.insert("pq_mode".to_string(), cfg.pq_mode.as_str().to_string());
+            detail.insert(
+                "crypto".to_string(),
+                vpn.active_crypto().await.as_str().to_string(),
+            );
         }
 
         Ok(Status { state, detail })
@@ -419,6 +429,27 @@ impl Module for TobogganingModule {
 /// retries, and the `connect` CLI command ([`crate::commands::dispatch`])
 /// all share. Requires the module to already be running, matching Go's
 /// `establishTunnel`.
+pub(crate) fn record_negotiated_crypto(
+    module: &TobogganingModule,
+    crypto: ActiveCrypto,
+    disable_pq: bool,
+) {
+    module
+        .metrics()
+        .pq_active
+        .set(if crypto.is_pq() { 1.0 } else { 0.0 });
+    if !disable_pq
+        && module.vpn().config().pq_mode == crate::config::PqMode::Preferred
+        && crypto == ActiveCrypto::ClassicalX25519
+    {
+        module.metrics().pq_fallbacks.inc();
+        module.host().logger().warn(
+            "manager omitted ML-KEM-1024 fields; falling back to classical X25519",
+            &[("crypto", crypto.as_str())],
+        );
+    }
+}
+
 pub(crate) async fn establish_tunnel(module: &TobogganingModule) -> Result<(), ModuleError> {
     if !module.is_running() {
         return Err(ModuleError::new("module not running"));
@@ -430,15 +461,27 @@ pub(crate) async fn establish_tunnel(module: &TobogganingModule) -> Result<(), M
         .await
         .map_err(|err| ModuleError::new(format!("failed to obtain token: {err}")))?;
 
-    if let Err(err) = module.vpn().connect(module.auth()).await {
-        module.metrics().connection_errors.inc();
-        return Err(ModuleError::new(format!(
-            "failed to establish tunnel: {err}"
-        )));
-    }
+    let disable_pq = module.host().license().feature_enabled(FLAG_DISABLE_PQ_KEM);
+    let crypto = match module
+        .vpn()
+        .connect_with_pq_override(module.auth(), disable_pq)
+        .await
+    {
+        Ok(crypto) => crypto,
+        Err(err) => {
+            module.metrics().connection_errors.inc();
+            return Err(ModuleError::new(format!(
+                "failed to establish tunnel: {err}"
+            )));
+        }
+    };
 
+    record_negotiated_crypto(module, crypto, disable_pq);
     module.metrics().tunnel_up.set(1.0);
-    module.host().logger().info("tunnel established", &[]);
+    module
+        .host()
+        .logger()
+        .info("tunnel established", &[("crypto", crypto.as_str())]);
     Ok(())
 }
 
@@ -1192,6 +1235,76 @@ mod tests {
         assert_eq!(health.level, HealthLevel::Unhealthy);
         assert!(health.message.contains("failed to read tunnel stats"));
 
+        manager.stop().await;
+    }
+
+    #[tokio::test]
+    async fn status_reports_pq_mode_and_fallback_increments_metric() {
+        let manager = MockManager::start().await;
+        seed_token_and_config_routes(&manager).await;
+        let backend = Arc::new(FakeBackend::new());
+        let module = init_module_with_backend(&manager.base_url, backend.clone()).await;
+        module.start().await.expect("start succeeds");
+        wait_for(|| backend.is_configured("wg0")).await;
+        assert!(module.vpn().is_connected().await);
+
+        let status = module.status().await.unwrap();
+        assert_eq!(
+            status.detail.get("pq_mode").map(String::as_str),
+            Some("preferred")
+        );
+        assert_eq!(
+            status.detail.get("crypto").map(String::as_str),
+            Some("x25519")
+        );
+        assert_eq!(module.metrics().pq_active.get(), 0.0);
+        assert!(module.metrics().pq_fallbacks.get() >= 1.0);
+
+        module.stop().await.ok();
+        manager.stop().await;
+    }
+
+    #[tokio::test]
+    async fn kill_switch_disables_pq_even_when_pq_mode_is_required() {
+        let manager = MockManager::start().await;
+        seed_token_and_config_routes(&manager).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = FakeHost::new(dir.path().to_path_buf());
+        host.secrets.set("api_key", b"k").await.unwrap();
+        host.license = Arc::new(crate::testutil::FakeLicenseChecker {
+            disabled_kill_switches: std::collections::HashSet::from([
+                FLAG_DISABLE_PQ_KEM.to_string()
+            ]),
+            ..Default::default()
+        });
+        host.config = serde_json::to_vec(&serde_json::json!({
+            "manager_url": manager.base_url,
+            "node_id": "test-node",
+            "pq_mode": "required",
+        }))
+        .unwrap();
+
+        let backend = Arc::new(FakeBackend::new());
+        let module = TobogganingModule::new();
+        module.set_backend_for_test(backend.clone());
+        module.init(Arc::new(host)).await.expect("init succeeds");
+        module.start().await.expect("start succeeds");
+        wait_for(|| backend.is_configured("wg0")).await;
+        assert!(module.vpn().is_connected().await);
+
+        let status = module.status().await.unwrap();
+        assert_eq!(
+            status.detail.get("pq_mode").map(String::as_str),
+            Some("required")
+        );
+        assert_eq!(
+            status.detail.get("crypto").map(String::as_str),
+            Some("x25519")
+        );
+        assert_eq!(module.metrics().pq_active.get(), 0.0);
+        assert_eq!(module.metrics().pq_fallbacks.get(), 0.0);
+
+        module.stop().await.ok();
         manager.stop().await;
     }
 }

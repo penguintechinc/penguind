@@ -1,4 +1,4 @@
-//! The userspace WireGuard backend: `boringtun`'s Noise protocol engine
+//! The userspace WireGuard backend: `gotatun-noise`'s Noise protocol engine
 //! over a TUN device and UDP socket.
 //!
 //! # Architecture
@@ -7,8 +7,8 @@
 //! - Opens TUN device via `LinuxTunDevice` (ioctl-based, in `tun_linux.rs`)
 //! - Binds UDP socket to a local port
 //! - Spawns an event loop task that:
-//!   - TUN read → `Tunn::encapsulate` → UDP send
-//!   - UDP recv → `Tunn::decapsulate` → TUN write / handle `TunnResult`
+//!   - TUN read → `Tunn::handle_outgoing_packet` → UDP send
+//!   - UDP recv → `Packet::try_into_wg` → `Tunn::handle_incoming_packet` → TUN write / handle `TunnResult`
 //!   - Periodic timer tick → `Tunn::update_timers` → send keepalive/handshake
 //! - Stores task handle + cancellation token for `teardown()`
 //!
@@ -27,9 +27,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
-use boringtun::noise::Tunn;
-use boringtun::x25519;
 use bytes::BytesMut;
+use gotatun_crypto::x25519;
+use gotatun_noise::index_table::IndexTable;
+use gotatun_noise::rate_limiter::RateLimiter;
+use gotatun_noise::{PresharedKey, Tunn, TunnResult};
+use gotatun_packet::Packet;
 use tokio::net::UdpSocket;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -336,6 +339,7 @@ impl UdpSocketTrait for LoopbackUdpSocket {
 struct EventLoopState {
     tunn: Tunn,
     peer_addr: SocketAddr,
+    mtu: u16,
     last_handshake: Option<SystemTime>,
     rx_bytes: u64,
     tx_bytes: u64,
@@ -354,7 +358,7 @@ impl Drop for BackendInstance {
     }
 }
 
-/// `boringtun`-backed WireGuard engine with full data plane.
+/// `gotatun-noise`-backed WireGuard engine with full data plane.
 pub struct UserspaceBackend {
     instance: Arc<Mutex<Option<BackendInstance>>>,
 }
@@ -405,13 +409,15 @@ impl super::WireGuardBackend for UserspaceBackend {
             );
             let udp_sock = TokioUdpSocket::new(local_addr).await?;
 
-            // Build the Tunn (boringtun state machine)
+            // Build the Tunn (gotatun-noise state machine)
             let tunn = build_tunn(spec);
+            let mtu = spec.mtu.min(u32::from(u16::MAX)) as u16;
 
             // Initialize shared state
             let state = Arc::new(Mutex::new(EventLoopState {
                 tunn,
                 peer_addr: spec.endpoint,
+                mtu,
                 last_handshake: None,
                 rx_bytes: 0,
                 tx_bytes: 0,
@@ -481,68 +487,77 @@ async fn event_loop(
             Some(packet) = tun.read() => {
                 let mut state_guard = state.lock().await;
                 let packet_len = packet.len() as u64;
-                let mut buf = [0u8; 1500];
-                match state_guard.tunn.encapsulate(&packet, &mut buf) {
-                    boringtun::noise::TunnResult::WriteToNetwork(encap_pkt) => {
-                        let _ = udp.send(encap_pkt, state_guard.peer_addr).await;
-                        state_guard.tx_bytes += packet_len;
-                    }
-                    boringtun::noise::TunnResult::Done => {},
-                    _ => {}
+                let tun_mtu = state_guard.mtu;
+                if let Some(encap_pkt) = state_guard
+                    .tunn
+                    .handle_outgoing_packet(Packet::from_bytes(packet), || tun_mtu)
+                {
+                    let raw_pkt: Packet<[u8]> = encap_pkt.into();
+                    let _ = udp.send(raw_pkt.as_ref(), state_guard.peer_addr).await;
+                    state_guard.tx_bytes += packet_len;
                 }
             }
 
             // UDP recv → decapsulate → TUN write / handle
             Some((packet, _addr)) = udp.recv() => {
-                let packet_len = packet.len() as u64;
+                let Ok(wg_kind) = Packet::from_bytes(packet).try_into_wg() else {
+                    continue;
+                };
                 let mut state_guard = state.lock().await;
-                let mut buf = [0u8; 1500];
-                match state_guard.tunn.decapsulate(None, &packet, &mut buf) {
-                    boringtun::noise::TunnResult::WriteToTunnelV4(decap_pkt, _) => {
-                        state_guard.rx_bytes += decap_pkt.len() as u64;
-                        let _ = tun.write(decap_pkt).await;
+                match state_guard.tunn.handle_incoming_packet(wg_kind) {
+                    TunnResult::WriteToTunnel(decap_pkt) => {
+                        let raw = decap_pkt.as_ref();
+                        state_guard.rx_bytes += raw.len() as u64;
+                        let _ = tun.write(raw).await;
                         state_guard.last_handshake = Some(SystemTime::now());
                     }
-                    boringtun::noise::TunnResult::WriteToTunnelV6(decap_pkt, _) => {
-                        state_guard.rx_bytes += decap_pkt.len() as u64;
-                        let _ = tun.write(decap_pkt).await;
-                        state_guard.last_handshake = Some(SystemTime::now());
+                    TunnResult::WriteToNetwork(resp_pkt) => {
+                        let raw_pkt: Packet<[u8]> = resp_pkt.into();
+                        let raw = raw_pkt.as_ref();
+                        let _ = udp.send(raw, state_guard.peer_addr).await;
+                        state_guard.tx_bytes += raw.len() as u64;
                     }
-                    boringtun::noise::TunnResult::WriteToNetwork(resp_pkt) => {
-                        let _ = udp.send(resp_pkt, state_guard.peer_addr).await;
-                        state_guard.tx_bytes += packet_len;
-                    }
-                    boringtun::noise::TunnResult::Done => {},
-                    boringtun::noise::TunnResult::Err(_) => {},
+                    TunnResult::Done | TunnResult::Err(_) => {}
                 }
             }
 
             // Timer tick → update timers → send keepalive/handshake
             _ = timer.tick() => {
                 let mut state_guard = state.lock().await;
-                let mut buf = [0u8; 1500];
-                match state_guard.tunn.update_timers(&mut buf) {
-                    boringtun::noise::TunnResult::WriteToNetwork(pkt) => {
-                        state_guard.tx_bytes += pkt.len() as u64;
-                        let _ = udp.send(pkt, state_guard.peer_addr).await;
-                    }
-                    boringtun::noise::TunnResult::Done => {},
-                    _ => {}
+                if let Ok(Some(pkt)) = state_guard.tunn.update_timers() {
+                    let raw_pkt: Packet<[u8]> = pkt.into();
+                    let raw = raw_pkt.as_ref();
+                    state_guard.tx_bytes += raw.len() as u64;
+                    let _ = udp.send(raw, state_guard.peer_addr).await;
                 }
             }
         }
     }
 }
 
-/// Builds a `boringtun` Noise-protocol tunnel from `spec`'s keys.
+/// Builds a `gotatun-noise` Noise-protocol tunnel from `spec`'s keys.
 #[allow(dead_code)]
 fn build_tunn(spec: &TunnelSpec) -> Tunn {
     let private = x25519::StaticSecret::from(spec.private_key.as_array());
-    let public = x25519::PublicKey::from(spec.peer_public_key.as_array());
+    let public = x25519::PublicKey::from(&private);
+    let peer_public = x25519::PublicKey::from(spec.peer_public_key.as_array());
     let keepalive = spec
         .keepalive
         .map(|interval| interval.as_secs().min(u64::from(u16::MAX)) as u16);
-    Tunn::new(private, public, None, keepalive, 0, None)
+    let index_table = IndexTable::from_os_rng();
+    let rate_limiter = Arc::new(RateLimiter::new(&public, 100));
+    let pq_psk = spec
+        .pq_session_key
+        .as_ref()
+        .map(|k| PresharedKey::copy_from(k.as_bytes()));
+    Tunn::new(
+        private,
+        peer_public,
+        pq_psk,
+        keepalive,
+        index_table,
+        rate_limiter,
+    )
 }
 
 #[cfg(test)]
@@ -550,11 +565,8 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::time::Duration;
 
-    use boringtun::noise::TunnResult;
-    use defguard_wireguard_rs::key::Key;
-
     use super::*;
-    use crate::wireguard::WireGuardBackend;
+    use crate::wireguard::{Key, WireGuardBackend};
 
     fn sample_spec() -> TunnelSpec {
         TunnelSpec {
@@ -566,10 +578,11 @@ mod tests {
             dns: Vec::new(),
             mtu: 1420,
             keepalive: Some(Duration::from_secs(25)),
+            pq_session_key: None,
         }
     }
 
-    /// Proves the boringtun integration is real: a [`Tunn`] built from a
+    /// Proves the gotatun-noise integration is real: a [`Tunn`] built from a
     /// [`TunnelSpec`] can format a genuine WireGuard handshake-initiation
     /// packet, entirely offline (no socket, no TUN device, no network).
     #[test]
@@ -577,18 +590,19 @@ mod tests {
         let spec = sample_spec();
         let mut tunn = build_tunn(&spec);
 
-        let mut buf = [0u8; 148];
-        let result = tunn.format_handshake_initiation(&mut buf, false);
+        let result = tunn.format_handshake_initiation(false);
 
         match result {
-            TunnResult::WriteToNetwork(packet) => {
+            Some(packet) => {
+                let raw_pkt: Packet<[u8]> = packet.into();
+                let raw = raw_pkt.as_ref();
                 // Message type 1 (handshake initiation), little-endian, is
                 // the first four bytes of every WireGuard handshake-init
                 // packet on the wire.
-                assert_eq!(&packet[0..4], &1u32.to_le_bytes());
-                assert_eq!(packet.len(), 148);
+                assert_eq!(&raw[0..4], &1u32.to_le_bytes());
+                assert_eq!(raw.len(), 148);
             }
-            other => panic!("expected a handshake initiation packet, got {other:?}"),
+            None => panic!("expected a handshake initiation packet, got None"),
         }
     }
 
@@ -644,5 +658,165 @@ mod tests {
     #[test]
     fn kind_reports_userspace() {
         assert_eq!(UserspaceBackend::new().kind(), BackendKind::Userspace);
+    }
+
+    fn minimal_ipv4_packet(payload: &[u8]) -> BytesMut {
+        let total_len = (20 + payload.len()) as u16;
+        let mut pkt = BytesMut::with_capacity(total_len as usize);
+        pkt.extend_from_slice(&[
+            0x45,
+            0x00,
+            (total_len >> 8) as u8,
+            (total_len & 0xff) as u8,
+            0x00,
+            0x00,
+            0x40,
+            0x00,
+            64,
+            17,
+            0x00,
+            0x00,
+            10,
+            0,
+            0,
+            2,
+            10,
+            0,
+            0,
+            1,
+        ]);
+        pkt.extend_from_slice(payload);
+        pkt
+    }
+
+    #[test]
+    fn build_tunn_with_pq_session_key_completes_hybrid_handshake() {
+        use crate::wireguard::pq::{MlKemExchange, encapsulate_for_test};
+
+        let init_priv = Key::generate();
+        let init_pub = init_priv.public_key();
+        let resp_priv = Key::generate();
+        let resp_pub = resp_priv.public_key();
+
+        let exchange = MlKemExchange::generate().unwrap();
+        let (ct_b64, resp_pq) =
+            encapsulate_for_test(exchange.public_key_base64(), &init_pub, &resp_pub);
+        let init_pq = exchange.decapsulate(&ct_b64, &init_pub, &resp_pub).unwrap();
+
+        let mut init_spec = sample_spec();
+        init_spec.private_key = init_priv;
+        init_spec.peer_public_key = resp_pub;
+        init_spec.pq_session_key = Some(init_pq);
+
+        let mut resp_spec = sample_spec();
+        resp_spec.private_key = resp_priv;
+        resp_spec.peer_public_key = init_pub;
+        resp_spec.pq_session_key = Some(resp_pq);
+
+        let mut init_tunn = build_tunn(&init_spec);
+        let mut resp_tunn = build_tunn(&resp_spec);
+
+        let init_pkt = init_tunn
+            .format_handshake_initiation(false)
+            .expect("handshake initiation");
+        let init_raw: Packet<[u8]> = init_pkt.into();
+        let init_wg = Packet::from_bytes(BytesMut::from(init_raw.as_ref()))
+            .try_into_wg()
+            .expect("valid wg init");
+
+        let TunnResult::WriteToNetwork(resp_pkt) = resp_tunn.handle_incoming_packet(init_wg) else {
+            panic!("expected handshake response");
+        };
+        let resp_raw: Packet<[u8]> = resp_pkt.into();
+        let resp_wg = Packet::from_bytes(BytesMut::from(resp_raw.as_ref()))
+            .try_into_wg()
+            .expect("valid wg resp");
+
+        let init_resp_result = init_tunn.handle_incoming_packet(resp_wg);
+        assert!(
+            matches!(
+                init_resp_result,
+                TunnResult::WriteToNetwork(_) | TunnResult::Done
+            ),
+            "initiator must accept handshake response with matching ML-KEM key"
+        );
+        if let TunnResult::WriteToNetwork(keepalive_pkt) = init_resp_result {
+            let ka_raw: Packet<[u8]> = keepalive_pkt.into();
+            let ka_wg = Packet::from_bytes(BytesMut::from(ka_raw.as_ref()))
+                .try_into_wg()
+                .expect("valid wg keepalive");
+            let _ = resp_tunn.handle_incoming_packet(ka_wg);
+        }
+
+        let ip_pkt = minimal_ipv4_packet(b"pq-ok");
+        let encap = init_tunn
+            .handle_outgoing_packet(Packet::from_bytes(ip_pkt.clone()), || 1420)
+            .expect("encapsulated transport packet");
+        let encap_raw: Packet<[u8]> = encap.into();
+        let encap_wg = Packet::from_bytes(BytesMut::from(encap_raw.as_ref()))
+            .try_into_wg()
+            .expect("valid wg data");
+
+        let TunnResult::WriteToTunnel(decap) = resp_tunn.handle_incoming_packet(encap_wg) else {
+            panic!("expected decapsulated transport packet");
+        };
+        assert_eq!(&decap.as_ref()[..ip_pkt.len()], ip_pkt.as_ref());
+    }
+
+    #[test]
+    fn build_tunn_with_mismatched_pq_session_key_rejects_handshake() {
+        use crate::wireguard::pq::{MlKemExchange, encapsulate_for_test};
+
+        let init_priv = Key::generate();
+        let init_pub = init_priv.public_key();
+        let resp_priv = Key::generate();
+        let resp_pub = resp_priv.public_key();
+
+        let ex_init = MlKemExchange::generate().unwrap();
+        let (ct_init, _) = encapsulate_for_test(ex_init.public_key_base64(), &init_pub, &resp_pub);
+        let init_pq = ex_init.decapsulate(&ct_init, &init_pub, &resp_pub).unwrap();
+
+        let ex_other = MlKemExchange::generate().unwrap();
+        let (_, resp_pq) = encapsulate_for_test(ex_other.public_key_base64(), &init_pub, &resp_pub);
+        assert_ne!(init_pq, resp_pq);
+
+        let mut init_spec = sample_spec();
+        init_spec.private_key = init_priv;
+        init_spec.peer_public_key = resp_pub;
+        init_spec.pq_session_key = Some(init_pq);
+
+        let mut resp_spec = sample_spec();
+        resp_spec.private_key = resp_priv;
+        resp_spec.peer_public_key = init_pub;
+        resp_spec.pq_session_key = Some(resp_pq);
+
+        let mut init_tunn = build_tunn(&init_spec);
+        let mut resp_tunn = build_tunn(&resp_spec);
+
+        let init_pkt = init_tunn
+            .format_handshake_initiation(false)
+            .expect("handshake initiation");
+        let init_raw: Packet<[u8]> = init_pkt.into();
+        let init_wg = Packet::from_bytes(BytesMut::from(init_raw.as_ref()))
+            .try_into_wg()
+            .expect("valid wg init");
+
+        // In Noise_IKpsk2 the PSK is mixed into the responder message, so the
+        // responder answers and the initiator rejects the mismatched PSK.
+        let TunnResult::WriteToNetwork(resp_pkt) = resp_tunn.handle_incoming_packet(init_wg) else {
+            panic!("expected handshake response");
+        };
+        let resp_raw: Packet<[u8]> = resp_pkt.into();
+        let resp_wg = Packet::from_bytes(BytesMut::from(resp_raw.as_ref()))
+            .try_into_wg()
+            .expect("valid wg resp");
+
+        assert!(
+            matches!(
+                init_tunn.handle_incoming_packet(resp_wg),
+                TunnResult::Err(_)
+            ),
+            "mismatched ML-KEM session key must fail handshake response verification"
+        );
     }
 }

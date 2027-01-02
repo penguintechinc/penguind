@@ -1,4 +1,4 @@
-//! Integration test for the userspace WireGuard backend using boringtun.
+//! Integration test for the userspace WireGuard backend using gotatun-noise.
 //!
 //! This test proves the real [`UserspaceBackend`] brings up an actual tunnel
 //! against a controlled real WireGuard peer, mirrors the M6 kernel gate, and
@@ -41,9 +41,8 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use defguard_wireguard_rs::key::Key;
 use penguin_module_tobogganing::wireguard::userspace::UserspaceBackend;
-use penguin_module_tobogganing::wireguard::{PeerStats, TunnelSpec, WireGuardBackend};
+use penguin_module_tobogganing::wireguard::{Key, PeerStats, TunnelSpec, WireGuardBackend};
 use tempfile::NamedTempFile;
 
 /// Unique namespace/interface names (short, fixed, reusable across crash/retry).
@@ -283,6 +282,7 @@ fn build_client_tunnel_spec(client_private_key: Key, peer_public_key: Key) -> Tu
         dns: Vec::new(),
         mtu: 1420,
         keepalive: None,
+        pq_session_key: None,
     }
 }
 

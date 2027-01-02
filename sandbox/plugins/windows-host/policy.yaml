@@ -1,0 +1,20 @@
+filesystem_policy:
+  read_only:
+  - /run/gwshell/winapp
+network_policies:
+  github:
+    binaries:
+    - path: /usr/bin/wine64
+    - path: /usr/lib/wine/wine64
+    - path: /usr/bin/wine
+    - path: /usr/lib/wine/wine
+    - path: /usr/bin/box64
+    - path: /usr/local/bin/box64
+  package_registries:
+    binaries:
+    - path: /usr/bin/wine64
+    - path: /usr/lib/wine/wine64
+    - path: /usr/bin/wine
+    - path: /usr/lib/wine/wine
+    - path: /usr/bin/box64
+    - path: /usr/local/bin/box64

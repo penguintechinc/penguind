@@ -14,12 +14,13 @@
 //! module just to precompute a map this crate can build on demand instead.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use penguin_hub_client::HubSettingsStore;
 use penguin_sdk::{EventSink, HostServices, LicenseChecker, Logger, Metrics, SecretStore};
 use penguin_telemetry::Telemetry;
 
-use crate::config::ConfigStore;
+use crate::config::{ConfigStore, merge_hub_settings};
 
 /// Why a module's [`HostServices`] could not be built.
 ///
@@ -61,17 +62,23 @@ pub trait HostFactory: Send + Sync {
 
 /// The [`HostServices`] implementation for one loaded built-in module.
 ///
-/// Every accessor is a cheap clone of a handle resolved once at construction
-/// (see [`DaemonHostFactory::host_for`]) — mirrors the Go `HostImpl`, which is
-/// likewise a bag of pre-resolved fields rather than doing work per call.
+/// Most accessors are cheap clones of handles resolved once at construction
+/// (see [`DaemonHostFactory::host_for`]). [`HostServices::config`] overlays
+/// live per-module settings from [`HubSettingsStore`] onto the validated local
+/// config, retaining the last valid merged output if a later hub overlay fails
+/// schema validation.
 pub struct DaemonHost {
+    module: String,
     logger: Arc<dyn Logger>,
     secrets: Arc<dyn SecretStore>,
     license: Arc<dyn LicenseChecker>,
     metrics: Arc<dyn Metrics>,
     data_dir: PathBuf,
     events: Arc<dyn EventSink>,
-    config: Vec<u8>,
+    local_config: Vec<u8>,
+    schema: Option<Vec<u8>>,
+    hub_settings: Arc<HubSettingsStore>,
+    last_valid_config: Mutex<Option<Vec<u8>>>,
 }
 
 impl HostServices for DaemonHost {
@@ -92,7 +99,42 @@ impl HostServices for DaemonHost {
     }
 
     fn config(&self) -> Vec<u8> {
-        self.config.clone()
+        let Some((hub_map, hub_etag)) = self.hub_settings.for_module(&self.module) else {
+            let mut guard = self
+                .last_valid_config
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+            return self.local_config.clone();
+        };
+        match merge_hub_settings(
+            &self.local_config,
+            &hub_map,
+            hub_etag.as_deref(),
+            &self.module,
+            self.schema.as_deref(),
+        ) {
+            Ok(bytes) => {
+                let mut guard = self
+                    .last_valid_config
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *guard = Some(bytes.clone());
+                bytes
+            }
+            Err(err) => {
+                let err_str = err.to_string();
+                self.logger.error(
+                    "hub settings merge failed validation; keeping previous valid config",
+                    &[("module", &self.module), ("error", &err_str)],
+                );
+                let guard = self
+                    .last_valid_config
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.clone().unwrap_or_else(|| self.local_config.clone())
+            }
+        }
     }
 
     fn data_dir(&self) -> PathBuf {
@@ -147,6 +189,7 @@ pub struct DaemonHostFactory {
     license: Arc<dyn LicenseChecker>,
     events: Arc<dyn EventSink>,
     state_dir: PathBuf,
+    hub_settings: Arc<HubSettingsStore>,
 }
 
 impl DaemonHostFactory {
@@ -169,7 +212,14 @@ impl DaemonHostFactory {
             license,
             events,
             state_dir,
+            hub_settings: Arc::new(HubSettingsStore::new()),
         }
+    }
+
+    /// Attaches the shared [`HubSettingsStore`] updated by the hub sync client.
+    pub fn with_hub_settings(mut self, store: Arc<HubSettingsStore>) -> Self {
+        self.hub_settings = store;
+        self
     }
 }
 
@@ -180,17 +230,21 @@ impl HostFactory for DaemonHostFactory {
         schema: Option<&[u8]>,
     ) -> Result<Arc<dyn HostServices>, HostError> {
         let logger = self.telemetry.module_logger(module);
-        let config = resolve_config(&self.config_store, module, schema)?;
+        let local_config = resolve_config(&self.config_store, module, schema)?;
         let data_dir = ensure_data_dir(&self.state_dir, module, logger.as_ref());
 
         Ok(Arc::new(DaemonHost {
+            module: module.to_string(),
             logger: logger.clone(),
             secrets: self.secrets.store_for(module),
             license: self.license.clone(),
             metrics: self.telemetry.module_registerer(module),
             data_dir,
             events: self.events.clone(),
-            config,
+            local_config,
+            schema: schema.map(|s| s.to_vec()),
+            hub_settings: self.hub_settings.clone(),
+            last_valid_config: Mutex::new(None),
         }))
     }
 }
@@ -568,5 +622,82 @@ mod tests {
 
         let received = subscriber.recv().await.unwrap();
         assert_eq!(received.message, "via host");
+    }
+
+    #[test]
+    fn host_config_reflects_live_hub_settings_clears_and_preserves_last_valid() {
+        let config_dir = TempDir::new().unwrap();
+        let state_dir = TempDir::new().unwrap();
+        let modules_dir = config_dir.path().join("modules.d");
+        std::fs::create_dir_all(&modules_dir).unwrap();
+        std::fs::write(
+            modules_dir.join("demo.yaml"),
+            "endpoint: local\ntimeout: 5\n",
+        )
+        .unwrap();
+
+        let schema = br#"{
+            "type": "object",
+            "properties": {
+                "endpoint": { "type": "string" },
+                "timeout": { "type": "integer" },
+                "policy": { "type": "object" },
+                "policy_etag": { "type": "string" }
+            },
+            "required": ["endpoint"]
+        }"#;
+
+        let hub_settings = Arc::new(HubSettingsStore::new());
+        let telemetry = Arc::new(Telemetry::new("error").unwrap());
+        let config_store = Arc::new(ConfigStore::new(config_dir.path()));
+        let broker: Arc<dyn EventSink> = Arc::new(EventBroker::new(4));
+        let factory = DaemonHostFactory::new(
+            telemetry,
+            config_store,
+            Arc::new(FakeSecretStoreProvider::default()),
+            Arc::new(FakeLicenseChecker),
+            broker,
+            state_dir.path().to_path_buf(),
+        )
+        .with_hub_settings(hub_settings.clone());
+
+        let host = factory.host_for("demo", Some(schema)).unwrap();
+        assert_eq!(host.config(), b"endpoint: local\ntimeout: 5\n");
+
+        let etag = "f".repeat(64);
+        hub_settings.update(
+            &serde_json::json!({
+                "demo": { "endpoint": "hub", "policy": { "strict": true } }
+            }),
+            Some(etag.clone()),
+        );
+        let merged_v1: serde_json::Value = serde_norway::from_slice(&host.config()).unwrap();
+        assert_eq!(merged_v1["endpoint"], "hub");
+        assert_eq!(merged_v1["timeout"], 5);
+        assert_eq!(merged_v1["policy"]["strict"], true);
+        assert_eq!(merged_v1["policy_etag"], etag);
+
+        // Invalid hub overlay is rejected and the previous valid merged config is preserved.
+        hub_settings.update(
+            &serde_json::json!({
+                "demo": { "timeout": "not-an-integer" }
+            }),
+            None,
+        );
+        let after_invalid: serde_json::Value = serde_norway::from_slice(&host.config()).unwrap();
+        assert_eq!(after_invalid, merged_v1);
+
+        // Clearing hub settings restores the raw local config immediately.
+        hub_settings.clear();
+        assert_eq!(host.config(), b"endpoint: local\ntimeout: 5\n");
+
+        // An invalid overlay after clear falls back to local config, not the pre-clear merge.
+        hub_settings.update(
+            &serde_json::json!({
+                "demo": { "timeout": "still-bad" }
+            }),
+            None,
+        );
+        assert_eq!(host.config(), b"endpoint: local\ntimeout: 5\n");
     }
 }

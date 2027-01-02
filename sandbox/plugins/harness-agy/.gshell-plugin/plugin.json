@@ -1,0 +1,35 @@
+{
+  "name": "harness-agy",
+  "version": "1.0.0",
+  "description": "Google Antigravity (agy) harness definition and Google AI egress.",
+  "kind": "harness",
+  "author": {
+    "name": "PenguinTech",
+    "url": "https://penguintech.io"
+  },
+  "category": "harnesses",
+  "tags": [
+    "linux-amd64",
+    "linux-arm64",
+    "windows-amd64",
+    "windows-arm64",
+    "macos-arm64",
+    "agy",
+    "antigravity",
+    "gemini",
+    "agent"
+  ],
+  "targets": {
+    "linux": [
+      "amd64",
+      "arm64"
+    ],
+    "windows": [
+      "amd64",
+      "arm64"
+    ],
+    "macos": [
+      "arm64"
+    ]
+  }
+}

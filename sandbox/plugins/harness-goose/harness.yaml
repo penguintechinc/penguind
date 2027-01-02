@@ -1,0 +1,29 @@
+version: 1
+name: goose
+display_name: Goose
+binary: goose
+dot_dir: .config/goose
+windows_dot_dir:
+  base: appdata
+  rel_path: Block/goose
+enable_keyring: false
+keychain_keys:
+- ANTHROPIC_API_KEY
+- OPENAI_API_KEY
+- GEMINI_API_KEY
+- GITHUB_TOKEN
+credential_providers:
+- '*'
+allowed_model_families:
+- '*'
+staged_binary_paths:
+- /opt/gshell-agent/bin/goose
+legacy_binary_paths:
+- /usr/local/bin/goose
+mcp_config:
+  format: json_mcp_servers
+  rel_path: .config/goose/mcp.json
+  windows_rel_path:
+    base: appdata
+    rel_path: Block/goose/mcp.json
+  top_key: mcpServers

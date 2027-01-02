@@ -20,6 +20,7 @@ workspace = true
 
 [dependencies]
 penguin-sdk.workspace = true
+penguin-sandbox-core.workspace = true
 
 async-trait.workspace = true
 base64.workspace = true

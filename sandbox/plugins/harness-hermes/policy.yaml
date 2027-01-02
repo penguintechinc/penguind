@@ -1,0 +1,100 @@
+env:
+  pass_through:
+  - HERMES_PROFILE
+  - HERMES_MODEL
+
+network_policies:
+  hermes_providers:
+    name: hermes-providers
+    endpoints:
+    - host: openrouter.ai
+      port: 443
+    - host: '*.openrouter.ai'
+      port: 443
+    - host: nousresearch.com
+      port: 443
+    - host: '*.nousresearch.com'
+      port: 443
+    binaries:
+    - path: /usr/local/bin/hermes
+    - path: /opt/gshell-agent/bin/hermes
+    - path: /usr/bin/python3
+    - path: /usr/bin/curl
+
+  hermes_local_llm:
+    name: hermes-local-llm
+    endpoints:
+    - host: host.gshell.internal
+      port: 11434
+      allow_private: true
+    - host: host.openshell.internal
+      port: 11434
+      allow_private: true
+    - host: 127.0.0.1
+      port: 11434
+      allow_private: true
+    - host: host.gshell.internal
+      port: 52625
+      allow_private: true
+    - host: host.openshell.internal
+      port: 52625
+      allow_private: true
+    - host: 127.0.0.1
+      port: 52625
+      allow_private: true
+    - host: host.gshell.internal
+      port: 62625
+      allow_private: true
+    - host: host.openshell.internal
+      port: 62625
+      allow_private: true
+    - host: 127.0.0.1
+      port: 62625
+      allow_private: true
+    - host: host.gshell.internal
+      port: 8000
+      allow_private: true
+    - host: host.openshell.internal
+      port: 8000
+      allow_private: true
+    - host: 127.0.0.1
+      port: 8000
+      allow_private: true
+    - host: host.gshell.internal
+      port: 13305
+      allow_private: true
+    - host: host.openshell.internal
+      port: 13305
+      allow_private: true
+    - host: 127.0.0.1
+      port: 13305
+      allow_private: true
+    - host: host.gshell.internal
+      port: 8888
+      allow_private: true
+    - host: host.openshell.internal
+      port: 8888
+      allow_private: true
+    - host: 127.0.0.1
+      port: 8888
+      allow_private: true
+    binaries:
+    - path: /usr/local/bin/hermes
+    - path: /opt/gshell-agent/bin/hermes
+    - path: /usr/bin/python3
+    - path: /usr/bin/curl
+
+credentials:
+  openrouter:
+    secret_key: OPENROUTER_API_KEY
+    upstream_url: https://openrouter.ai
+    inject_header: Authorization
+    inject_prefix: "Bearer "
+    env_var: OPENROUTER_API_KEY
+    base_url_env: OPENROUTER_BASE_URL
+    base_url_suffix: /api/v1
+    binaries:
+    - path: /usr/local/bin/hermes
+    - path: /opt/gshell-agent/bin/hermes
+    - path: /usr/bin/python3
+    - path: /usr/bin/curl

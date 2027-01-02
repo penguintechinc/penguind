@@ -1,0 +1,20 @@
+mcp_servers:
+  coderag:
+    transport: stdio
+    command: ~/.claude/mcp/coderag/run-mcp.sh
+    env_pass_through:
+    - HOME
+    - OLLAMA_HOST
+    isolation:
+      mode: os
+      fs_ro:
+      - ~/.claude/mcp/coderag
+      - ~/code
+      fs_rw:
+      - ~/.coderag
+      - ~/.cache/coderag
+      - ~/.local/share/coderag
+      allow_loopback: true
+      allow_network: false
+      allow_tcp_ports:
+      - 11434

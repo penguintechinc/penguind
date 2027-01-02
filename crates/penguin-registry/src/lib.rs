@@ -36,6 +36,10 @@ pub fn builtin_modules() -> BTreeMap<String, Factory> {
     );
     registry.insert("waddleai".to_string(), penguin_module_waddleai::factory);
     registry.insert("aa".to_string(), penguin_module_aa::factory);
+    registry.insert(
+        "penguin-ai-sandbox".to_string(),
+        penguin_ai_sandbox::factory,
+    );
     registry
 }
 
@@ -154,6 +158,26 @@ mod tests {
         assert_eq!(
             info.license_feature, "penguind.aa",
             "aa is an opt-in module gated behind the PostHog flag penguind.aa (default OFF)"
+        );
+    }
+
+    #[test]
+    fn penguin_ai_sandbox_is_registered_as_a_builtin() {
+        let registry = builtin_modules();
+        assert!(registry.contains_key("penguin-ai-sandbox"));
+    }
+
+    #[test]
+    fn penguin_ai_sandbox_factory_reports_its_own_identity_before_init() {
+        let registry = builtin_modules();
+        let factory = registry
+            .get("penguin-ai-sandbox")
+            .expect("penguin-ai-sandbox registered");
+        let info = factory().info();
+        assert_eq!(info.name, "penguin-ai-sandbox");
+        assert!(
+            info.license_feature.is_empty(),
+            "penguin-ai-sandbox must load with no license gate"
         );
     }
 }

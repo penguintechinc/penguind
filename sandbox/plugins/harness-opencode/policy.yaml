@@ -1,0 +1,10 @@
+network_policies:
+  opencode_upstream:
+    name: opencode-upstream
+    endpoints:
+    - host: opencode.ai
+      port: 443
+    - host: '*.opencode.ai'
+      port: 443
+    - host: models.dev
+      port: 443

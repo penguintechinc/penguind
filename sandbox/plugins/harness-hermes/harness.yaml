@@ -1,0 +1,42 @@
+version: 1
+name: hermes
+display_name: Hermes Agent
+aliases:
+- hermes-agent
+binary: hermes
+dot_dir: .hermes
+windows_dot_dir:
+  base: userprofile
+  rel_path: .hermes
+mirror_host_dot: true
+enable_keyring: false
+keychain_keys:
+- OPENROUTER_API_KEY
+- ANTHROPIC_API_KEY
+- OPENAI_API_KEY
+- GEMINI_API_KEY
+- NOUS_API_KEY
+- GITHUB_TOKEN
+credential_providers:
+- '*'
+network_rule_keys:
+- hermes_providers
+- hermes_local_llm
+allowed_model_families:
+- '*'
+host_search_dirs:
+- .hermes/hermes-agent/.hermes/bin
+- .hermes/hermes-agent/venv/bin
+- .hermes/hermes-agent/.venv/bin
+staged_binary_paths:
+- /opt/gshell-agent/bin/hermes
+legacy_binary_paths:
+- /usr/local/bin/hermes
+- /usr/local/bin/hermes-agent
+mcp_config:
+  format: yaml_mcp_servers
+  rel_path: .hermes/config.yaml
+  windows_rel_path:
+    base: userprofile
+    rel_path: .hermes/config.yaml
+  top_key: mcp_servers

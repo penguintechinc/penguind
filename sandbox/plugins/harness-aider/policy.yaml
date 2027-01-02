@@ -1,0 +1,14 @@
+network_policies:
+  aider_models:
+    name: aider-models
+    endpoints:
+    - host: api.anthropic.com
+      port: 443
+    - host: api.openai.com
+      port: 443
+    - host: generativelanguage.googleapis.com
+      port: 443
+    binaries:
+    - path: /usr/local/bin/aider
+    - path: /opt/gshell-agent/bin/aider
+    - path: /usr/bin/python3

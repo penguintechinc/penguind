@@ -1,0 +1,7 @@
+host_overlays:
+- name: hermes
+  target_path: /usr/local/bin/hermes
+  required: false
+- name: hermes-agent
+  target_path: /usr/local/bin/hermes-agent
+  required: false

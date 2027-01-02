@@ -1,0 +1,14 @@
+network_policies:
+  gemini_google:
+    name: gemini-google
+    endpoints:
+    - host: generativelanguage.googleapis.com
+      port: 443
+    - host: oauth2.googleapis.com
+      port: 443
+    - host: accounts.google.com
+      port: 443
+    - host: antigravity.google
+      port: 443
+    - host: '*.antigravity.google'
+      port: 443

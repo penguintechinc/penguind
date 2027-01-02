@@ -23,6 +23,72 @@ use crate::error::AiSandboxError;
 pub const MAX_SANDBOX_ID_LEN: usize = 128;
 /// Required length of a lowercase hex SHA-256 `applied_etag`.
 pub const ETAG_HEX_LEN: usize = 64;
+/// Maximum byte length of any single Orca metadata label.
+pub const MAX_ORCA_LABEL_BYTES: usize = 1024;
+/// Standard Playwright browser download CDN endpoints (HTTPS port 443).
+pub const PLAYWRIGHT_CDN_ENDPOINTS: &[(&str, u16)] = &[
+    ("playwright.azureedge.net", 443),
+    ("playwright-akamai.azureedge.net", 443),
+    ("playwright-verizon.azureedge.net", 443),
+    ("cdn.playwright.dev", 443),
+    ("storage.googleapis.com", 443),
+    ("playwright.download.prss.microsoft.com", 443),
+];
+/// Hostname for the OSV vulnerability lookup API.
+pub const OSV_API_HOST: &str = "api.osv.dev";
+/// Read-only Cloudflare host patterns permitted for safe-fetch / Cloudflare policies.
+pub const CLOUDFLARE_READONLY_HOSTS: &[&str] = &[
+    "cloudflare.com",
+    "*.cloudflare.com",
+    "security.cloudflare-dns.com",
+];
+
+/// Optional Orca UI association metadata attached to a sandbox record.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct OrcaMetadata {
+    /// Active Orca pane identifier.
+    #[serde(default)]
+    pub pane_key: Option<String>,
+    /// Active Orca workspace identifier.
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    /// Active Orca worktree identifier.
+    #[serde(default)]
+    pub worktree_id: Option<String>,
+    /// Active Orca tab identifier.
+    #[serde(default)]
+    pub tab_id: Option<String>,
+}
+
+impl OrcaMetadata {
+    /// Returns a copy with empty, overlong (> [`MAX_ORCA_LABEL_BYTES`]), or
+    /// control/unsafe-character-bearing values dropped.
+    pub fn sanitized(&self) -> Self {
+        let clean = |v: &Option<String>| {
+            v.as_deref()
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= MAX_ORCA_LABEL_BYTES
+                        && !s.chars().any(is_unsafe_char)
+                })
+                .map(ToOwned::to_owned)
+        };
+        Self {
+            pane_key: clean(&self.pane_key),
+            workspace_id: clean(&self.workspace_id),
+            worktree_id: clean(&self.worktree_id),
+            tab_id: clean(&self.tab_id),
+        }
+    }
+
+    /// Returns `true` when every metadata field is `None`.
+    pub fn is_empty(&self) -> bool {
+        self.pane_key.is_none()
+            && self.workspace_id.is_none()
+            && self.worktree_id.is_none()
+            && self.tab_id.is_none()
+    }
+}
 
 /// Effective sandbox policy, compiled from the `policy` penguind supplies
 /// or from local files in unmanaged mode.
@@ -32,6 +98,9 @@ pub struct EffectivePolicy {
     pub version: u32,
     /// Outbound network allow-list.
     pub network: NetworkPolicy,
+    /// Dedicated egress policy for Playwright/Chromium browser binaries.
+    #[serde(default)]
+    pub playwright: PlaywrightPolicy,
     /// Filesystem mount/access policy.
     pub filesystem: FilesystemPolicy,
     /// Environment variable pass-through policy.
@@ -57,6 +126,7 @@ impl Default for EffectivePolicy {
         Self {
             version: 1,
             network: NetworkPolicy::default(),
+            playwright: PlaywrightPolicy::default(),
             filesystem: FilesystemPolicy::default(),
             env: EnvPolicy::default(),
             credentials: Vec::new(),
@@ -67,6 +137,26 @@ impl Default for EffectivePolicy {
             gvisor: GvisorControls::default(),
         }
     }
+}
+
+/// Dedicated egress policy scoping Playwright/Chromium browser destinations.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PlaywrightPolicy {
+    /// Enables dedicated Playwright browser egress confinement when `true`.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Allowed destination IPv4/IPv6 CIDRs or IP literals (e.g. `127.0.0.0/8`, `::1/128`).
+    #[serde(default)]
+    pub allow_cidrs: Vec<String>,
+    /// Allowed destination FQDNs or `*.domain.tld` wildcards (`*.localhost` is rejected).
+    #[serde(default)]
+    pub allow_fqdns: Vec<String>,
+    /// Allowed destination TCP ports (`1..=65535`).
+    #[serde(default)]
+    pub allow_ports: Vec<u16>,
+    /// Denied destination IPv4/IPv6 CIDRs or IP literals (always takes precedence).
+    #[serde(default)]
+    pub deny_cidrs: Vec<String>,
 }
 
 /// Network egress policy.
@@ -198,6 +288,9 @@ pub struct LocalPolicyInput {
     pub version: Option<u32>,
     /// Optional network section.
     pub network: Option<LocalNetworkInput>,
+    /// Optional Playwright browser egress section (managed: tighten-only).
+    #[serde(default)]
+    pub playwright: Option<LocalPlaywrightInput>,
     /// Optional filesystem section.
     pub filesystem: Option<LocalFilesystemInput>,
     /// Optional env section.
@@ -212,6 +305,252 @@ pub struct LocalPolicyInput {
     pub harnesses: Option<Vec<String>>,
     /// Optional resource limits.
     pub resources: Option<LocalResourceInput>,
+}
+
+/// Playwright section of a local policy/overlay.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalPlaywrightInput {
+    /// Optional enable toggle (managed overlay may only set `false`).
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Optional allowed destination CIDRs/IPs (managed overlay intersects).
+    #[serde(default)]
+    pub allow_cidrs: Option<Vec<String>>,
+    /// Optional allowed destination FQDNs/wildcards (managed overlay intersects).
+    #[serde(default)]
+    pub allow_fqdns: Option<Vec<String>>,
+    /// Optional allowed destination TCP ports (managed overlay intersects).
+    #[serde(default)]
+    pub allow_ports: Option<Vec<u16>>,
+    /// Optional denied destination CIDRs/IPs (managed overlay unions).
+    #[serde(default)]
+    pub deny_cidrs: Option<Vec<String>>,
+}
+
+impl LocalPlaywrightInput {
+    /// Validates every CIDR, FQDN (rejecting `*.localhost`), and port (rejecting `0`).
+    fn validate(&self) -> Result<(), AiSandboxError> {
+        if let Some(cidrs) = &self.allow_cidrs {
+            for (idx, raw) in cidrs.iter().enumerate() {
+                parse_cidr(raw).map_err(|msg| {
+                    AiSandboxError::Policy(format!("playwright.allow_cidrs[{idx}]: {msg}"))
+                })?;
+            }
+        }
+        if let Some(cidrs) = &self.deny_cidrs {
+            for (idx, raw) in cidrs.iter().enumerate() {
+                parse_cidr(raw).map_err(|msg| {
+                    AiSandboxError::Policy(format!("playwright.deny_cidrs[{idx}]: {msg}"))
+                })?;
+            }
+        }
+        if let Some(fqdns) = &self.allow_fqdns {
+            for (idx, raw) in fqdns.iter().enumerate() {
+                validate_playwright_fqdn(raw).map_err(|msg| {
+                    AiSandboxError::Policy(format!("playwright.allow_fqdns[{idx}]: {msg}"))
+                })?;
+            }
+        }
+        if let Some(ports) = &self.allow_ports {
+            for (idx, &port) in ports.iter().enumerate() {
+                if port == 0 {
+                    return Err(AiSandboxError::Policy(format!(
+                        "playwright.allow_ports[{idx}] must be 1..=65535"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Parsed pure-std IPv4 or IPv6 CIDR block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParsedCidr {
+    V4 { net: u32, prefix: u8 },
+    V6 { net: u128, prefix: u8 },
+}
+
+impl ParsedCidr {
+    fn contains_ip(self, ip: IpAddr) -> bool {
+        match (self, ip) {
+            (Self::V4 { net, prefix }, IpAddr::V4(v4)) => {
+                let mask = if prefix == 0 {
+                    0u32
+                } else {
+                    !0u32 << (32 - prefix)
+                };
+                (u32::from(v4) & mask) == (net & mask)
+            }
+            (Self::V6 { net, prefix }, IpAddr::V6(v6)) => {
+                let mask = if prefix == 0 {
+                    0u128
+                } else {
+                    !0u128 << (128 - prefix)
+                };
+                (u128::from(v6) & mask) == (net & mask)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_subset_of(self, outer: Self) -> bool {
+        match (self, outer) {
+            (
+                Self::V4 {
+                    net: inner_net,
+                    prefix: inner_pfx,
+                },
+                Self::V4 {
+                    net: outer_net,
+                    prefix: outer_pfx,
+                },
+            ) => {
+                if inner_pfx < outer_pfx {
+                    return false;
+                }
+                let mask = if outer_pfx == 0 {
+                    0u32
+                } else {
+                    !0u32 << (32 - outer_pfx)
+                };
+                (inner_net & mask) == (outer_net & mask)
+            }
+            (
+                Self::V6 {
+                    net: inner_net,
+                    prefix: inner_pfx,
+                },
+                Self::V6 {
+                    net: outer_net,
+                    prefix: outer_pfx,
+                },
+            ) => {
+                if inner_pfx < outer_pfx {
+                    return false;
+                }
+                let mask = if outer_pfx == 0 {
+                    0u128
+                } else {
+                    !0u128 << (128 - outer_pfx)
+                };
+                (inner_net & mask) == (outer_net & mask)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Pure-std parser for an IPv4/IPv6 CIDR (`ip/prefix`) or bare IP literal.
+fn parse_cidr(raw: &str) -> Result<ParsedCidr, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed != raw {
+        return Err("CIDR/IP must be non-empty without surrounding whitespace".to_string());
+    }
+    if let Some((ip_s, pfx_s)) = raw.split_once('/') {
+        if pfx_s.is_empty() || !pfx_s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("invalid prefix length '{pfx_s}' in CIDR '{raw}'"));
+        }
+        let ip: IpAddr = ip_s
+            .parse()
+            .map_err(|_| format!("invalid IP address '{ip_s}' in CIDR '{raw}'"))?;
+        let pfx: u8 = pfx_s
+            .parse()
+            .map_err(|_| format!("invalid prefix length '{pfx_s}' in CIDR '{raw}'"))?;
+        match ip {
+            IpAddr::V4(v4) if pfx <= 32 => {
+                let mask = if pfx == 0 { 0u32 } else { !0u32 << (32 - pfx) };
+                Ok(ParsedCidr::V4 {
+                    net: u32::from(v4) & mask,
+                    prefix: pfx,
+                })
+            }
+            IpAddr::V6(v6) if pfx <= 128 => {
+                let mask = if pfx == 0 {
+                    0u128
+                } else {
+                    !0u128 << (128 - pfx)
+                };
+                Ok(ParsedCidr::V6 {
+                    net: u128::from(v6) & mask,
+                    prefix: pfx,
+                })
+            }
+            IpAddr::V4(_) => Err(format!("CIDR '{raw}' prefix /{pfx} exceeds max /32")),
+            IpAddr::V6(_) => Err(format!("CIDR '{raw}' prefix /{pfx} exceeds max /128")),
+        }
+    } else {
+        match raw.parse::<IpAddr>() {
+            Ok(IpAddr::V4(v4)) => Ok(ParsedCidr::V4 {
+                net: u32::from(v4),
+                prefix: 32,
+            }),
+            Ok(IpAddr::V6(v6)) => Ok(ParsedCidr::V6 {
+                net: u128::from(v6),
+                prefix: 128,
+            }),
+            Err(_) => Err(format!(
+                "invalid IP literal '{raw}' (expected IP or IP/prefix CIDR)"
+            )),
+        }
+    }
+}
+
+/// Validates a Playwright FQDN or leading `*.domain.tld` wildcard pattern.
+/// Explicitly rejects `*.localhost` and single-label wildcards.
+fn validate_playwright_fqdn(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed != raw {
+        return Err("FQDN must be non-empty without surrounding whitespace".to_string());
+    }
+    if raw.len() > 253 || raw.chars().any(|c| c.is_whitespace() || is_unsafe_char(c)) {
+        return Err(format!("invalid FQDN '{raw}'"));
+    }
+    if raw.contains('/') {
+        return Err(format!(
+            "'{raw}' must be an FQDN or '*.domain.tld', not a CIDR (use playwright.allow_cidrs)"
+        ));
+    }
+    let norm = raw.trim_end_matches('.').to_ascii_lowercase();
+    if norm.is_empty() {
+        return Err(format!("invalid FQDN '{raw}'"));
+    }
+    if norm == "*.localhost" || norm.ends_with(".localhost") && norm.starts_with("*.") {
+        return Err(format!(
+            "invalid wildcard '{raw}': '*.localhost' is rejected (use 'localhost' or '127.0.0.0/8')"
+        ));
+    }
+    if let Some(rest) = norm.strip_prefix("*.") {
+        if rest.is_empty() || rest.contains('*') || !rest.contains('.') {
+            return Err(format!(
+                "invalid wildcard '{raw}': must match '*.domain.tld'"
+            ));
+        }
+        validate_dns_labels(rest, raw)
+    } else if norm.contains('*') {
+        Err(format!(
+            "invalid wildcard '{raw}': only leading '*.domain.tld' is permitted"
+        ))
+    } else {
+        validate_dns_labels(&norm, raw)
+    }
+}
+
+fn validate_dns_labels(domain: &str, raw: &str) -> Result<(), String> {
+    for label in domain.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(format!("invalid hostname label in '{raw}'"));
+        }
+    }
+    Ok(())
 }
 
 /// Network section of a local policy/overlay.
@@ -304,6 +643,11 @@ pub fn check_overlay_for_managed(raw: &str) -> Vec<String> {
     if violations.is_empty() {
         match serde_json::from_value::<LocalPolicyInput>(parsed) {
             Ok(input) => {
+                if let Some(pw) = &input.playwright
+                    && let Err(err) = pw.validate()
+                {
+                    violations.push(err.to_string());
+                }
                 if let Some(Err(err)) = input.filesystem.map(LocalFilesystemInput::normalized) {
                     violations.push(err.to_string());
                 }
@@ -370,6 +714,37 @@ pub fn apply_managed_overlay(
         && let Some(eps) = &net.endpoints
     {
         out.network.endpoints = intersect_endpoints(&out.network.endpoints, eps);
+    }
+
+    if let Some(pw) = &overlay.playwright {
+        pw.validate()?;
+        if let Some(enabled) = pw.enabled {
+            out.playwright.enabled &= enabled;
+        }
+        if let Some(allow_cidrs) = &pw.allow_cidrs {
+            out.playwright.allow_cidrs = intersect_cidrs(&out.playwright.allow_cidrs, allow_cidrs);
+        }
+        if let Some(allow_fqdns) = &pw.allow_fqdns {
+            out.playwright.allow_fqdns = intersect_fqdns(&out.playwright.allow_fqdns, allow_fqdns);
+        }
+        if let Some(allow_ports) = &pw.allow_ports {
+            let b: BTreeSet<u16> = allow_ports.iter().copied().collect();
+            let inter: BTreeSet<u16> = out
+                .playwright
+                .allow_ports
+                .iter()
+                .copied()
+                .filter(|p| b.contains(p))
+                .collect();
+            out.playwright.allow_ports = inter.into_iter().collect();
+        }
+        if let Some(deny_cidrs) = &pw.deny_cidrs {
+            let mut set: BTreeSet<String> = out.playwright.deny_cidrs.iter().cloned().collect();
+            for c in deny_cidrs {
+                set.insert(c.clone());
+            }
+            out.playwright.deny_cidrs = set.into_iter().collect();
+        }
     }
 
     if let Some(fs) = overlay.filesystem {
@@ -504,6 +879,16 @@ pub fn compile_policy_input(input: LocalPolicyInput) -> Result<EffectivePolicy, 
         eps.sort_by_key(|e| e.allow_private);
         out.network.endpoints = eps;
     }
+    if let Some(pw) = input.playwright {
+        pw.validate()?;
+        out.playwright = PlaywrightPolicy {
+            enabled: pw.enabled.unwrap_or(false),
+            allow_cidrs: pw.allow_cidrs.unwrap_or_default(),
+            allow_fqdns: pw.allow_fqdns.unwrap_or_default(),
+            allow_ports: pw.allow_ports.unwrap_or_default(),
+            deny_cidrs: pw.deny_cidrs.unwrap_or_default(),
+        };
+    }
     if let Some(fs) = input.filesystem {
         let fs = fs.normalized()?;
         if let Some(ro) = fs.read_only {
@@ -558,6 +943,196 @@ fn intersect_strings(a: &[String], b: &[String]) -> Vec<String> {
         }
     }
     out.into_iter().collect()
+}
+
+fn intersect_cidrs(a: &[String], b: &[String]) -> Vec<String> {
+    let parsed_a: Vec<(&str, ParsedCidr)> = a
+        .iter()
+        .filter_map(|s| parse_cidr(s).ok().map(|p| (s.as_str(), p)))
+        .collect();
+    let parsed_b: Vec<(&str, ParsedCidr)> = b
+        .iter()
+        .filter_map(|s| parse_cidr(s).ok().map(|p| (s.as_str(), p)))
+        .collect();
+    let mut out = BTreeSet::new();
+    for &(sa, pa) in &parsed_a {
+        if parsed_b.iter().any(|&(_, pb)| pa.is_subset_of(pb)) {
+            out.insert(sa.to_string());
+        }
+    }
+    for &(sb, pb) in &parsed_b {
+        if parsed_a.iter().any(|&(_, pa)| pb.is_subset_of(pa)) {
+            out.insert(sb.to_string());
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn fqdn_covers(outer: &str, inner: &str) -> bool {
+    let outer = outer.trim_end_matches('.').to_ascii_lowercase();
+    let inner = inner.trim_end_matches('.').to_ascii_lowercase();
+    if outer == inner {
+        return true;
+    }
+    if let Some(outer_suffix) = outer.strip_prefix("*.") {
+        if let Some(inner_suffix) = inner.strip_prefix("*.") {
+            return inner_suffix.ends_with(outer_suffix)
+                && inner_suffix.len() > outer_suffix.len()
+                && inner_suffix.as_bytes()[inner_suffix.len() - outer_suffix.len() - 1] == b'.';
+        }
+        return host_matches(&outer, &inner);
+    }
+    false
+}
+
+fn intersect_fqdns(a: &[String], b: &[String]) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    for sa in a {
+        let norm_a = sa.trim_end_matches('.').to_ascii_lowercase();
+        if b.iter().any(|sb| fqdn_covers(sb, sa)) {
+            out.insert(norm_a);
+        }
+    }
+    for sb in b {
+        let norm_b = sb.trim_end_matches('.').to_ascii_lowercase();
+        if a.iter().any(|sa| fqdn_covers(sa, sb)) {
+            out.insert(norm_b);
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// Returns `true` when `path` identifies a Playwright/Chromium browser binary.
+///
+/// Matches browsers under Playwright install roots (`/opt/ms-playwright/...` or
+/// `.../ms-playwright/...` with basename `chrome*`, `chromium*`, `headless_shell`,
+/// `firefox`, `webkitwebprocess`, or `webkitnetworkprocess`) and exact known
+/// system browser locations (`/usr/local/bin/chromium`, `/usr/bin/chromium`,
+/// `/usr/bin/chromium-browser`, `/usr/bin/google-chrome*`, and usr-merge `/bin/`
+/// equivalents). Fake names such as `/tmp/chrome-evil` outside those roots
+/// return `false`.
+pub fn is_playwright_browser_binary(path: &str) -> bool {
+    let raw = path.trim();
+    if raw.is_empty()
+        || raw == "UNATTRIBUTED"
+        || !raw.starts_with('/')
+        || raw.contains('\0')
+        || raw.split('/').any(|seg| seg == "..")
+    {
+        return false;
+    }
+    // Canonicalize Debian/Ubuntu usr-merge prefixes to `/usr/bin/`.
+    let norm = if let Some(rest) = raw.strip_prefix("/bin/") {
+        format!("/usr/bin/{rest}")
+    } else {
+        raw.to_string()
+    };
+    let Some(base) = Path::new(&norm).file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let base_lc = base.to_ascii_lowercase();
+    let in_playwright_root = norm.starts_with("/opt/ms-playwright/")
+        || (norm.contains("/.cache/ms-playwright/")
+            && !norm.starts_with("/tmp/")
+            && !norm.starts_with("/var/tmp/"));
+    if in_playwright_root {
+        return base_lc.starts_with("chrome")
+            || base_lc.starts_with("chromium")
+            || matches!(
+                base_lc.as_str(),
+                "headless_shell" | "firefox" | "webkitwebprocess" | "webkitnetworkprocess"
+            );
+    }
+    let parent = Path::new(&norm)
+        .parent()
+        .and_then(|p| p.to_str())
+        .unwrap_or("");
+    match parent {
+        "/usr/local/bin" | "/usr/bin" => {
+            matches!(
+                base_lc.as_str(),
+                "chromium" | "chromium-browser" | "chrome-headless-shell" | "google-chrome"
+            ) || base_lc.starts_with("google-chrome-")
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` if `host` matches a valid (non-`*.localhost`) entry in `policy.allow_fqdns`.
+pub(crate) fn playwright_fqdn_allowed(policy: &PlaywrightPolicy, host: &str) -> bool {
+    policy
+        .allow_fqdns
+        .iter()
+        .any(|pat| validate_playwright_fqdn(pat).is_ok() && host_matches(pat, host))
+}
+
+/// Evaluates a Playwright/Chromium browser egress request against `policy`.
+///
+/// Browser binaries are evaluated strictly against [`PlaywrightPolicy`] and
+/// never fall back to general `network.endpoints`. Loopback addresses
+/// (`127.0.0.0/8`, `::1/128`, `localhost`, `host.gshell.internal`,
+/// `host.openshell.internal`) are permitted when listed in `allow_cidrs` or
+/// `allow_fqdns`, unless matched by `deny_cidrs`. `deny_cidrs` always wins.
+pub fn check_playwright_egress(
+    policy: &PlaywrightPolicy,
+    host: &str,
+    port: u16,
+    resolved_ip: Option<IpAddr>,
+) -> EgressDecision {
+    if !policy.enabled {
+        return EgressDecision {
+            allowed: false,
+            reason: "playwright_disabled".to_string(),
+            matched_rule: None,
+        };
+    }
+    let target = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if target.is_empty() || port == 0 {
+        return EgressDecision {
+            allowed: false,
+            reason: "invalid_target".to_string(),
+            matched_rule: None,
+        };
+    }
+    let target_ip = resolved_ip.or_else(|| target.parse::<IpAddr>().ok());
+    if let Some(ip) = target_ip
+        && policy
+            .deny_cidrs
+            .iter()
+            .any(|pat| parse_cidr(pat).is_ok_and(|cidr| cidr.contains_ip(ip)))
+    {
+        return EgressDecision {
+            allowed: false,
+            reason: "playwright_denied".to_string(),
+            matched_rule: Some("playwright".to_string()),
+        };
+    }
+    if !policy.allow_ports.contains(&port) {
+        return EgressDecision {
+            allowed: false,
+            reason: "playwright_port_not_allowed".to_string(),
+            matched_rule: None,
+        };
+    }
+    let fqdn_ok = playwright_fqdn_allowed(policy, &target);
+    let cidr_ok = target_ip.is_some_and(|ip| {
+        policy
+            .allow_cidrs
+            .iter()
+            .any(|pat| parse_cidr(pat).is_ok_and(|cidr| cidr.contains_ip(ip)))
+    });
+    if fqdn_ok || cidr_ok {
+        return EgressDecision {
+            allowed: true,
+            reason: "allowed".to_string(),
+            matched_rule: Some("playwright".to_string()),
+        };
+    }
+    EgressDecision {
+        allowed: false,
+        reason: "playwright_no_matching_rule".to_string(),
+        matched_rule: None,
+    }
 }
 
 fn intersect_endpoints(a: &[EndpointRule], b: &[EndpointRule]) -> Vec<EndpointRule> {
@@ -2069,5 +2644,152 @@ mod tests {
             assert!(compile_unmanaged_policy(&one).is_ok(), "{field}");
             assert!(apply_managed_overlay(&base, &one).is_ok(), "{field}");
         }
+    }
+
+    #[test]
+    fn playwright_validation_rejects_bad_cidrs_wildcard_localhost_and_port_zero() {
+        for bad in [
+            "playwright:\n  enabled: true\n  allow_fqdns: [\"*.localhost\"]\n",
+            "playwright:\n  enabled: true\n  allow_fqdns: [\"*.LOCALHOST.\"]\n",
+            "playwright:\n  enabled: true\n  allow_fqdns: [\"127.0.0.0/8\"]\n",
+            "playwright:\n  enabled: true\n  allow_fqdns: [\"bad*host.example\"]\n",
+            "playwright:\n  enabled: true\n  allow_cidrs: [\"999.0.0.1/24\"]\n",
+            "playwright:\n  enabled: true\n  allow_cidrs: [\"127.0.0.0/33\"]\n",
+            "playwright:\n  enabled: true\n  allow_cidrs: [\"::1/129\"]\n",
+            "playwright:\n  enabled: true\n  deny_cidrs: [\"not-a-cidr\"]\n",
+            "playwright:\n  enabled: true\n  allow_ports: [0, 443]\n",
+        ] {
+            assert!(compile_unmanaged_policy(bad).is_err(), "compile: {bad}");
+            assert!(!check_overlay_for_managed(bad).is_empty(), "overlay: {bad}");
+        }
+        let ok = r#"
+playwright:
+  enabled: true
+  allow_cidrs: ["127.0.0.0/8", "::1/128"]
+  allow_fqdns: ["localhost", "host.gshell.internal", "*.example.com"]
+  allow_ports: [80, 443, 3000]
+  deny_cidrs: ["169.254.0.0/16", "10.0.0.0/8"]
+"#;
+        let compiled = compile_unmanaged_policy(ok).unwrap();
+        assert!(compiled.playwright.enabled);
+        assert_eq!(compiled.playwright.allow_ports, vec![80, 443, 3000]);
+    }
+
+    #[test]
+    fn playwright_overlay_only_tightens() {
+        let base = compile_unmanaged_policy(
+            r#"
+playwright:
+  enabled: true
+  allow_cidrs: ["127.0.0.0/8", "192.0.2.0/24"]
+  allow_fqdns: ["localhost", "*.example.com"]
+  allow_ports: [80, 443, 3000]
+  deny_cidrs: ["169.254.0.0/16"]
+"#,
+        )
+        .unwrap();
+        let ov = r#"
+playwright:
+  allow_cidrs: ["127.0.0.1/32", "8.8.8.8/32"]
+  allow_fqdns: ["app.example.com", "evil.org"]
+  allow_ports: [3000, 8080]
+  deny_cidrs: ["10.0.0.0/8"]
+"#;
+        let merged = apply_managed_overlay(&base, ov).unwrap();
+        assert!(merged.playwright.enabled);
+        assert_eq!(merged.playwright.allow_cidrs, vec!["127.0.0.1/32"]);
+        assert_eq!(merged.playwright.allow_fqdns, vec!["app.example.com"]);
+        assert_eq!(merged.playwright.allow_ports, vec![3000]);
+        assert_eq!(
+            merged.playwright.deny_cidrs,
+            vec!["10.0.0.0/8", "169.254.0.0/16"]
+        );
+
+        let disabled = apply_managed_overlay(&merged, "playwright:\n  enabled: false\n").unwrap();
+        assert!(!disabled.playwright.enabled);
+        let retry_on = apply_managed_overlay(&disabled, "playwright:\n  enabled: true\n").unwrap();
+        assert!(!retry_on.playwright.enabled);
+    }
+
+    #[test]
+    fn playwright_browser_binary_matching_avoids_tmp_spoofs() {
+        for yes in [
+            "/opt/ms-playwright/chromium-1140/chrome-linux/chrome",
+            "/opt/ms-playwright/chromium_headless_shell-1140/chrome-linux/headless_shell",
+            "/home/alice/.cache/ms-playwright/chromium-1140/chrome-linux/chrome",
+            "/usr/local/bin/chromium",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+            "/usr/bin/chrome-headless-shell",
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+            "/bin/chromium",
+        ] {
+            assert!(is_playwright_browser_binary(yes), "{yes}");
+        }
+        for no in [
+            "",
+            "UNATTRIBUTED",
+            "/tmp/chrome-evil",
+            "/tmp/ms-playwright/chrome",
+            "/opt/ms-playwright/../tmp/chrome",
+            "/usr/bin/curl",
+            "/usr/local/bin/node",
+            "/opt/custom/chrome",
+        ] {
+            assert!(!is_playwright_browser_binary(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn playwright_egress_enforces_deny_ports_loopback_and_rejects_wildcard_localhost() {
+        let pol = PlaywrightPolicy {
+            enabled: true,
+            allow_cidrs: vec!["127.0.0.0/8".into(), "::1/128".into()],
+            allow_fqdns: vec![
+                "localhost".into(),
+                "host.gshell.internal".into(),
+                "*.localhost".into(),
+            ],
+            allow_ports: vec![3000, 443],
+            deny_cidrs: vec!["169.254.0.0/16".into(), "127.0.0.2/32".into()],
+        };
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        let lo2: IpAddr = "127.0.0.2".parse().unwrap();
+        let lo6: IpAddr = "::1".parse().unwrap();
+        let meta: IpAddr = "169.254.169.254".parse().unwrap();
+        let pub_ip: IpAddr = "93.184.216.34".parse().unwrap();
+
+        assert!(check_playwright_egress(&pol, "127.0.0.1", 3000, Some(lo)).allowed);
+        assert!(check_playwright_egress(&pol, "::1", 3000, Some(lo6)).allowed);
+        assert!(check_playwright_egress(&pol, "localhost", 3000, Some(lo)).allowed);
+        assert!(check_playwright_egress(&pol, "host.gshell.internal", 3000, Some(lo)).allowed);
+        // deny_cidrs beats allow_cidrs and allow_fqdns.
+        assert!(!check_playwright_egress(&pol, "localhost", 3000, Some(meta)).allowed);
+        assert!(!check_playwright_egress(&pol, "127.0.0.2", 3000, Some(lo2)).allowed);
+        // Unlisted port denied.
+        assert!(!check_playwright_egress(&pol, "127.0.0.1", 8080, Some(lo)).allowed);
+        // *.localhost never matches even if present directly in struct.
+        assert!(!check_playwright_egress(&pol, "sub.localhost", 3000, Some(pub_ip)).allowed);
+        // Disabled policy denies everything.
+        let mut off = pol;
+        off.enabled = false;
+        assert!(!check_playwright_egress(&off, "127.0.0.1", 3000, Some(lo)).allowed);
+
+        // Constants and OrcaMetadata sanitization.
+        assert_eq!(PLAYWRIGHT_CDN_ENDPOINTS.len(), 6);
+        assert_eq!(OSV_API_HOST, "api.osv.dev");
+        assert!(CLOUDFLARE_READONLY_HOSTS.contains(&"cloudflare.com"));
+        let meta_labels = OrcaMetadata {
+            pane_key: Some("pane-1".into()),
+            workspace_id: Some("".into()),
+            worktree_id: Some("bad\nval".into()),
+            tab_id: Some("a".repeat(MAX_ORCA_LABEL_BYTES + 1)),
+        };
+        let cleaned = meta_labels.sanitized();
+        assert_eq!(cleaned.pane_key.as_deref(), Some("pane-1"));
+        assert!(cleaned.workspace_id.is_none());
+        assert!(cleaned.worktree_id.is_none());
+        assert!(cleaned.tab_id.is_none());
     }
 }

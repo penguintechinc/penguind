@@ -1,0 +1,35 @@
+{
+  "name": "penguin-ollama",
+  "version": "1.0.0",
+  "description": "PenguinTech local Ollama host stdio MCP bridge.",
+  "kind": "mcp",
+  "author": {
+    "name": "PenguinTech",
+    "url": "https://penguintech.io"
+  },
+  "category": "mcp",
+  "tags": [
+    "linux-amd64",
+    "linux-arm64",
+    "windows-amd64",
+    "windows-arm64",
+    "macos-arm64",
+    "ollama",
+    "local-llm",
+    "stdio-mcp",
+    "mcp-isolation-os"
+  ],
+  "targets": {
+    "linux": [
+      "amd64",
+      "arm64"
+    ],
+    "windows": [
+      "amd64",
+      "arm64"
+    ],
+    "macos": [
+      "arm64"
+    ]
+  }
+}

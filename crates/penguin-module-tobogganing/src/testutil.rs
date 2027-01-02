@@ -63,10 +63,13 @@ impl Logger for NoopLogger {
 
 /// A [`LicenseChecker`] double reporting everything enabled at a fixed
 /// tier — matches Go's `FakeLicenseChecker` default (`professional`, all
-/// features on).
+/// features on), except opt-out kill-switches (`*.disable-*`), which default
+/// to `false` (off = mechanism enabled) to match real `ClampedLicense`
+/// semantics.
 pub struct FakeLicenseChecker {
     pub feature_enabled: bool,
     pub tier: String,
+    pub disabled_kill_switches: std::collections::HashSet<String>,
 }
 
 impl Default for FakeLicenseChecker {
@@ -74,12 +77,16 @@ impl Default for FakeLicenseChecker {
         FakeLicenseChecker {
             feature_enabled: true,
             tier: "professional".to_string(),
+            disabled_kill_switches: std::collections::HashSet::new(),
         }
     }
 }
 
 impl LicenseChecker for FakeLicenseChecker {
-    fn feature_enabled(&self, _key: &str) -> bool {
+    fn feature_enabled(&self, key: &str) -> bool {
+        if key.contains(".disable-") {
+            return self.disabled_kill_switches.contains(key);
+        }
         self.feature_enabled
     }
 
@@ -133,7 +140,7 @@ pub struct FakeHost {
     pub config: Vec<u8>,
     pub secrets: Arc<InMemorySecretStore>,
     logger: Arc<NoopLogger>,
-    license: Arc<FakeLicenseChecker>,
+    pub license: Arc<FakeLicenseChecker>,
     metrics: Arc<RecordingMetrics>,
     data_dir: PathBuf,
     events: Arc<FakeEventSink>,

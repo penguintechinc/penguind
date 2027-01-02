@@ -15,9 +15,9 @@
 //! flipped a boolean. This milestone implements that management surface for
 //! the first time rather than translating it.
 //!
-//! [`wireguard::kernel`] is a real, working implementation over
-//! `defguard_wireguard_rs`'s Linux netlink backend. [`wireguard::userspace`]
-//! is honest about what it does and does not do — see its module doc.
+//! [`wireguard::kernel`] is a real, working implementation over Linux netlink
+//! (`netlink-sys` + `netlink-packet-*`). [`wireguard::userspace`] drives
+//! `gotatun-noise` over a TUN device and UDP socket.
 
 mod auth;
 mod commands;

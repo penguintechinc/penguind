@@ -117,6 +117,7 @@ async fn cmd_disconnect(module: &TobogganingModule) -> CommandResult {
     match module.vpn().disconnect().await {
         Ok(()) => {
             module.metrics().tunnel_up.set(0.0);
+            module.metrics().pq_active.set(0.0);
             CommandResult {
                 output: "disconnected".to_string(),
                 json: Vec::new(),
@@ -175,12 +176,27 @@ fn format_status_text(status: &Status) -> String {
 
 /// `tobogganing rotate [--force]`.
 async fn cmd_rotate(module: &TobogganingModule, force: bool) -> CommandResult {
-    match module.vpn().rotate(module.auth(), force).await {
-        Ok(()) => CommandResult {
-            output: "config rotated".to_string(),
-            json: Vec::new(),
-            exit_code: 0,
-        },
+    let disable_pq = module
+        .host()
+        .license()
+        .feature_enabled(crate::module::FLAG_DISABLE_PQ_KEM);
+    match module
+        .vpn()
+        .rotate_with_pq_override(module.auth(), force, disable_pq)
+        .await
+    {
+        Ok(crypto) => {
+            crate::module::record_negotiated_crypto(module, crypto, disable_pq);
+            module
+                .host()
+                .logger()
+                .info("config rotated", &[("crypto", crypto.as_str())]);
+            CommandResult {
+                output: "config rotated".to_string(),
+                json: Vec::new(),
+                exit_code: 0,
+            }
+        }
         Err(err) => usage_result(format!("rotation failed: {err}")),
     }
 }

@@ -208,10 +208,22 @@ pub fn clamp_max_stale(ceiling: &LocalCeiling, hub_s: u64) -> u64 {
     ceiling.max_stale_s.min(hub_s.max(300))
 }
 
-/// `LicenseChecker` that enforces `effective = license && hub`: a flag is on
-/// only when the licence says so AND the hub has not turned it off. A flag the
-/// hub never mentioned stays as the licence has it (the hub can never grant).
-/// In deny-all (corrupt cache) every flag is off.
+/// Reports whether `key` is an opt-out kill-switch flag (`disable-*` or
+/// `<product>.disable-*`), where `true` disables protections or features.
+pub fn is_disable_kill_switch(key: &str) -> bool {
+    key.starts_with("disable-")
+        || key
+            .split_once('.')
+            .is_some_and(|(_, tail)| tail.starts_with("disable-"))
+}
+
+/// `LicenseChecker` that enforces `effective = license && hub` for normal
+/// opt-in flags, and `effective = license || hub` for `disable-*` kill
+/// switches (so the hub can trip a kill switch but never lift one set by the
+/// licence). A flag the hub never mentioned stays as the licence has it. In
+/// deny-all (corrupt cache) opt-in flags are `false` and kill switches return
+/// `None` from [`LicenseChecker::cached_feature`] so callers choose the safe
+/// side (protections ON, additions OFF).
 pub struct ClampedLicense {
     inner: Arc<dyn LicenseChecker>,
     hub_flags: RwLock<BTreeMap<String, bool>>,
@@ -242,8 +254,22 @@ impl ClampedLicense {
 }
 
 impl LicenseChecker for ClampedLicense {
-    /// `license && hub`; a poisoned lock fails closed.
+    /// For opt-in flags: `license && hub` (poisoned lock fails closed).
+    /// For `disable-*` kill switches: `license || hub` (hub can activate a kill
+    /// switch, never lift the licence's; deny-all returns `false` — callers
+    /// that must distinguish safe-side fallback should query `cached_feature`).
     fn feature_enabled(&self, key: &str) -> bool {
+        if is_disable_kill_switch(key) {
+            if self.deny_all.load(Ordering::SeqCst) {
+                return false;
+            }
+            return self
+                .hub_flags
+                .read()
+                .map(|g| g.get(key) == Some(&true))
+                .unwrap_or(false)
+                || self.inner.feature_enabled(key);
+        }
         if self.deny_all.load(Ordering::SeqCst) || !self.inner.feature_enabled(key) {
             return false;
         }
@@ -251,6 +277,34 @@ impl LicenseChecker for ClampedLicense {
             .read()
             .map(|g| g.get(key).copied().unwrap_or(true))
             .unwrap_or(false)
+    }
+
+    /// Distinguishes unknown/deny-all from explicit `false` so kill-switch
+    /// callers can take the safe side (protections ON, additions OFF).
+    fn cached_feature(&self, key: &str) -> Option<bool> {
+        if is_disable_kill_switch(key) {
+            if self.deny_all.load(Ordering::SeqCst) {
+                return None;
+            }
+            let guard = self.hub_flags.read().ok()?;
+            if guard.get(key) == Some(&true) {
+                return Some(true);
+            }
+            drop(guard);
+            return self.inner.cached_feature(key);
+        }
+        if self.deny_all.load(Ordering::SeqCst) {
+            return Some(false);
+        }
+        let guard = match self.hub_flags.read() {
+            Ok(g) => g,
+            Err(_) => return Some(false),
+        };
+        if guard.get(key) == Some(&false) {
+            return Some(false);
+        }
+        drop(guard);
+        self.inner.cached_feature(key)
     }
 
     /// Tier is the licence's alone; the hub never changes it.
@@ -396,22 +450,148 @@ mod tests {
     fn flags_are_license_and_hub() {
         let l = ClampedLicense::new(Arc::new(Lic(BTreeSet::from(["a", "b"]))));
         assert!(l.feature_enabled("a") && l.feature_enabled("b"));
+        assert_eq!(l.cached_feature("a"), Some(true));
         assert!(
             !l.feature_enabled("c"),
             "hub-silent but unlicensed stays off"
         );
+        assert_eq!(l.cached_feature("c"), Some(false));
         l.set_hub_flags(BTreeMap::from([
             ("b".to_string(), false),
             ("c".to_string(), true),
         ]));
         assert!(l.feature_enabled("a"), "missing hub key = true");
         assert!(!l.feature_enabled("b"), "hub off wins");
+        assert_eq!(l.cached_feature("b"), Some(false));
         assert!(!l.feature_enabled("c"), "hub can never grant");
         l.set_deny_all(true);
         assert!(!l.feature_enabled("a"));
+        assert_eq!(l.cached_feature("a"), Some(false));
         l.set_deny_all(false);
         l.set_hub_flags(BTreeMap::new());
         assert!(l.feature_enabled("b"));
         assert_eq!(l.tier(), "pro");
+    }
+
+    struct CachedLic {
+        values: BTreeMap<&'static str, bool>,
+    }
+
+    impl LicenseChecker for CachedLic {
+        fn feature_enabled(&self, k: &str) -> bool {
+            self.values.get(k).copied().unwrap_or(false)
+        }
+        fn cached_feature(&self, k: &str) -> Option<bool> {
+            self.values.get(k).copied()
+        }
+        fn tier(&self) -> String {
+            "enterprise".into()
+        }
+    }
+
+    #[test]
+    fn is_disable_kill_switch_matches_bare_and_namespaced_prefixes() {
+        assert!(is_disable_kill_switch("disable-plugins"));
+        assert!(is_disable_kill_switch("ai-sandbox.disable-plugins"));
+        assert!(is_disable_kill_switch("penguind.disable-foo"));
+        assert!(!is_disable_kill_switch("ai-sandbox.plugins"));
+        assert!(!is_disable_kill_switch("penguind.hub-client"));
+        assert!(!is_disable_kill_switch("foo-disable-bar"));
+        assert!(!is_disable_kill_switch("a.b.disable-plugins"));
+    }
+
+    #[test]
+    fn kill_switch_hub_true_activates_even_when_license_false() {
+        let l = ClampedLicense::new(Arc::new(CachedLic {
+            values: BTreeMap::from([("ai-sandbox.disable-plugins", false)]),
+        }));
+        assert!(!l.feature_enabled("ai-sandbox.disable-plugins"));
+        assert_eq!(l.cached_feature("ai-sandbox.disable-plugins"), Some(false));
+
+        l.set_hub_flags(BTreeMap::from([(
+            "ai-sandbox.disable-plugins".to_string(),
+            true,
+        )]));
+        assert!(l.feature_enabled("ai-sandbox.disable-plugins"));
+        assert_eq!(l.cached_feature("ai-sandbox.disable-plugins"), Some(true));
+    }
+
+    #[test]
+    fn kill_switch_hub_false_cannot_lift_license_true() {
+        let l = ClampedLicense::new(Arc::new(CachedLic {
+            values: BTreeMap::from([("ai-sandbox.disable-plugins", true)]),
+        }));
+        l.set_hub_flags(BTreeMap::from([(
+            "ai-sandbox.disable-plugins".to_string(),
+            false,
+        )]));
+        assert!(l.feature_enabled("ai-sandbox.disable-plugins"));
+        assert_eq!(l.cached_feature("ai-sandbox.disable-plugins"), Some(true));
+    }
+
+    #[test]
+    fn deny_all_returns_none_for_kill_switch_and_some_false_for_normal_flags() {
+        let l = ClampedLicense::new(Arc::new(CachedLic {
+            values: BTreeMap::from([
+                ("ai-sandbox.disable-plugins", true),
+                ("penguind.hub-client", true),
+            ]),
+        }));
+        l.set_hub_flags(BTreeMap::from([
+            ("ai-sandbox.disable-plugins".to_string(), true),
+            ("penguind.hub-client".to_string(), true),
+        ]));
+        l.set_deny_all(true);
+
+        assert_eq!(l.cached_feature("ai-sandbox.disable-plugins"), None);
+        assert!(!l.feature_enabled("ai-sandbox.disable-plugins"));
+        assert_eq!(l.cached_feature("penguind.hub-client"), Some(false));
+        assert!(!l.feature_enabled("penguind.hub-client"));
+    }
+
+    #[test]
+    fn inner_none_propagates_through_clamped_license() {
+        let l = ClampedLicense::new(Arc::new(CachedLic {
+            values: BTreeMap::new(),
+        }));
+        assert_eq!(l.cached_feature("ai-sandbox.disable-plugins"), None);
+        assert_eq!(l.cached_feature("penguind.opt-in"), None);
+
+        // Hub explicitly turning normal flag off yields Some(false), and hub
+        // activating a kill switch yields Some(true), even while inner is None.
+        l.set_hub_flags(BTreeMap::from([
+            ("ai-sandbox.disable-plugins".to_string(), true),
+            ("penguind.opt-in".to_string(), false),
+        ]));
+        assert_eq!(l.cached_feature("ai-sandbox.disable-plugins"), Some(true));
+        assert_eq!(l.cached_feature("penguind.opt-in"), Some(false));
+
+        // Hub false on kill switch still propagates inner None.
+        l.set_hub_flags(BTreeMap::from([(
+            "ai-sandbox.disable-plugins".to_string(),
+            false,
+        )]));
+        assert_eq!(l.cached_feature("ai-sandbox.disable-plugins"), None);
+    }
+
+    #[test]
+    fn poisoned_hub_flags_lock_fails_safe_in_cached_feature() {
+        let l = Arc::new(ClampedLicense::new(Arc::new(CachedLic {
+            values: BTreeMap::from([
+                ("ai-sandbox.disable-plugins", true),
+                ("penguind.opt-in", true),
+            ]),
+        })));
+        let l2 = Arc::clone(&l);
+        let _ = std::thread::spawn(move || {
+            let _guard = l2.hub_flags.write().unwrap();
+            panic!("poison lock");
+        })
+        .join();
+
+        assert_eq!(l.cached_feature("ai-sandbox.disable-plugins"), None);
+        assert_eq!(l.cached_feature("penguind.opt-in"), Some(false));
+        assert!(l.feature_enabled("ai-sandbox.disable-plugins"));
+        assert!(!l.feature_enabled("penguind.opt-in"));
     }
 }

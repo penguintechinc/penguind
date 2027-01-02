@@ -12,9 +12,10 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
 use crate::error::AiSandboxError;
-use crate::policy::{EffectivePolicy, sanitize_unsafe_chars};
 #[cfg(any(unix, test))]
-use crate::policy::{is_unsafe_char, parse_iso8601_utc_secs, validate_sandbox_id};
+use crate::policy::validate_sandbox_id;
+use crate::policy::{EffectivePolicy, OrcaMetadata, sanitize_unsafe_chars};
+use crate::policy::{is_unsafe_char, parse_iso8601_utc_secs};
 
 /// Maximum number of audit events in a single `POST /agent/audit` upload.
 pub const MAX_AUDIT_BATCH_EVENTS: usize = 500;
@@ -494,6 +495,26 @@ impl AuditQueue {
         self.dropped.load(Ordering::Relaxed).min(i32::MAX as u64) as u32
     }
 
+    /// Returns recent audit events strictly owned by `owner_uid`, most recent
+    /// first, optionally filtered to `sandbox_id`. `limit` is clamped to
+    /// `<= 1000` (0 selects the default of 100).
+    pub fn recent_for_uid(
+        &self,
+        owner_uid: u32,
+        sandbox_id: Option<&str>,
+        limit: usize,
+    ) -> Vec<AuditEvent> {
+        let cap = if limit == 0 { 100 } else { limit.min(1000) };
+        self.events
+            .iter()
+            .rev()
+            .filter(|q| q.owner == Some(owner_uid))
+            .filter(|q| sandbox_id.is_none_or(|sid| q.event.sandbox_id == sid))
+            .take(cap)
+            .map(|q| q.event.clone())
+            .collect()
+    }
+
     fn compact(&self) -> Result<(), AiSandboxError> {
         let mut buf = Vec::new();
         for Queued { event: ev, .. } in &self.events {
@@ -538,6 +559,51 @@ pub struct SandboxRecord {
     /// different one.
     #[serde(default)]
     pub pid_started: Option<u64>,
+    /// Optional human-readable session name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Optional workspace directory path.
+    #[serde(default)]
+    pub workdir: Option<String>,
+    /// Optional Orca UI association metadata (sanitized).
+    #[serde(default)]
+    pub orca: Option<OrcaMetadata>,
+    /// Optional `gshell` client version string.
+    #[serde(default)]
+    pub gshell_version: Option<String>,
+    /// Optional guest rootfs/image fingerprint.
+    #[serde(default)]
+    pub guest_fingerprint: Option<String>,
+    /// Optional enabled sandbox feature tags.
+    #[serde(default)]
+    pub features: Vec<String>,
+}
+
+const MAX_RECORD_NAME_BYTES: usize = 255;
+const MAX_RECORD_WORKDIR_BYTES: usize = 4096;
+const MAX_RECORD_TAG_BYTES: usize = 128;
+const MAX_RECORD_FEATURES: usize = 64;
+
+/// Sanitizes optional metadata fields on a [`SandboxRecord`] before storage.
+pub(crate) fn sanitize_record(rec: &mut SandboxRecord) {
+    let clean = |v: &mut Option<String>, max: usize| {
+        *v = v
+            .take()
+            .filter(|s| !s.is_empty() && s.len() <= max && !s.chars().any(is_unsafe_char));
+    };
+    clean(&mut rec.name, MAX_RECORD_NAME_BYTES);
+    clean(&mut rec.workdir, MAX_RECORD_WORKDIR_BYTES);
+    clean(&mut rec.gshell_version, MAX_RECORD_TAG_BYTES);
+    clean(&mut rec.guest_fingerprint, MAX_RECORD_TAG_BYTES);
+    rec.orca = rec
+        .orca
+        .as_ref()
+        .map(OrcaMetadata::sanitized)
+        .filter(|m| !m.is_empty());
+    rec.features.retain(|f| {
+        !f.is_empty() && f.len() <= MAX_RECORD_TAG_BYTES && !f.chars().any(is_unsafe_char)
+    });
+    rec.features.truncate(MAX_RECORD_FEATURES);
 }
 
 /// What the system says about a running process. A field is `None` where it
@@ -640,12 +706,19 @@ impl SandboxInventory {
     /// Persists inventory atomically to `dir/sandboxes.json`.
     pub fn save(&self, dir: &Path) -> Result<(), AiSandboxError> {
         let path = dir.join("sandboxes.json");
-        let bytes = serde_json::to_vec_pretty(self)?;
+        let mut sanitized = Self::default();
+        for (id, rec) in &self.entries {
+            let mut copy = rec.clone();
+            sanitize_record(&mut copy);
+            sanitized.entries.insert(id.clone(), copy);
+        }
+        let bytes = serde_json::to_vec_pretty(&sanitized)?;
         write_atomic_private(&path, &bytes)
     }
 
-    /// Inserts or updates a sandbox record.
-    pub fn upsert(&mut self, record: SandboxRecord) {
+    /// Inserts or updates a sandbox record after sanitizing optional metadata.
+    pub fn upsert(&mut self, mut record: SandboxRecord) {
+        sanitize_record(&mut record);
         self.entries.insert(record.sandbox_id.clone(), record);
     }
 
@@ -792,6 +865,56 @@ impl SandboxInventory {
         self.entries.values().cloned().collect()
     }
 
+    /// Returns only the sandbox records owned by `uid`.
+    pub fn list_for_uid(&self, uid: u32) -> Vec<SandboxRecord> {
+        self.entries
+            .values()
+            .filter(|r| r.owner_uid == Some(uid))
+            .cloned()
+            .collect()
+    }
+
+    /// Prunes stopped sandbox records owned by `uid`, never touching running or
+    /// stopping sandboxes or records owned by other UIDs.
+    ///
+    /// Returns `(examined, cleaned, skipped)`.
+    pub fn clean_for_uid(
+        &mut self,
+        uid: u32,
+        all: bool,
+        max_age_secs: u64,
+        now_secs: i64,
+    ) -> (usize, usize, usize) {
+        let mut examined = 0usize;
+        let mut cleaned = 0usize;
+        let mut skipped = 0usize;
+        let max_age = i64::try_from(max_age_secs).unwrap_or(i64::MAX);
+        self.entries.retain(|_, rec| {
+            if rec.owner_uid != Some(uid) {
+                return true;
+            }
+            examined += 1;
+            if rec.state != "stopped" {
+                skipped += 1;
+                return true;
+            }
+            let eligible = if all {
+                true
+            } else {
+                parse_iso8601_utc_secs(&rec.started_at)
+                    .is_some_and(|started| now_secs.saturating_sub(started) >= max_age)
+            };
+            if eligible {
+                cleaned += 1;
+                false
+            } else {
+                skipped += 1;
+                true
+            }
+        });
+        (examined, cleaned, skipped)
+    }
+
     /// Count of currently running sandboxes.
     pub fn running_count(&self) -> usize {
         self.entries
@@ -860,6 +983,12 @@ mod tests {
                 boot_id: boot.map(str::to_string),
                 pid_seen: seen,
                 pid_started: None,
+                name: None,
+                workdir: None,
+                orca: None,
+                gshell_version: None,
+                guest_fingerprint: None,
+                features: Vec::new(),
             }
         };
         let mut inv = SandboxInventory::default();
@@ -918,6 +1047,12 @@ mod tests {
             boot_id: None,
             pid_seen: false,
             pid_started: None,
+            name: None,
+            workdir: None,
+            orca: None,
+            gshell_version: None,
+            guest_fingerprint: None,
+            features: Vec::new(),
         };
         for n in 0..MAX_STOPPED_RECORDS + 5 {
             inv.upsert(record(n, "stopped"));
@@ -945,6 +1080,12 @@ mod tests {
             boot_id: None,
             pid_seen: false,
             pid_started: None,
+            name: None,
+            workdir: None,
+            orca: None,
+            gshell_version: None,
+            guest_fingerprint: None,
+            features: Vec::new(),
         };
         // The quiet user's one record is the oldest of all.
         inv.upsert(record("quiet".to_string(), 2, 0, true));
@@ -1113,5 +1254,75 @@ mod tests {
         std::fs::create_dir(&queue.log_path).unwrap();
         assert!(queue.push(event).is_err());
         assert_eq!(queue.len(), 0, "the older one made room; this one is out");
+    }
+
+    #[test]
+    fn clean_for_uid_and_recent_for_uid_isolate_owners_and_preserve_running() {
+        let dir = TempDir::new().unwrap();
+        let make = |id: &str, owner: u32, state: &str, started_at: &str| SandboxRecord {
+            sandbox_id: id.to_string(),
+            agent: "hermes".to_string(),
+            state: state.to_string(),
+            started_at: started_at.to_string(),
+            pid: None,
+            pending_stop: false,
+            owner_uid: Some(owner),
+            boot_id: None,
+            pid_seen: false,
+            pid_started: None,
+            name: Some("session".to_string()),
+            workdir: Some("/work".to_string()),
+            orca: Some(OrcaMetadata {
+                pane_key: Some("pane-1".to_string()),
+                workspace_id: Some("bad\nws".to_string()),
+                worktree_id: None,
+                tab_id: None,
+            }),
+            gshell_version: Some("1.0.0".to_string()),
+            guest_fingerprint: None,
+            features: vec!["persist".to_string(), "bad\x00feat".to_string()],
+        };
+        let mut inv = SandboxInventory::default();
+        inv.upsert(make("u1-run", 1, "running", "2020-01-01T00:00:00Z"));
+        inv.upsert(make("u1-old", 1, "stopped", "2020-01-01T00:00:00Z"));
+        inv.upsert(make("u1-new", 1, "stopped", "2026-12-26T09:59:00Z"));
+        inv.upsert(make("u2-old", 2, "stopped", "2020-01-01T00:00:00Z"));
+
+        // Metadata sanitized on upsert.
+        let rec = inv.get("u1-run").unwrap();
+        assert_eq!(
+            rec.orca.as_ref().unwrap().pane_key.as_deref(),
+            Some("pane-1")
+        );
+        assert!(rec.orca.as_ref().unwrap().workspace_id.is_none());
+        assert_eq!(rec.features, vec!["persist".to_string()]);
+
+        let now = parse_iso8601_utc_secs("2026-12-26T10:00:00Z").unwrap();
+        assert_eq!(inv.clean_for_uid(1, false, 3600, now), (3, 1, 2));
+        assert!(inv.get("u1-old").is_none());
+        assert!(inv.get("u1-run").is_some());
+        assert!(inv.get("u1-new").is_some());
+        assert!(inv.get("u2-old").is_some());
+
+        assert_eq!(inv.clean_for_uid(1, true, 0, now), (2, 1, 1));
+        assert!(inv.get("u1-new").is_none());
+        assert!(inv.get("u1-run").is_some());
+        assert!(inv.get("u2-old").is_some());
+        assert_eq!(inv.list_for_uid(1).len(), 1);
+        assert_eq!(inv.list_for_uid(2).len(), 1);
+
+        let mut q = AuditQueue::load(dir.path(), 16).unwrap();
+        for (owner, sid, idx) in [(1, "u1-run", 1), (2, "u2-old", 2), (1, "u1-other", 3)] {
+            let mut ev = sample_event(&format!("00000000-0000-4000-8000-{idx:012}"));
+            ev.sandbox_id = sid.to_string();
+            q.push_for(Some(owner), ev).unwrap();
+        }
+        let u1_all = q.recent_for_uid(1, None, 0);
+        assert_eq!(u1_all.len(), 2);
+        assert_eq!(u1_all[0].sandbox_id, "u1-other");
+        let u1_filtered = q.recent_for_uid(1, Some("u1-run"), 10);
+        assert_eq!(u1_filtered.len(), 1);
+        assert!(q.recent_for_uid(1, Some("u2-old"), 10).is_empty());
+        assert_eq!(q.recent_for_uid(1, None, 1).len(), 1);
     }
 }

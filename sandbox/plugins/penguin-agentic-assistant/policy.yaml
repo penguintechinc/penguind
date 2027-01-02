@@ -1,0 +1,24 @@
+network_policies:
+  aa_edge:
+    name: aa-edge
+    endpoints:
+    - host: host.gshell.internal
+      port: 8785
+      allow_private: true
+    - host: host.openshell.internal
+      port: 8785
+      allow_private: true
+    - host: 127.0.0.1
+      port: 8785
+      allow_private: true
+    binaries:
+    - path: /usr/local/bin/aia
+    - path: /usr/local/bin/agy
+    - path: /usr/local/bin/claude
+    - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
+    - path: /usr/local/bin/codex
+    - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex
+    - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex
+    - path: /usr/local/bin/opencode
+    - path: /usr/bin/curl
+    - path: /usr/bin/python3

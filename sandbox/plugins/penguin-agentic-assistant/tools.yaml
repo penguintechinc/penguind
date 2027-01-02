@@ -1,0 +1,4 @@
+host_overlays:
+- name: aia
+  target_path: /usr/local/bin/aia
+  required: false

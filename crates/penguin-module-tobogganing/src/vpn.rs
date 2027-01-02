@@ -18,14 +18,17 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use defguard_wireguard_rs::key::Key;
 use serde::Deserialize;
 use tokio::sync::Mutex;
 
 use crate::auth::AuthManager;
-use crate::config::ModuleConfig;
+use crate::config::{ModuleConfig, PqMode};
 use crate::http;
-use crate::wireguard::{PeerStats, TunnelSpec, WgBackendError, WireGuardBackend};
+use crate::wireguard::pq::{HEADER_KEM_ALGORITHM, HEADER_KEM_PUBLIC_KEY};
+use crate::wireguard::{
+    Key, MlKemExchange, PQ_KEM_ALGORITHM_NAME, PeerStats, PqError, PqSessionKey, TunnelSpec,
+    WgBackendError, WireGuardBackend,
+};
 
 const CONFIG_PATH: &str = "/api/v1/config";
 /// Matches the manager auth client's own timeout — see `auth.rs`.
@@ -56,12 +59,51 @@ pub enum VpnError {
     /// tunnel spec (bad key, bad CIDR, non-literal endpoint, ...).
     #[error("invalid tunnel config: {0}")]
     InvalidConfig(String),
+    /// `pq_mode: required` was configured, but the manager omitted PQ fields.
+    #[error("post-quantum ML-KEM-1024 is required, but the manager omitted PQ fields")]
+    PostQuantumRequired,
+    /// Ephemeral ML-KEM-1024 key generation or decapsulation failed.
+    #[error("post-quantum key exchange failed: {0}")]
+    PostQuantum(#[from] PqError),
     /// The backend rejected `apply`/`teardown`/`peer_stats`.
     #[error(transparent)]
     Backend(#[from] WgBackendError),
 }
 
+/// The cryptographic mode negotiated for the active WireGuard tunnel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ActiveCrypto {
+    /// Tunnel is disconnected.
+    #[default]
+    None,
+    /// Classical WireGuard X25519 only (fallback or explicitly disabled).
+    ClassicalX25519,
+    /// Hybrid ML-KEM-1024 + X25519 (`Noise_IKpsk2` with ephemeral KEM key).
+    HybridMlKem1024,
+}
+
+impl ActiveCrypto {
+    /// Stable lowercase identifier for logs and `status` output.
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ActiveCrypto::None => "none",
+            ActiveCrypto::ClassicalX25519 => "x25519",
+            ActiveCrypto::HybridMlKem1024 => "ml-kem-1024+x25519",
+        }
+    }
+
+    /// Returns `true` when post-quantum ML-KEM-1024 protection is active.
+    #[must_use]
+    pub fn is_pq(&self) -> bool {
+        matches!(self, ActiveCrypto::HybridMlKem1024)
+    }
+}
+
 /// The manager's `/api/v1/config` response.
+///
+/// Intentionally has no `preshared_key` field — static PSKs are not used;
+/// post-quantum keys are negotiated ephemerally via ML-KEM-1024.
 #[derive(Debug, Clone, Deserialize)]
 struct TunnelConfigResponse {
     tunnel_address: String,
@@ -71,6 +113,10 @@ struct TunnelConfigResponse {
     allowed_ips: Vec<String>,
     #[serde(default)]
     dns: Vec<String>,
+    #[serde(default)]
+    pq_kem_algorithm: Option<String>,
+    #[serde(default)]
+    pq_kem_ciphertext: Option<String>,
 }
 
 /// Connection state guarded by [`VpnManager`]'s single lock.
@@ -81,6 +127,8 @@ struct VpnState {
     /// per `connect`, reused by `rotate` (a rotate is a config refresh,
     /// not a re-key), and dropped on `disconnect`.
     private_key: Option<Key>,
+    /// Negotiated cryptography for the currently active tunnel.
+    active_crypto: ActiveCrypto,
 }
 
 /// Drives one WireGuard tunnel's lifecycle against a manager and a
@@ -125,12 +173,28 @@ impl VpnManager {
         self.state.lock().await.connected
     }
 
+    /// The cryptographic mode negotiated for the active tunnel.
+    pub async fn active_crypto(&self) -> ActiveCrypto {
+        self.state.lock().await.active_crypto
+    }
+
     /// Establishes the tunnel: generates a fresh local keypair, fetches
     /// the manager's tunnel config, and hands a real [`TunnelSpec`] to the
     /// backend, which genuinely creates and configures the interface.
     /// Errors (rather than silently reporting "connected") if already
     /// connected.
+    #[cfg(test)]
     pub async fn connect(&self, auth: &AuthManager) -> Result<(), VpnError> {
+        self.connect_with_pq_override(auth, false).await.map(|_| ())
+    }
+
+    /// Establishes the tunnel with an optional kill-switch disabling
+    /// ML-KEM-1024 negotiation, returning the negotiated [`ActiveCrypto`].
+    pub async fn connect_with_pq_override(
+        &self,
+        auth: &AuthManager,
+        disable_pq_kill_switch: bool,
+    ) -> Result<ActiveCrypto, VpnError> {
         let mut state = self.state.lock().await;
         if state.connected {
             return Err(VpnError::AlreadyConnected);
@@ -138,9 +202,24 @@ impl VpnManager {
 
         let private_key = Key::generate();
         let public_key = private_key.public_key();
+        let effective_mode = self.effective_pq_mode(disable_pq_kill_switch);
+        let kem_exchange = match effective_mode {
+            PqMode::Disabled => None,
+            PqMode::Preferred | PqMode::Required => Some(MlKemExchange::generate()?),
+        };
 
-        let tunnel_config = self.fetch_tunnel_config(auth, &public_key).await?;
-        let spec = self.build_tunnel_spec(&private_key, &tunnel_config)?;
+        let tunnel_config = self
+            .fetch_tunnel_config(auth, &public_key, kem_exchange.as_ref())
+            .await?;
+        let mut spec = self.build_tunnel_spec(&private_key, &tunnel_config)?;
+        let (pq_key, active_crypto) = resolve_pq_session_key(
+            effective_mode,
+            kem_exchange,
+            &tunnel_config,
+            &public_key,
+            &spec.peer_public_key,
+        )?;
+        spec.pq_session_key = pq_key;
 
         self.backend
             .apply(&self.config.interface_name, &spec)
@@ -148,7 +227,8 @@ impl VpnManager {
 
         state.private_key = Some(private_key);
         state.connected = true;
-        Ok(())
+        state.active_crypto = active_crypto;
+        Ok(active_crypto)
     }
 
     /// Tears the tunnel down for real — unlike Go's `Disconnect`, which
@@ -163,6 +243,7 @@ impl VpnManager {
         self.backend.teardown(&self.config.interface_name).await?;
         state.connected = false;
         state.private_key = None;
+        state.active_crypto = ActiveCrypto::None;
         Ok(())
     }
 
@@ -178,24 +259,63 @@ impl VpnManager {
     /// currently has no effect. Kept as a parameter rather than dropped so
     /// a future "skip refetch if not stale" optimization has somewhere to
     /// plug in without changing the public signature again.
-    pub async fn rotate(&self, auth: &AuthManager, _force: bool) -> Result<(), VpnError> {
+    #[cfg(test)]
+    pub async fn rotate(&self, auth: &AuthManager, force: bool) -> Result<(), VpnError> {
+        self.rotate_with_pq_override(auth, force, false)
+            .await
+            .map(|_| ())
+    }
+
+    /// Re-fetches config (with a fresh ephemeral ML-KEM-1024 exchange when
+    /// enabled) and re-applies it, returning the negotiated [`ActiveCrypto`].
+    pub async fn rotate_with_pq_override(
+        &self,
+        auth: &AuthManager,
+        _force: bool,
+        disable_pq_kill_switch: bool,
+    ) -> Result<ActiveCrypto, VpnError> {
         // Held for the whole call so a concurrent `disconnect` can't race
         // a rotate's re-apply. `connected`/`private_key` are unchanged by
         // a successful rotate — a config refresh, not a reconnect.
-        let state = self.state.lock().await;
+        let mut state = self.state.lock().await;
         let Some(private_key) = state.private_key.clone() else {
             return Err(VpnError::NotConnected);
         };
 
         let public_key = private_key.public_key();
-        let tunnel_config = self.fetch_tunnel_config(auth, &public_key).await?;
-        let spec = self.build_tunnel_spec(&private_key, &tunnel_config)?;
+        let effective_mode = self.effective_pq_mode(disable_pq_kill_switch);
+        let kem_exchange = match effective_mode {
+            PqMode::Disabled => None,
+            PqMode::Preferred | PqMode::Required => Some(MlKemExchange::generate()?),
+        };
+
+        let tunnel_config = self
+            .fetch_tunnel_config(auth, &public_key, kem_exchange.as_ref())
+            .await?;
+        let mut spec = self.build_tunnel_spec(&private_key, &tunnel_config)?;
+        let (pq_key, active_crypto) = resolve_pq_session_key(
+            effective_mode,
+            kem_exchange,
+            &tunnel_config,
+            &public_key,
+            &spec.peer_public_key,
+        )?;
+        spec.pq_session_key = pq_key;
 
         self.backend
             .apply(&self.config.interface_name, &spec)
             .await?;
 
-        Ok(())
+        state.active_crypto = active_crypto;
+        Ok(active_crypto)
+    }
+
+    fn effective_pq_mode(&self, disable_pq_kill_switch: bool) -> PqMode {
+        if disable_pq_kill_switch {
+            PqMode::Disabled
+        } else {
+            self.config.pq_mode
+        }
     }
 
     /// Reads the tunnel's live peer stats from the backend — real device
@@ -219,6 +339,7 @@ impl VpnManager {
         &self,
         auth: &AuthManager,
         public_key: &Key,
+        kem_exchange: Option<&MlKemExchange>,
     ) -> Result<TunnelConfigResponse, VpnError> {
         let token = auth.token().await;
         if token.is_empty() {
@@ -226,14 +347,17 @@ impl VpnManager {
         }
 
         let url = format!("{}{CONFIG_PATH}", self.config.manager_url);
-        let response = self
+        let mut req = self
             .http
             .get(&url)
             .bearer_auth(token)
-            .query(&[("public_key", public_key.to_string())])
-            .send()
-            .await
-            .map_err(VpnError::Request)?;
+            .query(&[("public_key", public_key.to_string())]);
+        if let Some(exchange) = kem_exchange {
+            req = req
+                .header(HEADER_KEM_ALGORITHM, exchange.algorithm())
+                .header(HEADER_KEM_PUBLIC_KEY, exchange.public_key_base64());
+        }
+        let response = req.send().await.map_err(VpnError::Request)?;
 
         let status = response.status();
         let bytes = response.bytes().await.map_err(VpnError::Request)?;
@@ -316,7 +440,55 @@ impl VpnManager {
             dns,
             mtu: self.config.mtu,
             keepalive,
+            pq_session_key: None,
         })
+    }
+}
+
+fn resolve_pq_session_key(
+    effective_mode: PqMode,
+    kem_exchange: Option<MlKemExchange>,
+    tunnel_config: &TunnelConfigResponse,
+    client_wg_pk: &Key,
+    server_wg_pk: &Key,
+) -> Result<(Option<PqSessionKey>, ActiveCrypto), VpnError> {
+    let alg = tunnel_config.pq_kem_algorithm.as_deref();
+    let ct = tunnel_config.pq_kem_ciphertext.as_deref();
+
+    if effective_mode == PqMode::Disabled {
+        if alg.is_some() || ct.is_some() {
+            return Err(VpnError::InvalidConfig(
+                "manager returned PQ KEM fields when PQ mode is disabled".to_string(),
+            ));
+        }
+        return Ok((None, ActiveCrypto::ClassicalX25519));
+    }
+
+    match (alg, ct) {
+        (Some(alg_name), Some(ct_b64)) => {
+            if alg_name != PQ_KEM_ALGORITHM_NAME {
+                return Err(VpnError::InvalidConfig(format!(
+                    "unsupported pq_kem_algorithm {alg_name:?}, expected {PQ_KEM_ALGORITHM_NAME:?}"
+                )));
+            }
+            let exchange = kem_exchange.ok_or_else(|| {
+                VpnError::InvalidConfig(
+                    "manager returned PQ ciphertext without an active client KEM exchange"
+                        .to_string(),
+                )
+            })?;
+            let pq_key = exchange.decapsulate(ct_b64, client_wg_pk, server_wg_pk)?;
+            Ok((Some(pq_key), ActiveCrypto::HybridMlKem1024))
+        }
+        (Some(_), None) | (None, Some(_)) => Err(VpnError::InvalidConfig(
+            "incomplete PQ response: both pq_kem_algorithm and pq_kem_ciphertext must be present"
+                .to_string(),
+        )),
+        (None, None) => match effective_mode {
+            PqMode::Preferred => Ok((None, ActiveCrypto::ClassicalX25519)),
+            PqMode::Required => Err(VpnError::PostQuantumRequired),
+            PqMode::Disabled => unreachable!("handled above"),
+        },
     }
 }
 
@@ -346,6 +518,7 @@ mod tests {
             keepalive: 25,
             allowed_ips: Vec::new(),
             embedded: true,
+            pq_mode: PqMode::Preferred,
         }
     }
 
@@ -582,5 +755,287 @@ mod tests {
             let non_embedded_backend = select_backend(false);
             assert_eq!(non_embedded_backend.kind(), BackendKind::Kernel);
         }
+    }
+
+    async fn serve_one_pq_config(
+        server_pub_b64: &'static str,
+    ) -> (String, tokio::task::JoinHandle<()>, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let seen_ct = Arc::new(Mutex::new(Vec::new()));
+        let seen_ct_loop = Arc::clone(&seen_ct);
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let (reader, mut writer) = stream.into_split();
+                let mut reader = BufReader::new(reader);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut kem_pk = None;
+                let mut kem_alg = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.trim_end().split_once(':') {
+                        match k.trim().to_ascii_lowercase().as_str() {
+                            HEADER_KEM_PUBLIC_KEY => kem_pk = Some(v.trim().to_string()),
+                            HEADER_KEM_ALGORITHM => kem_alg = Some(v.trim().to_string()),
+                            _ => {}
+                        }
+                    }
+                }
+                let body = if req_line.starts_with("POST /api/v1/auth/token") {
+                    r#"{"access_token":"tok","expires_at":9999999999}"#.to_string()
+                } else {
+                    let raw_query = req_line
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|p| p.split_once('?'))
+                        .map(|(_, q)| q)
+                        .unwrap_or("");
+                    let client_pk_b64 = raw_query
+                        .strip_prefix("public_key=")
+                        .unwrap_or("")
+                        .replace("%2B", "+")
+                        .replace("%2F", "/")
+                        .replace("%3D", "=");
+                    let client_pk: Key =
+                        client_pk_b64.as_str().try_into().expect("valid client pk");
+                    let server_pk: Key = server_pub_b64.try_into().expect("valid server pk");
+                    assert_eq!(kem_alg.as_deref(), Some(PQ_KEM_ALGORITHM_NAME));
+                    let ek_b64 = kem_pk.expect("kem public key header");
+                    let (ct_b64, _) =
+                        crate::wireguard::pq::encapsulate_for_test(&ek_b64, &client_pk, &server_pk);
+                    seen_ct_loop.lock().await.push(ct_b64.clone());
+                    serde_json::json!({
+                        "tunnel_address": "10.0.0.2/32",
+                        "server_public_key": server_pub_b64,
+                        "server_endpoint": "203.0.113.1:51820",
+                        "allowed_ips": ["10.0.0.0/24"],
+                        "dns": [],
+                        "pq_kem_algorithm": PQ_KEM_ALGORITHM_NAME,
+                        "pq_kem_ciphertext": ct_b64,
+                        "preshared_key": "ignored-static-psk-must-never-be-used",
+                    })
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = writer.write_all(resp.as_bytes()).await;
+                let _ = writer.shutdown().await;
+            }
+        });
+
+        (base_url, handle, seen_ct)
+    }
+
+    #[tokio::test]
+    async fn preferred_mode_negotiates_ml_kem_1024_and_rotate_rekeys_pq() {
+        const SERVER_PUB: &str = "sMlWwt2d4gkKsPl6gWAGqtEgp2Xo2S4xyJ1wFjNsFEs=";
+        let (base_url, handle, seen_ct) = serve_one_pq_config(SERVER_PUB).await;
+        let auth = authed(&base_url).await;
+        let backend = Arc::new(FakeBackend::new());
+        let vpn = VpnManager::new(
+            sample_config(&base_url),
+            PathBuf::from("/tmp"),
+            backend.clone(),
+        );
+
+        let crypto = vpn
+            .connect_with_pq_override(&auth, false)
+            .await
+            .expect("PQ connect succeeds");
+        assert_eq!(crypto, ActiveCrypto::HybridMlKem1024);
+        assert_eq!(vpn.active_crypto().await, ActiveCrypto::HybridMlKem1024);
+        let first_pq = backend
+            .last_spec("wg-test0")
+            .unwrap()
+            .pq_session_key
+            .expect("ML-KEM session key injected");
+
+        let rotate_crypto = vpn
+            .rotate_with_pq_override(&auth, false, false)
+            .await
+            .expect("PQ rotate succeeds");
+        assert_eq!(rotate_crypto, ActiveCrypto::HybridMlKem1024);
+        let second_pq = backend
+            .last_spec("wg-test0")
+            .unwrap()
+            .pq_session_key
+            .expect("rotated ML-KEM session key injected");
+        assert_ne!(
+            first_pq, second_pq,
+            "rotate must perform a fresh ephemeral ML-KEM-1024 exchange"
+        );
+        assert_eq!(seen_ct.lock().await.len(), 2);
+
+        vpn.disconnect().await.unwrap();
+        assert_eq!(vpn.active_crypto().await, ActiveCrypto::None);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn preferred_mode_falls_back_to_classical_when_manager_omits_pq_fields() {
+        let manager = MockManager::start().await;
+        seed_auth_and_config(&manager, r#"["10.0.0.0/24"]"#, "[]").await;
+        let auth = authed(&manager.base_url).await;
+        let backend = Arc::new(FakeBackend::new());
+        let vpn = VpnManager::new(
+            sample_config(&manager.base_url),
+            PathBuf::from("/tmp"),
+            backend.clone(),
+        );
+
+        let crypto = vpn.connect_with_pq_override(&auth, false).await.unwrap();
+        assert_eq!(crypto, ActiveCrypto::ClassicalX25519);
+        assert!(
+            backend
+                .last_spec("wg-test0")
+                .unwrap()
+                .pq_session_key
+                .is_none()
+        );
+
+        let reqs = manager.requests().await;
+        let cfg_req = reqs
+            .iter()
+            .find(|r| r.path.starts_with(CONFIG_PATH))
+            .unwrap();
+        assert_eq!(
+            cfg_req.header(HEADER_KEM_ALGORITHM),
+            Some(PQ_KEM_ALGORITHM_NAME)
+        );
+        assert!(cfg_req.header(HEADER_KEM_PUBLIC_KEY).is_some());
+
+        manager.stop().await;
+    }
+
+    #[tokio::test]
+    async fn required_mode_refuses_classical_manager() {
+        let manager = MockManager::start().await;
+        seed_auth_and_config(&manager, r#"["10.0.0.0/24"]"#, "[]").await;
+        let auth = authed(&manager.base_url).await;
+        let mut cfg = sample_config(&manager.base_url);
+        cfg.pq_mode = PqMode::Required;
+        let backend = Arc::new(FakeBackend::new());
+        let vpn = VpnManager::new(cfg, PathBuf::from("/tmp"), backend.clone());
+
+        let err = vpn
+            .connect_with_pq_override(&auth, false)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, VpnError::PostQuantumRequired));
+        assert!(!vpn.is_connected().await);
+        assert!(!backend.is_configured("wg-test0"));
+
+        manager.stop().await;
+    }
+
+    #[tokio::test]
+    async fn preferred_mode_fails_loud_on_partial_or_unknown_or_bad_pq_response() {
+        for body in [
+            r#"{"tunnel_address":"10.0.0.2/32","server_public_key":"sMlWwt2d4gkKsPl6gWAGqtEgp2Xo2S4xyJ1wFjNsFEs=","server_endpoint":"203.0.113.1:51820","allowed_ips":["10.0.0.0/24"],"dns":[],"pq_kem_algorithm":"ml-kem-1024"}"#,
+            r#"{"tunnel_address":"10.0.0.2/32","server_public_key":"sMlWwt2d4gkKsPl6gWAGqtEgp2Xo2S4xyJ1wFjNsFEs=","server_endpoint":"203.0.113.1:51820","allowed_ips":["10.0.0.0/24"],"dns":[],"pq_kem_ciphertext":"AAAA"}"#,
+            r#"{"tunnel_address":"10.0.0.2/32","server_public_key":"sMlWwt2d4gkKsPl6gWAGqtEgp2Xo2S4xyJ1wFjNsFEs=","server_endpoint":"203.0.113.1:51820","allowed_ips":["10.0.0.0/24"],"dns":[],"pq_kem_algorithm":"kyber-768","pq_kem_ciphertext":"AAAA"}"#,
+            r#"{"tunnel_address":"10.0.0.2/32","server_public_key":"sMlWwt2d4gkKsPl6gWAGqtEgp2Xo2S4xyJ1wFjNsFEs=","server_endpoint":"203.0.113.1:51820","allowed_ips":["10.0.0.0/24"],"dns":[],"pq_kem_algorithm":"ml-kem-1024","pq_kem_ciphertext":"AAAA"}"#,
+        ] {
+            let manager = MockManager::start().await;
+            manager
+                .respond(
+                    "POST",
+                    "/api/v1/auth/token",
+                    MockResponse::json(200, r#"{"access_token":"tok","expires_at":9999999999}"#),
+                )
+                .await;
+            manager
+                .respond("GET", CONFIG_PATH, MockResponse::json(200, body))
+                .await;
+            let auth = authed(&manager.base_url).await;
+            let backend = Arc::new(FakeBackend::new());
+            let vpn = VpnManager::new(
+                sample_config(&manager.base_url),
+                PathBuf::from("/tmp"),
+                backend,
+            );
+            assert!(
+                vpn.connect_with_pq_override(&auth, false).await.is_err(),
+                "must fail loud on malformed PQ response: {body}"
+            );
+            manager.stop().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_mode_and_kill_switch_omit_kem_headers() {
+        let manager = MockManager::start().await;
+        seed_auth_and_config(&manager, r#"["10.0.0.0/24"]"#, "[]").await;
+        let auth = authed(&manager.base_url).await;
+
+        let mut cfg_required = sample_config(&manager.base_url);
+        cfg_required.pq_mode = PqMode::Required;
+        let backend = Arc::new(FakeBackend::new());
+        let vpn = VpnManager::new(cfg_required, PathBuf::from("/tmp"), backend.clone());
+
+        let crypto = vpn.connect_with_pq_override(&auth, true).await.unwrap();
+        assert_eq!(crypto, ActiveCrypto::ClassicalX25519);
+        let reqs = manager.requests().await;
+        let cfg_req = reqs
+            .iter()
+            .find(|r| r.path.starts_with(CONFIG_PATH))
+            .unwrap();
+        assert!(cfg_req.header(HEADER_KEM_ALGORITHM).is_none());
+        assert!(cfg_req.header(HEADER_KEM_PUBLIC_KEY).is_none());
+        assert!(
+            backend
+                .last_spec("wg-test0")
+                .unwrap()
+                .pq_session_key
+                .is_none()
+        );
+
+        manager.stop().await;
+    }
+
+    #[tokio::test]
+    async fn disabled_mode_rejects_unexpected_pq_fields() {
+        let manager = MockManager::start().await;
+        manager
+            .respond(
+                "POST",
+                "/api/v1/auth/token",
+                MockResponse::json(200, r#"{"access_token":"tok","expires_at":9999999999}"#),
+            )
+            .await;
+        manager
+            .respond(
+                "GET",
+                CONFIG_PATH,
+                MockResponse::json(
+                    200,
+                    r#"{"tunnel_address":"10.0.0.2/32","server_public_key":"sMlWwt2d4gkKsPl6gWAGqtEgp2Xo2S4xyJ1wFjNsFEs=","server_endpoint":"203.0.113.1:51820","allowed_ips":["10.0.0.0/24"],"dns":[],"pq_kem_algorithm":"ml-kem-1024"}"#,
+                ),
+            )
+            .await;
+        let auth = authed(&manager.base_url).await;
+        let mut cfg = sample_config(&manager.base_url);
+        cfg.pq_mode = PqMode::Disabled;
+        let vpn = VpnManager::new(cfg, PathBuf::from("/tmp"), Arc::new(FakeBackend::new()));
+        assert!(matches!(
+            vpn.connect_with_pq_override(&auth, false).await,
+            Err(VpnError::InvalidConfig(_))
+        ));
+        manager.stop().await;
     }
 }

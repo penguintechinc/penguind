@@ -1,0 +1,22 @@
+{
+  "name": "macos-homebrew",
+  "version": "1.0.0",
+  "description": "Optional read-only /opt/homebrew host mount for Apple Silicon macOS sandboxes.",
+  "kind": "config",
+  "author": {
+    "name": "PenguinTech",
+    "url": "https://penguintech.io"
+  },
+  "category": "platform",
+  "tags": [
+    "macos-arm64",
+    "homebrew",
+    "apple-silicon",
+    "macos"
+  ],
+  "targets": {
+    "macos": [
+      "arm64"
+    ]
+  }
+}

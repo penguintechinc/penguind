@@ -1,0 +1,107 @@
+# Example per-user gshell policy overlay (~/.config/gshell/agent-policy.local.yaml)
+# Automatically merged on top of base agent-policy.yaml and /etc/gshell/policy.d/*.yaml.
+# You can also place named fragments in ~/.config/gshell/policy.d/*.yaml.
+
+filesystem_policy:
+  # Control parent git repo mounting when launching inside a git worktree (rw default, ro, or none):
+  # git_parent_repo_mount: ro
+  # Add personal read-only or read-write mounts:
+  mounts:
+    - host: ~/dotfiles/agent-rules
+      guest: /sandbox/.rules
+      read_only: true
+      optional: true
+  # deny masks are additive-only (overlays cannot remove inherited deny entries):
+  deny:
+    - /sandbox/.ssh-backup
+
+# Tune resource limits for your workstation:
+resources:
+  cpus: 8
+  mem_mib: 8192
+
+# Add personal egress allowlist rules or extend existing ones:
+# network_policies:
+#   internal_docs:
+#     name: internal-docs
+#     endpoints:
+#       - host: docs.example.internal
+#         port: 443
+#     binaries:
+#       - path: /usr/bin/curl
+
+# Add custom host-bridged MCP servers (remote hosted HTTP, local host HTTP, or local host stdio).
+# Authentication runs strictly on the host; raw tokens never enter the sandbox.
+# mcp_servers:
+#   # Remote hosted HTTP MCP using a keychain / 0600 keys.env secret:
+#   linear:
+#     transport: http
+#     url: https://mcp.linear.app/mcp
+#     auth:
+#       mode: bearer_vault
+#       secret_key: LINEAR_API_KEY
+#
+#   # Remote hosted HTTP MCP using RFC 8628 OAuth2 device flow (gshell-mcp-bridge --login corp):
+#   corp:
+#     transport: http
+#     url: https://mcp.corp.example/mcp
+#     auth:
+#       mode: oauth2_device
+#       client_id: corp-cli
+#       device_authorization_url: https://auth.corp.example/device/code
+#       token_url: https://auth.corp.example/oauth/token
+#       scopes:
+#         - mcp:read
+#
+#   # Local host HTTP MCP on loopback (allow_private permits 127.0.0.1/RFC1918, still blocks 169.254.x.x):
+#   local_kb:
+#     transport: http
+#     url: http://127.0.0.1:9100/mcp
+#     allow_private: true
+#     auth:
+#       mode: none
+#
+#   # Local host stdio MCP executable (zero host secrets unless listed in env_pass_through):
+#   custom_stdio:
+#     transport: stdio
+#     command: /usr/local/bin/my-mcp-server
+#     args:
+#       - --readonly
+#     env_pass_through:
+#       - MY_MCP_REGION
+#
+#   # Override or disable an inherited server:
+#   github:
+#     readonly: true
+#     headers:
+#       X-MCP-Toolsets: repos,issues,pull_requests
+#
+#   # Enable Google-hosted Workspace MCP with custom quota project (never put client_secret in YAML;
+#   # set GSHELL_GOOGLE_OAUTH_CLIENT_ID / GSHELL_GOOGLE_OAUTH_CLIENT_SECRET in host env or 0600 keys.env,
+#   # then run: gshell-mcp-bridge --login google-workspace):
+#   google-gmail:
+#     enabled: true
+#     auth:
+#       mode: google_oauth2
+#       secret_key: GOOGLE_WORKSPACE_OAUTH_TOKEN
+#       quota_project: my-gcp-project-id
+#
+#   # Remote hosted HTTP MCP using RFC 7636 PKCE loopback flow (gshell-mcp-bridge --login pkce_corp):
+#   pkce_corp:
+#     transport: http
+#     url: https://mcp.corp.example/mcp
+#     auth:
+#       mode: oauth2_pkce
+#       client_id: corp-desktop-client
+#       authorization_url: https://auth.corp.example/oauth/authorize
+#       token_url: https://auth.corp.example/oauth/token
+#       scopes:
+#         - mcp:read
+#
+# Restrict host-side Kubernetes API proxy contexts (or run `gshell kube deny '*gamma*'`):
+# kubernetes:
+#   deny_secrets_on_readonly: true
+#   contexts:
+#     "*gamma*": deny
+#     "*prod*": deny
+#     "do-*": deny

@@ -221,6 +221,88 @@ fn normalize_document(
     )))
 }
 
+/// Merges hub-supplied settings on top of a module's local YAML config and
+/// validates the merged document against `schema` when one is supplied.
+///
+/// Local-only keys stay intact; keys supplied by `hub_map` win. When the hub
+/// supplies `"policy"` without `"policy_etag"`, and `hub_etag` is a 64-char
+/// lowercase hex digest, `"policy_etag"` is auto-injected provided that
+/// `schema` (if supplied and non-empty) declares `"policy_etag"` under
+/// `"properties"`.
+pub fn merge_hub_settings(
+    local_raw: &[u8],
+    hub_map: &serde_json::Map<String, serde_json::Value>,
+    hub_etag: Option<&str>,
+    module: &str,
+    schema: Option<&[u8]>,
+) -> Result<Vec<u8>, ConfigError> {
+    let mut merged_map = if local_raw.is_empty() {
+        serde_json::Map::new()
+    } else {
+        let parsed: serde_json::Value = serde_norway::from_slice(local_raw)
+            .map_err(|err| ConfigError::Parse(format!("parse module config {module:?}: {err}")))?;
+        match normalize_document(parsed, module)? {
+            serde_json::Value::Object(map) => map,
+            _ => {
+                return Err(ConfigError::Parse(format!(
+                    "parse module config {module:?}: top-level document must be a mapping"
+                )));
+            }
+        }
+    };
+
+    for (key, value) in hub_map {
+        merged_map.insert(key.clone(), value.clone());
+    }
+
+    if hub_map.contains_key("policy")
+        && !hub_map.contains_key("policy_etag")
+        && let Some(etag) = hub_etag
+        && is_lower_hex_64(etag)
+        && schema_allows_policy_etag(schema, module)?
+    {
+        merged_map.insert(
+            "policy_etag".to_string(),
+            serde_json::Value::String(etag.to_string()),
+        );
+    }
+
+    let merged = serde_json::Value::Object(merged_map);
+    if let Some(schema_bytes) = schema
+        && !schema_bytes.is_empty()
+    {
+        validate_schema(&merged, schema_bytes, module)?;
+    }
+
+    serde_json::to_vec(&merged)
+        .map_err(|err| ConfigError::Parse(format!("serialize module config {module:?}: {err}")))
+}
+
+/// Reports whether `value` is exactly 64 lowercase hexadecimal ASCII characters.
+fn is_lower_hex_64(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Returns `true` when no non-empty schema is supplied, or when the supplied
+/// JSON Schema declares `"policy_etag"` in top-level `"properties"`.
+fn schema_allows_policy_etag(schema: Option<&[u8]>, module: &str) -> Result<bool, ConfigError> {
+    let Some(schema_bytes) = schema else {
+        return Ok(true);
+    };
+    if schema_bytes.is_empty() {
+        return Ok(true);
+    }
+    let schema_val: serde_json::Value = serde_json::from_slice(schema_bytes)
+        .map_err(|err| ConfigError::Schema(format!("parse schema for module {module:?}: {err}")))?;
+    Ok(schema_val
+        .get("properties")
+        .and_then(|props| props.as_object())
+        .is_some_and(|props| props.contains_key("policy_etag")))
+}
+
 /// Validates a JSON instance against JSON-Schema bytes.
 ///
 /// Collects every failing instance path so the error mirrors the Go validator's
@@ -385,5 +467,128 @@ mod tests {
         let bytes = store.module_raw("squawk", None).unwrap().unwrap();
         assert_eq!(bytes, b"endpoint: us-east\n");
         assert!(store.module_raw("absent", None).unwrap().is_none());
+    }
+
+    #[test]
+    fn merge_hub_settings_overlays_hub_keys_and_preserves_local_keys() {
+        let local = b"local_only: keep\nshared: local\n";
+        let hub_val = serde_json::json!({
+            "shared": "hub",
+            "hub_only": 42
+        });
+        let hub_map = hub_val.as_object().unwrap();
+
+        let out = merge_hub_settings(local, hub_map, None, "demo", None).unwrap();
+        let parsed: serde_json::Value = serde_norway::from_slice(&out).unwrap();
+        assert_eq!(parsed["local_only"], "keep");
+        assert_eq!(parsed["shared"], "hub");
+        assert_eq!(parsed["hub_only"], 42);
+    }
+
+    #[test]
+    fn merge_hub_settings_injects_policy_etag_when_hex64_and_declared() {
+        let schema = br#"{
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "policy": { "type": "object" },
+                "policy_etag": { "type": "string" }
+            }
+        }"#;
+        let etag = "0123456789abcdef".repeat(4);
+        let hub_val = serde_json::json!({ "policy": { "mode": "enforce" } });
+        let hub_map = hub_val.as_object().unwrap();
+
+        let out = merge_hub_settings(
+            b"",
+            hub_map,
+            Some(&etag),
+            "penguin-ai-sandbox",
+            Some(schema),
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_norway::from_slice(&out).unwrap();
+        assert_eq!(parsed["policy_etag"], etag);
+
+        // Non-hex or wrong-length ETag is not injected.
+        let out_short = merge_hub_settings(
+            b"",
+            hub_map,
+            Some("abcd"),
+            "penguin-ai-sandbox",
+            Some(schema),
+        )
+        .unwrap();
+        let parsed_short: serde_json::Value = serde_norway::from_slice(&out_short).unwrap();
+        assert!(parsed_short.get("policy_etag").is_none());
+
+        // Uppercase hex is not injected.
+        let upper = "ABCDEF0123456789".repeat(4);
+        let out_upper = merge_hub_settings(
+            b"",
+            hub_map,
+            Some(&upper),
+            "penguin-ai-sandbox",
+            Some(schema),
+        )
+        .unwrap();
+        let parsed_upper: serde_json::Value = serde_norway::from_slice(&out_upper).unwrap();
+        assert!(parsed_upper.get("policy_etag").is_none());
+
+        // Explicit policy_etag supplied by hub is preserved as-is.
+        let explicit_val = serde_json::json!({
+            "policy": { "mode": "enforce" },
+            "policy_etag": "custom"
+        });
+        let out_explicit = merge_hub_settings(
+            b"",
+            explicit_val.as_object().unwrap(),
+            Some(&etag),
+            "penguin-ai-sandbox",
+            Some(schema),
+        )
+        .unwrap();
+        let parsed_explicit: serde_json::Value = serde_norway::from_slice(&out_explicit).unwrap();
+        assert_eq!(parsed_explicit["policy_etag"], "custom");
+
+        // Schema without policy_etag does not receive auto-injected field.
+        let no_etag_schema = br#"{
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "policy": { "type": "object" }
+            }
+        }"#;
+        let out_no_prop = merge_hub_settings(
+            b"",
+            hub_map,
+            Some(&etag),
+            "penguin-ai-sandbox",
+            Some(no_etag_schema),
+        )
+        .unwrap();
+        let parsed_no_prop: serde_json::Value = serde_norway::from_slice(&out_no_prop).unwrap();
+        assert!(parsed_no_prop.get("policy_etag").is_none());
+    }
+
+    #[test]
+    fn merge_hub_settings_rejects_schema_invalid_overlay() {
+        let schema = br#"{
+            "type": "object",
+            "properties": {
+                "timeout_s": { "type": "integer" }
+            },
+            "required": ["timeout_s"]
+        }"#;
+        let hub_val = serde_json::json!({ "timeout_s": "not-an-int" });
+        let err = merge_hub_settings(
+            b"timeout_s: 10\n",
+            hub_val.as_object().unwrap(),
+            None,
+            "demo",
+            Some(schema),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::Validation { module, .. } if module == "demo"));
     }
 }

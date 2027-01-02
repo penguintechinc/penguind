@@ -4,15 +4,13 @@
 //!
 //! # Kernel vs. userspace
 //!
-//! [`kernel`] wraps `defguard_wireguard_rs`'s Linux netlink backend: it
-//! genuinely creates the interface, configures it, reads real per-peer
-//! stats back from the kernel, and removes the interface on teardown.
+//! [`kernel`] speaks Linux kernel WireGuard directly over netlink
+//! (`netlink-sys` and `netlink-packet-*`): it genuinely creates the interface,
+//! configures it, reads real per-peer stats back from the kernel, and removes
+//! the interface on teardown.
 //!
-//! [`userspace`] wraps `boringtun`'s Noise protocol engine to validate a
-//! tunnel spec's keys are well-formed, but does not implement the TUN
-//! device / UDP socket / packet-forwarding event loop a working userspace
-//! data plane needs — see its module doc for exactly why and what a future
-//! milestone would need to add.
+//! [`userspace`] wraps `gotatun-noise`'s Noise protocol engine over a TUN device
+//! and UDP socket — see its module doc for its architecture and test coverage.
 //!
 //! # Replace, not accumulate
 //!
@@ -25,25 +23,25 @@
 //! practice there since `Configure` was `return nil`, but the gap was real:
 //! a working implementation built the same way would have appended a new
 //! peer entry on every rotation instead of updating the existing one).
-//! [`kernel::KernelBackend`] avoids that by construction:
-//! `defguard_wireguard_rs`'s own `Host::as_nlas`/`Peer::as_nlas_peer`
-//! unconditionally set `WireguardDeviceFlags::ReplacePeers` and
-//! `WireguardPeerFlags::ReplaceAllowedIps` on every device-level netlink
-//! `SetDevice` call, so re-applying a [`TunnelSpec`] always yields exactly
-//! the peer set the spec describes — never a superset of a previous one.
+//! [`kernel::KernelBackend`] avoids that by construction: its `SetDevice`
+//! request unconditionally sets `WireguardDeviceFlags::ReplacePeers` and
+//! `WireguardPeerFlags::ReplaceAllowedIps`, so re-applying a [`TunnelSpec`]
+//! always yields exactly the peer set the spec describes — never a superset
+//! of a previous one.
 
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use defguard_wireguard_rs::{key::Key, net::IpAddrMask};
 
-// `defguard_wireguard_rs` only implements `WireguardInterfaceApi for
-// WGApi<Kernel>` on Linux, FreeBSD, and Windows — not macOS, which has no
-// in-kernel WireGuard at all. This crate only wires the kernel backend up
-// on Linux (see `kernel_or_userspace_fallback` below), so the module is
-// gated the same way: leaving it unconditional would fail to compile on
-// macOS even though nothing there would ever construct a `KernelBackend`.
+pub mod pq;
+pub mod types;
+pub use pq::{MlKemExchange, PQ_KEM_ALGORITHM_NAME, PqError, PqSessionKey};
+pub use types::{IpAddrMask, Key};
+
+// Only Linux wires a kernel WireGuard backend in this workspace (macOS has no
+// in-kernel WireGuard at all). Gating `kernel` the same way as
+// `kernel_or_userspace_fallback` keeps non-Linux builds clean.
 #[cfg(target_os = "linux")]
 pub mod kernel;
 #[cfg(target_os = "linux")]
@@ -96,8 +94,12 @@ pub struct TunnelSpec {
     pub dns: Vec<IpAddr>,
     /// Interface MTU.
     pub mtu: u32,
-    /// Persistent keepalive interval, if any.
+    /// Persistent keepalive interval, in seconds, if any.
     pub keepalive: Option<Duration>,
+    /// Ephemeral post-quantum session key derived via ML-KEM-1024 and mixed
+    /// into WireGuard's `Noise_IKpsk2` slot. Populated exclusively by
+    /// [`MlKemExchange::decapsulate`] — never a static preshared key.
+    pub pq_session_key: Option<PqSessionKey>,
 }
 
 /// Which concrete [`WireGuardBackend`] a trait object is. Exists so the
@@ -107,9 +109,9 @@ pub struct TunnelSpec {
 /// so nothing could ever prove it did anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
-    /// `defguard_wireguard_rs` over Linux netlink.
+    /// Direct Linux netlink kernel WireGuard backend.
     Kernel,
-    /// `boringtun`'s Noise protocol engine.
+    /// `gotatun-noise`'s Noise protocol engine.
     Userspace,
 }
 
@@ -183,9 +185,9 @@ pub fn select_backend(embedded: bool) -> Box<dyn WireGuardBackend> {
 
 /// On Linux, `Box::new(kernel::KernelBackend::new())`. Elsewhere — no
 /// platform this workspace targets yet ships a kernel WireGuard backend
-/// through `defguard_wireguard_rs` other than Linux netlink — falls back to
-/// the userspace engine rather than failing `select_backend` outright,
-/// since a module that cannot build its VPN backend at all cannot load.
+/// other than Linux netlink — falls back to the userspace engine rather than
+/// failing `select_backend` outright, since a module that cannot build its
+/// VPN backend at all cannot load.
 #[cfg(target_os = "linux")]
 fn kernel_or_userspace_fallback() -> Box<dyn WireGuardBackend> {
     Box::new(kernel::KernelBackend::new())
